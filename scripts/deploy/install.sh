@@ -237,7 +237,8 @@ detach_usbfs_driver=0
 ddp_handoff=0
 # DDPServer restore policy on session end when ddp_handoff=1 (reboot_prompt|none):
 # ddp_restore=reboot_prompt
-# MFi I2C coprocessor (default off; uncomment only after verifying /dev/i2c-0 ownership):
+# MFi I2C coprocessor: wired CarPlay needs it, so carplayd uses /dev/i2c-0:0x10 automatically
+# whenever wired is enabled (here or via the iDrive USB checkbox). Set "mfi_i2c=" (empty) to opt out.
 # mfi_i2c=/dev/i2c-0:0x10
 # Wired: hold flag that suppresses BMW's 99-ipod.rules configuration revert (needs the udev rule
 # installed by install.sh; 0 = BMW behaviour, configuration 6 gets reverted to 2):

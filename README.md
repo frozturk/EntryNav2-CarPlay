@@ -75,16 +75,16 @@ Bounded rotating logs (`Keep logs`), one-click `Copy logs to USB stick`, and Ed2
 ## Quick start
 
 1. **Requirements:** BMW `HU_ENTRYNAV2` (EntryEvo), ENET cable (`root@169.254.1.0` SSH access), and a certified Lightning or USB-C **data** cable for wired CarPlay.
-2. **Download** the latest release archive (`entrynav2-carplay-v0.3.0-armhf.tar.gz`) from [Releases](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
+2. **Download** the latest release archive (`entrynav2-carplay-v0.3.1-armhf.tar.gz`) from [Releases](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
 3. **Check & install once over SSH** (`--compat` → `--dry-run` → `--mode safe` → `systemctl reboot`); see [Installation](#installation) below and [docs/CAR_VISIT.md](docs/CAR_VISIT.md).
-4. **Enable wired or wireless** in `/var/local/data/CarPlay/carplay.conf` (or toggle *USB cable instead of wireless* in the iDrive menu).
+4. **Enable wired or wireless** in `/var/local/data/CarPlay/carplay.conf` (or toggle *USB cable instead of wireless* in the iDrive menu). Wired mode uses the head unit's MFi chip (`mfi_i2c=/dev/i2c-0:0x10`) automatically; set `mfi_i2c=` (empty) only to opt out.
 5. **Start:** In iDrive, open **Media → Apple CarPlay → Start Apple CarPlay**.
 
 ## Status
 
 | | |
 |---|---|
-| **Latest stable release** | [`v0.3.0`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.0) — automatic 6WA cluster guidance field creation & adoption on cars without BMW navigation (ported from `EntryNav2-Android-Auto` PR #381), iDrive touch hand-back under camera/PDC/pop-ups (#380), and commercial license lock removed |
+| **Latest stable release** | [`v0.3.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.1) — wired CarPlay enables the MFi coprocessor (`/dev/i2c-0:0x10`) by default, fixing "keeps connecting, then fails" after the iPhone's Trust prompt (#2, #4). [`v0.3.0`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.0) — automatic 6WA cluster guidance field creation & adoption on cars without BMW navigation (ported from `EntryNav2-Android-Auto` PR #381), iDrive touch hand-back under camera/PDC/pop-ups (#380), and commercial license lock removed |
 | **Experimental pre-releases** | [`v0.2.5`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.5) – [`v0.2.9`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.9) — ID6L Home Screen CarPlay bar enabled by default (known `HmiMain3D` crash; in `v0.2.10` opt-in via `/var/local/data/CarPlay/enable-home-bar`) |
 | **Reference car** | `2017 BMW F20 HU_ENTRYNAV2` (`/etc/version` `202402191339`) — wired CarPlay, ZBE3, Volume Pill, PDC recovery, coding auto-detect, and `EntryAad` coexistence verified with 0 resets / 0 CoreDumps |
 | **Known limitation** | If `ddp_handoff=1` is used, a full `systemctl reboot` (~3 min) is required to restore native `DDPServer` / BMW Bluetooth audio ([docs/COEXISTENCE.md](docs/COEXISTENCE.md)). Default `ddp_handoff=0` keeps Bluetooth audio uninterrupted |
@@ -100,7 +100,7 @@ Bounded rotating logs (`Keep logs`), one-click `Copy logs to USB stick`, and Ed2
 Unpack the release archive so `install-root/` and `deploy/` are staged on the head unit:
 
 ```sh
-tar -xzf entrynav2-carplay-v0.3.0-armhf.tar.gz -C /tmp/carplay-stage-local
+tar -xzf entrynav2-carplay-v0.3.1-armhf.tar.gz -C /tmp/carplay-stage-local
 scp -r /tmp/carplay-stage-local/* root@169.254.1.0:/tmp/carplay-stage
 
 # 1. Read-only compatibility self-check (abort if any core item prints @block)

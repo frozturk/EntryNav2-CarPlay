@@ -423,6 +423,7 @@ bool loadDaemonConfigFile(const std::string& path,
             }
             out.usb_port = val;
         } else if (key == "mfi_i2c") {
+            out.mfi_i2c_set = true;
             if (val.empty()) {
                 out.mfi_i2c_config = MfiI2cConfig();
                 out.mfi_i2c_config.enabled = false;
@@ -550,6 +551,22 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     if (file_cfg.mfi_i2c_config.enabled && !file_cfg.mfi_i2c_config.device_path.empty()) {
         daemon_cfg.ddp_handoff_config.i2c_device_path = file_cfg.mfi_i2c_config.device_path;
     }
+}
+
+const char* const kDefaultWiredMfiI2cSpec = "/dev/i2c-0:0x10";
+
+bool applyWiredMfiDefault(bool mfi_set_by_file, bool mfi_set_by_cli, CarPlayDaemonConfig& daemon_cfg) {
+    if (!daemon_cfg.enable_wired || mfi_set_by_file || mfi_set_by_cli ||
+        daemon_cfg.mfi_i2c_config.enabled) {
+        return false;
+    }
+    MfiI2cConfig mfi;
+    if (!parseMfiI2cSpec(kDefaultWiredMfiI2cSpec, mfi, NULL)) {
+        return false;
+    }
+    daemon_cfg.mfi_i2c_config = mfi;
+    daemon_cfg.ddp_handoff_config.i2c_device_path = mfi.device_path;
+    return true;
 }
 
 bool checkKillSwitch(const std::vector<std::string>& paths, std::string& matched_path_out) {

@@ -599,6 +599,12 @@ int main(int argc, char** argv) {
     if (cli.has_ddp_handoff) {
         cfg.ddp_handoff_config.enabled = cli.ddp_handoff;
     }
+    if (carplay::platform::applyWiredMfiDefault(file_cfg.mfi_i2c_set, cli.has_mfi_i2c, cfg)) {
+        CARPLAY_LOG_INFO("daemon",
+                         "wired CarPlay: mfi_i2c not configured, using default %s "
+                         "(set mfi_i2c= empty in carplay.conf to opt out)",
+                         carplay::platform::kDefaultWiredMfiI2cSpec);
+    }
     if (cli.has_vmost_audio_route) {
         cfg.vmost_audio_route = cli.vmost_audio_route;
     }

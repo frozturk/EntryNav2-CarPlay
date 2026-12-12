@@ -75,6 +75,7 @@ struct DaemonFileConfig {
 
     std::string usb_port;
     MfiI2cConfig mfi_i2c_config;
+    bool mfi_i2c_set;                 // `mfi_i2c` key present (an empty value is an explicit opt-out)
     bool ddp_handoff;
     DdpRestoreMode ddp_restore;
     int crash_guard_max;
@@ -130,6 +131,7 @@ struct DaemonFileConfig {
           wireless_frame_pacing_ms(25U),
           usb_port(),
           mfi_i2c_config(),
+          mfi_i2c_set(false),
           ddp_handoff(false),
           ddp_restore(kDdpRestoreRebootPrompt),
           crash_guard_max(3),
@@ -147,6 +149,14 @@ bool loadDaemonConfigFile(const std::string& path,
 /// Applies `DaemonFileConfig` fields onto `CarPlayDaemonConfig` (CLI flags should be
 /// re-applied or parsed afterwards so explicit command-line overrides win).
 void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig& daemon_cfg);
+
+/// Default MFi coprocessor used for wired CarPlay on HU_ENTRYNAV2 (verified on the reference car).
+extern const char* const kDefaultWiredMfiI2cSpec;
+
+/// Wired CarPlay cannot authenticate without the MFi coprocessor. When wired is enabled and
+/// neither carplay.conf (`mfi_i2c` key, an empty value opts out) nor the CLI chose an MFi
+/// setting, enable kDefaultWiredMfiI2cSpec. Returns true when the default was applied.
+bool applyWiredMfiDefault(bool mfi_set_by_file, bool mfi_set_by_cli, CarPlayDaemonConfig& daemon_cfg);
 
 /// Returns true if any kill-switch path exists on disk (`matched_path_out` receives it).
 bool checkKillSwitch(const std::vector<std::string>& paths, std::string& matched_path_out);

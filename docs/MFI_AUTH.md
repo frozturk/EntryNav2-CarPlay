@@ -73,7 +73,7 @@ Linux `i2c-dev` allows multiple processes to `open("/dev/i2c-0")`. The kernel OM
 - If `i2cdetect` or another driver already bound the slave, `I2C_SLAVE` returns `EBUSY`.
 
 - **Safe defaults in this repo:**
-  - `--mfi-i2c` (and `mfi_i2c=` in `/var/local/data/CarPlay/carplay.conf`) is **opt-in and OFF by default** (`CarPlayDaemon` uses `UnavailableAuthProvider` unless `--mfi-i2c` or `mfi_i2c=...` is explicitly configured; CLI `--mfi-i2c` / `--no-mfi-i2c` overrides `carplay.conf`).
+  - Since `v0.3.1`, **wired CarPlay enables `/dev/i2c-0:0x10` by default** when neither `carplay.conf` nor the CLI sets MFi (`applyWiredMfiDefault`; covers `wired=1` and the iDrive *USB cable* flag). An empty `mfi_i2c=` line or `--no-mfi-i2c` opts out; `--mfi-i2c` / `mfi_i2c=...` choose another bus/address. Wireless-only setups keep MFi off unless configured.
   - `install.sh --mode safe` writes `ddp_handoff=0` and `# mfi_i2c=/dev/i2c-0:0x10` commented out in `carplay.conf`.
   - `carplayd --compat` emits `@info|mfi|...` when off, checks device access + `I2C_FUNCS` when configured, and **never** reads register `0x00` unless `--compat-mfi-read` is explicitly passed.
   - `LinuxI2cBackend` never uses `I2C_SLAVE_FORCE`.

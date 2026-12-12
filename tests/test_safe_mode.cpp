@@ -381,6 +381,65 @@ TEST_CASE(parsesDdpHandoffAndRestoreKeys) {
     removeTempDir(dir);
 }
 
+TEST_CASE(wiredEnablesDefaultMfiUnlessConfigured) {
+    const std::string dir = makeTempDir("safe_mode_wired_mfi");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+
+    struct Case {
+        const char* txt;
+        bool cli_set;
+        bool expect_applied;
+        bool expect_enabled;
+    };
+    const Case cases[] = {
+        // install.sh layout: commented-out line -> default applies for wired
+        {"enabled=1\nwired=1\n# mfi_i2c=/dev/i2c-0:0x10\n", false, true, true},
+        // explicit empty value is an opt-out
+        {"enabled=1\nwired=1\nmfi_i2c=\n", false, false, false},
+        // explicit value wins, nothing to apply
+        {"enabled=1\nwired=1\nmfi_i2c=/dev/i2c-1:0x11\n", false, false, true},
+        // wireless-only: no default
+        {"enabled=1\nwired=0\nwireless=1\n", false, false, false},
+        // CLI --no-mfi-i2c / --mfi-i2c already decided
+        {"enabled=1\nwired=1\n", true, false, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const std::string txt(cases[i].txt);
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(txt.data()), txt.size()));
+        plat::DaemonFileConfig fcfg;
+        std::string err;
+        REQUIRE(plat::loadDaemonConfigFile(conf, fcfg, err));
+        plat::CarPlayDaemonConfig dcfg;
+        plat::applyDaemonFileConfig(fcfg, dcfg);
+        const bool applied = plat::applyWiredMfiDefault(fcfg.mfi_i2c_set, cases[i].cli_set, dcfg);
+        CHECK_EQ(cases[i].expect_applied, applied);
+        CHECK_EQ(cases[i].expect_enabled, dcfg.mfi_i2c_config.enabled);
+        if (applied) {
+            CHECK_EQ(std::string("/dev/i2c-0"), dcfg.mfi_i2c_config.device_path);
+            CHECK_EQ(0x10, static_cast<int>(dcfg.mfi_i2c_config.address7));
+            CHECK_EQ(std::string("/dev/i2c-0"), dcfg.ddp_handoff_config.i2c_device_path);
+            CHECK(!dcfg.ddp_handoff_config.enabled);
+        }
+    }
+
+    // iDrive USB checkbox: wired forced on after file config, default still applies
+    {
+        const std::string txt = "enabled=1\nwired=0\nwireless=1\n";
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(txt.data()), txt.size()));
+        plat::DaemonFileConfig fcfg;
+        std::string err;
+        REQUIRE(plat::loadDaemonConfigFile(conf, fcfg, err));
+        plat::CarPlayDaemonConfig dcfg;
+        plat::applyDaemonFileConfig(fcfg, dcfg);
+        dcfg.enable_wired = true;
+        dcfg.enable_wireless = false;
+        CHECK(plat::applyWiredMfiDefault(fcfg.mfi_i2c_set, false, dcfg));
+        CHECK(dcfg.mfi_i2c_config.enabled);
+    }
+
+    removeTempDir(dir);
+}
+
 TEST_CASE(parsesLogLevelKey) {
     const std::string dir = makeTempDir("safe_mode_loglevel");
     const std::string conf = plat::joinPath(dir, "carplay.conf");

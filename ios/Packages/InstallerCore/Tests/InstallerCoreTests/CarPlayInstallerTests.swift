@@ -177,7 +177,7 @@ struct CarPlayInstallerTests {
         let cmds = await client.executedCommands
         #expect(cmds == [
             CarPlayCommands.enableKillSwitch,
-            CarPlayCommands.uninstallDryRun,
+            CarPlayCommands.uninstallDryRun(keepData: true),
             CarPlayCommands.uninstall(keepData: true)
         ])
     }

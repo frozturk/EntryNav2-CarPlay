@@ -34,8 +34,29 @@ struct CarPlayConfigAndRedactorTests {
         #expect(throws: CarPlayConfigError.self) { try doc.setValue("F20 #test", for: "vehicle_model") }
         #expect(throws: CarPlayConfigError.self) { try doc.setValue("9999", for: "wired_available_current_ma") }
         #expect(throws: CarPlayConfigError.self) { try doc.setValue("../etc/passwd", for: "oem_icon") }
+        #expect(throws: CarPlayConfigError.self) { try doc.setValue("usb0", for: "usb_port") }
+        #expect(throws: CarPlayConfigError.self) { try doc.setValue("/dev/i2c-0:0x99", for: "mfi_i2c") }
+        try doc.setValue("1-1.2", for: "usb_port")
+        try doc.setValue("/dev/i2c-0:0x10", for: "mfi_i2c")
+        try doc.setValue("", for: "mfi_i2c")
         try doc.setValue("/var/local/data/CarPlay/icon.png", for: "oem_icon")
         try doc.setValue("BMW iDrive", for: "oem_label")
+    }
+
+    @Test func rightHandDriveEmptyOmitsKeyAndDuplicatesAreDeduplicated() throws {
+        let initial = """
+        right_hand_drive=1
+        wired=0
+        wired=1
+        """
+        var doc = try CarPlayConfigDocument(rawText: initial)
+        try doc.setValue("", for: "right_hand_drive")
+        try doc.setValue("0", for: "wired")
+        let out = doc.serialize()
+
+        #expect(!out.contains("right_hand_drive"))
+        let wiredLines = out.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("wired=") }
+        #expect(wiredLines == ["wired=0"])
     }
 
     @Test func logRedactorCoversAllSensitivePatterns() {
@@ -47,6 +68,7 @@ struct CarPlayConfigAndRedactorTests {
         ipv6=fe80::a8bb:ccff:fedd:eeff%eth0
         vin_upper=WBA1A11090E123456 vin_lower=wba1a11090e123456
         ssid=MyHomeWiFi passwd=SuperSecret123 psk=AnotherSecret
+        ssid="My BMW WiFi" psk='Quoted Secret 42' key=privkey99 token=tok123 device_name="Koray iPhone"
         udid=00008110-0012345678901234
         """
         let redacted = LogRedactor.redact(raw)
@@ -65,6 +87,11 @@ struct CarPlayConfigAndRedactorTests {
         #expect(!redacted.contains("MyHomeWiFi"))
         #expect(!redacted.contains("SuperSecret123"))
         #expect(!redacted.contains("AnotherSecret"))
+        #expect(!redacted.contains("My BMW WiFi"))
+        #expect(!redacted.contains("Quoted Secret 42"))
+        #expect(!redacted.contains("privkey99"))
+        #expect(!redacted.contains("tok123"))
+        #expect(!redacted.contains("Koray iPhone"))
         #expect(!redacted.contains("00008110-0012345678901234"))
     }
 }

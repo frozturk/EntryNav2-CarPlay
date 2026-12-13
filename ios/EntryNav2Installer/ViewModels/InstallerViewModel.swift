@@ -2,21 +2,45 @@ import Foundation
 import InstallerCore
 import SwiftUI
 
-struct PendingHostKeyPrompt: Identifiable {
+@MainActor
+final class OneShotPrompt<Payload>: Identifiable {
     let id = UUID()
-    let record: HostKeyRecord
-    let resolve: (Bool) -> Void
+    let payload: Payload
+    private var resolved = false
+    private let handler: (Bool) -> Void
+
+    init(payload: Payload, handler: @escaping (Bool) -> Void) {
+        self.payload = payload
+        self.handler = handler
+    }
+
+    func resolve(_ approved: Bool) {
+        guard !resolved else { return }
+        resolved = true
+        handler(approved)
+    }
 }
 
-struct PendingConfirmation: Identifiable {
-    let id = UUID()
-    let request: StepConfirmationRequest
-    let resolve: (Bool) -> Void
+typealias PendingHostKeyPrompt = OneShotPrompt<HostKeyRecord>
+typealias PendingConfirmation = OneShotPrompt<StepConfirmationRequest>
+
+extension OneShotPrompt where Payload == HostKeyRecord {
+    var record: HostKeyRecord { payload }
+}
+
+extension OneShotPrompt where Payload == StepConfirmationRequest {
+    var request: StepConfirmationRequest { payload }
 }
 
 @MainActor
 final class InstallerViewModel: ObservableObject {
-    @Published var host: String = ConnectionConfig.defaultHost
+    @Published var host: String = ConnectionConfig.defaultHost {
+        didSet {
+            if oldValue != host {
+                loadSavedPassword(for: host)
+            }
+        }
+    }
     @Published var portText: String = "\(ConnectionConfig.defaultPort)"
     @Published var username: String = ConnectionConfig.defaultUsername
     @Published var password: String = ""
@@ -45,9 +69,13 @@ final class InstallerViewModel: ObservableObject {
     init() {
         let hostKeyStore = KeychainHostKeyStore(keychain: KeychainStore())
         self.sshClient = CitadelSSHClient(hostKeyStore: hostKeyStore)
-        if let saved = keychain.loadPassword(for: ConnectionConfig.defaultHost) {
-            self.password = saved
-            self.rememberPassword = true
+        loadSavedPassword(for: ConnectionConfig.defaultHost)
+    }
+
+    private func loadSavedPassword(for targetHost: String) {
+        if let saved = keychain.loadPassword(for: targetHost) {
+            password = saved
+            rememberPassword = true
         }
     }
 
@@ -99,7 +127,11 @@ final class InstallerViewModel: ObservableObject {
             appendLog("SSH connected.")
 
             if rememberPassword && !password.isEmpty {
-                try? keychain.savePassword(password, for: config.host)
+                do {
+                    try keychain.savePassword(password, for: config.host)
+                } catch {
+                    appendLog("Warning: could not save password to Keychain (\(error.localizedDescription)).")
+                }
             } else {
                 keychain.deletePassword(for: config.host)
             }
@@ -175,6 +207,11 @@ final class InstallerViewModel: ObservableObject {
                     }
                 }
             )
+            if case .passed = stepStatuses[.reboot] {
+                await sshClient.disconnect()
+                isConnected = false
+                killSwitchActive = nil
+            }
             appendLog("Install flow completed.")
         } catch {
             errorMessage = error.localizedDescription
@@ -236,18 +273,20 @@ final class InstallerViewModel: ObservableObject {
     }
 
     private func askUserToTrustHostKey(_ record: HostKeyRecord) async -> Bool {
-        await withCheckedContinuation { continuation in
-            pendingHostKey = PendingHostKeyPrompt(record: record) { approved in
-                self.pendingHostKey = nil
+        pendingHostKey?.resolve(false)
+        return await withCheckedContinuation { continuation in
+            pendingHostKey = PendingHostKeyPrompt(payload: record) { [weak self] approved in
+                self?.pendingHostKey = nil
                 continuation.resume(returning: approved)
             }
         }
     }
 
     func askUserConfirmation(_ request: StepConfirmationRequest) async -> Bool {
-        await withCheckedContinuation { continuation in
-            pendingConfirmation = PendingConfirmation(request: request) { approved in
-                self.pendingConfirmation = nil
+        pendingConfirmation?.resolve(false)
+        return await withCheckedContinuation { continuation in
+            pendingConfirmation = PendingConfirmation(payload: request) { [weak self] approved in
+                self?.pendingConfirmation = nil
                 continuation.resume(returning: approved)
             }
         }

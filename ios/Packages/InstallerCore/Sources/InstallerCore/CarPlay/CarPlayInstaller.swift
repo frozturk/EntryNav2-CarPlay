@@ -240,7 +240,7 @@ public struct CarPlayInstaller: Sendable {
         confirm: @escaping ConfirmHandler,
         onLog: @escaping LogHandler
     ) async throws {
-        let dryRun = try await client.execute(CarPlayCommands.uninstallDryRun, onOutput: onLog)
+        let dryRun = try await client.execute(CarPlayCommands.uninstallDryRun(keepData: keepData), onOutput: onLog)
         guard dryRun.succeeded else {
             throw CarPlayInstallerError.stepFailed(
                 step: .dryRun,

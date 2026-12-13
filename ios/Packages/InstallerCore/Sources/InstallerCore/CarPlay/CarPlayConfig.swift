@@ -6,6 +6,8 @@ public enum ConfigValueKind: Equatable, Sendable {
     case choice([String])
     case text(maxLength: Int)
     case absolutePath
+    case usbPortName
+    case mfiI2cSpec
 }
 
 public struct CarPlayConfigKeySpec: Equatable, Sendable, Identifiable {
@@ -15,6 +17,8 @@ public struct CarPlayConfigKeySpec: Equatable, Sendable, Identifiable {
     public let kind: ConfigValueKind
     public let defaultValue: String
     public let help: String
+    /// When true, setting value to "" omits the key from `carplay.conf` instead of writing `key=`.
+    public let omitWhenEmpty: Bool
 
     public var id: String { key }
 
@@ -24,7 +28,8 @@ public struct CarPlayConfigKeySpec: Equatable, Sendable, Identifiable {
         section: String,
         kind: ConfigValueKind,
         defaultValue: String,
-        help: String
+        help: String,
+        omitWhenEmpty: Bool = false
     ) {
         self.key = key
         self.label = label
@@ -32,6 +37,7 @@ public struct CarPlayConfigKeySpec: Equatable, Sendable, Identifiable {
         self.kind = kind
         self.defaultValue = defaultValue
         self.help = help
+        self.omitWhenEmpty = omitWhenEmpty
     }
 }
 
@@ -68,15 +74,16 @@ public struct ConfigDiffLine: Equatable, Sendable, Identifiable {
 }
 
 /// Parser, validator, serializer, and diff generator for `/var/local/data/CarPlay/carplay.conf`.
-/// Keys and ranges match `include/carplay/platform/safe_mode.hpp` and `src/platform/safe_mode.cpp`.
+/// Keys and ranges match `include/carplay/platform/safe_mode.hpp`, `src/platform/safe_mode.cpp`,
+/// `src/platform/usb_host.cpp`, and `src/platform/mfi_i2c.cpp`.
 public enum CarPlayConfigSchema {
     public static let specs: [CarPlayConfigKeySpec] = [
         // Transport
         .init(key: "enabled", label: "Daemon Enabled", section: "Transport", kind: .bool, defaultValue: "1", help: "Master enable switch for carplayd."),
         .init(key: "wired", label: "Wired USB CarPlay", section: "Transport", kind: .bool, defaultValue: "0", help: "Enable CarPlay over certified Lightning/USB-C data cable."),
         .init(key: "wireless", label: "Wireless CarPlay", section: "Transport", kind: .bool, defaultValue: "0", help: "Enable wireless CarPlay over Bluetooth SPP + wland AP."),
-        .init(key: "mfi_i2c", label: "MFi Coprocessor I2C", section: "Transport", kind: .text(maxLength: 64), defaultValue: "/dev/i2c-0:0x10", help: "Leave default for wired MFi auth; empty opts out."),
-        .init(key: "usb_port", label: "USB Port Filter", section: "Transport", kind: .text(maxLength: 32), defaultValue: "", help: "Optional USB port name (empty = auto)."),
+        .init(key: "mfi_i2c", label: "MFi Coprocessor I2C", section: "Transport", kind: .mfiI2cSpec, defaultValue: "/dev/i2c-0:0x10", help: "Format: /dev/i2c-0:0x10 (empty value explicitly opts out)."),
+        .init(key: "usb_port", label: "USB Port Filter", section: "Transport", kind: .usbPortName, defaultValue: "", help: "Optional USB port name like 1-1 or 1-1.2 (empty = auto)."),
         .init(key: "wired_available_current_ma", label: "USB Charge Current (mA)", section: "Transport", kind: .intRange(500...2400), defaultValue: "1000", help: "Advertised USB charge current (500–2400 mA)."),
         .init(key: "wired_fast_reattach", label: "Fast USB Reattach", section: "Transport", kind: .bool, defaultValue: "1", help: "Speed up reconnection after unplug/replug."),
         .init(key: "usb_cfg_hold", label: "USB Config Hold", section: "Transport", kind: .bool, defaultValue: "1", help: "Hold USB configuration via udev rule."),
@@ -91,7 +98,7 @@ public enum CarPlayConfigSchema {
         .init(key: "oem_label", label: "OEM Icon Label", section: "Display & UI", kind: .text(maxLength: 32), defaultValue: "", help: "Custom label for the OEM return icon (ASCII, max 32 chars)."),
         .init(key: "oem_icon", label: "OEM Icon Path", section: "Display & UI", kind: .absolutePath, defaultValue: "", help: "Optional absolute path to custom square PNG icon."),
         .init(key: "kombi_nav", label: "6WA Cluster Guidance", section: "Display & UI", kind: .bool, defaultValue: "1", help: "Send turn-by-turn navigation arrows to F-series 6WA cluster."),
-        .init(key: "right_hand_drive", label: "Right-Hand Drive Override", section: "Display & UI", kind: .choice(["", "0", "1"]), defaultValue: "", help: "Empty = auto-detect from vehicle coding."),
+        .init(key: "right_hand_drive", label: "Right-Hand Drive Override", section: "Display & UI", kind: .choice(["", "0", "1"]), defaultValue: "", help: "Empty = auto-detect from vehicle coding.", omitWhenEmpty: true),
         .init(key: "vehicle_model", label: "Vehicle Model Override", section: "Display & UI", kind: .text(maxLength: 48), defaultValue: "", help: "Empty = auto-detect (printable ASCII, max 48 chars)."),
         .init(key: "wireless_frame_pacing_ms", label: "Wireless Frame Pacing (ms)", section: "Display & UI", kind: .intRange(0...50), defaultValue: "25", help: "Frame pacing interval for wireless video (0–50 ms)."),
 
@@ -107,6 +114,8 @@ public enum CarPlayConfigSchema {
     public static let specsByKey: [String: CarPlayConfigKeySpec] = Dictionary(
         uniqueKeysWithValues: specs.map { ($0.key, $0) }
     )
+
+    private static let usbPortRegex = try! NSRegularExpression(pattern: #"^[0-9]+-[0-9]+(\.[0-9]+)*$"#)
 
     public static func validate(key: String, value: String) throws {
         // `safe_mode.cpp` strips '#' to end-of-line unconditionally, so '#' in any value truncates it.
@@ -145,6 +154,40 @@ public enum CarPlayConfigSchema {
                     throw CarPlayConfigError.invalidValue(key: key, reason: "Expected an absolute path without '..'.")
                 }
             }
+        case .usbPortName:
+            if !value.isEmpty {
+                let range = NSRange(value.startIndex..<value.endIndex, in: value)
+                guard value.count <= 32, usbPortRegex.firstMatch(in: value, range: range) != nil else {
+                    throw CarPlayConfigError.invalidValue(key: key, reason: "Expected USB port name like '1-1' or '1-1.2'.")
+                }
+            }
+        case .mfiI2cSpec:
+            if !value.isEmpty {
+                try validateMfiI2cSpec(key: key, value: value)
+            }
+        }
+    }
+
+    private static func validateMfiI2cSpec(key: String, value: String) throws {
+        let parts = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let path = String(parts[0])
+        guard path.hasPrefix("/"),
+              !path.contains(".."),
+              !path.contains(" "),
+              !path.contains("\t") else {
+            throw CarPlayConfigError.invalidValue(key: key, reason: "Expected device path like '/dev/i2c-0:0x10'.")
+        }
+        if parts.count == 2 {
+            let addrStr = String(parts[1])
+            let addr: Int?
+            if addrStr.lowercased().hasPrefix("0x") {
+                addr = Int(addrStr.dropFirst(2), radix: 16)
+            } else {
+                addr = Int(addrStr, radix: 10)
+            }
+            guard let parsed = addr, (0x01...0x7f).contains(parsed) else {
+                throw CarPlayConfigError.invalidValue(key: key, reason: "I2C address must be a 7-bit address (0x01..0x7f).")
+            }
         }
     }
 }
@@ -152,12 +195,14 @@ public enum CarPlayConfigSchema {
 public struct CarPlayConfigDocument: Equatable, Sendable {
     public var rawLines: [String]
     public var values: [String: String]
+    public var removedKeys: Set<String>
 
     public init(rawText: String = "") throws {
         let lines = rawText.isEmpty
             ? []
             : rawText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
         self.rawLines = lines
+        self.removedKeys = []
         var parsed: [String: String] = [:]
 
         for (idx, rawLine) in lines.enumerated() {
@@ -190,12 +235,20 @@ public struct CarPlayConfigDocument: Equatable, Sendable {
     public mutating func setValue(_ newValue: String, for key: String) throws {
         let trimmed = newValue.trimmingCharacters(in: .whitespaces)
         try CarPlayConfigSchema.validate(key: key, value: trimmed)
-        values[key] = trimmed
+        if trimmed.isEmpty && CarPlayConfigSchema.specsByKey[key]?.omitWhenEmpty == true {
+            values.removeValue(forKey: key)
+            removedKeys.insert(key)
+        } else {
+            removedKeys.remove(key)
+            values[key] = trimmed
+        }
     }
 
     /// Serializes while preserving existing comments, ordering, and unknown keys.
+    /// Deduplicates any repeated keys in the original file so later lines cannot override an edit.
     public func serialize() -> String {
         var remaining = values
+        var emittedKeys = Set<String>()
         var outLines: [String] = []
 
         for rawLine in rawLines {
@@ -208,7 +261,15 @@ public struct CarPlayConfigDocument: Equatable, Sendable {
             let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
             if let eqIdx = trimmed.firstIndex(of: "=") {
                 let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+                if removedKeys.contains(key) {
+                    continue
+                }
+                if emittedKeys.contains(key) {
+                    // Drop duplicate occurrences of a key we already emitted.
+                    continue
+                }
                 if let updated = remaining.removeValue(forKey: key) {
+                    emittedKeys.insert(key)
                     outLines.append("\(key)=\(updated)")
                     continue
                 }
@@ -229,7 +290,6 @@ public struct CarPlayConfigDocument: Equatable, Sendable {
             }
         }
 
-        // Remove trailing empty lines and end with a single newline.
         while outLines.last?.isEmpty == true {
             outLines.removeLast()
         }

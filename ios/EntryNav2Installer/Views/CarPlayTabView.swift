@@ -179,7 +179,7 @@ struct CarPlayTabView: View {
             Button {
                 showDiagnostics = true
             } label: {
-                Label("Live Logs & Redacted Report", systemImage: "doc.text.magnifyingglass")
+                Label("Redacted Diagnostic Report", systemImage: "doc.text.magnifyingglass")
             }
             .disabled(!installerVM.isConnected)
 

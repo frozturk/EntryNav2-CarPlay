@@ -7,11 +7,13 @@ final class EthernetNetworkMonitor: ObservableObject {
     @Published private(set) var hasWiredEthernet: Bool = false
     @Published private(set) var statusDescription: String = "Checking network..."
 
-    private let monitor = NWPathMonitor()
+    private var monitor: NWPathMonitor?
     private let queue = DispatchQueue(label: "io.github.oguzkarcan.entrynav2.netmon")
 
     func start() {
-        monitor.pathUpdateHandler = { [weak self] path in
+        stop()
+        let newMonitor = NWPathMonitor()
+        newMonitor.pathUpdateHandler = { [weak self] path in
             let wired = path.availableInterfaces.contains { $0.type == .wiredEthernet }
             let desc: String
             if wired {
@@ -26,18 +28,23 @@ final class EthernetNetworkMonitor: ObservableObject {
                 self?.statusDescription = desc
             }
         }
-        monitor.start(queue: queue)
+        newMonitor.start(queue: queue)
+        monitor = newMonitor
     }
 
     func stop() {
-        monitor.cancel()
+        monitor?.cancel()
+        monitor = nil
     }
 }
 
 /// Probes TCP port 22 on link-local ENET hosts using Network.framework.
 struct NWPortProber: PortProbing {
     func isSSHOpen(host: String, port: Int, timeout: TimeInterval) async -> Bool {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return false }
+        guard let validPort = UInt16(exactly: port),
+              let nwPort = NWEndpoint.Port(rawValue: validPort) else {
+            return false
+        }
         let params = NWParameters.tcp
         params.requiredInterfaceType = .wiredEthernet
 

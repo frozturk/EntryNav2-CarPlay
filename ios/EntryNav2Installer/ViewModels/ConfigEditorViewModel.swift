@@ -7,6 +7,7 @@ final class ConfigEditorViewModel: ObservableObject {
     @Published private(set) var originalText: String = ""
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var isSaving: Bool = false
+    @Published private(set) var canSave: Bool = false
     @Published var statusMessage: String?
     @Published var errorMessage: String?
 
@@ -19,26 +20,39 @@ final class ConfigEditorViewModel: ObservableObject {
     }
 
     var hasChanges: Bool {
-        originalText != document.serialize()
+        canSave && originalText != document.serialize()
     }
 
     func load(using client: any SSHClientProtocol) async {
         isLoading = true
+        canSave = false
         errorMessage = nil
         statusMessage = nil
         defer { isLoading = false }
 
         do {
+            let existsRes = try await client.execute(CarPlayCommands.checkConfigExists)
+            let exists = existsRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "EXISTS"
+            if !exists {
+                document = (try? CarPlayConfigDocument(rawText: "")) ?? CarPlayConfigDocument.empty
+                originalText = ""
+                canSave = true
+                statusMessage = "No existing carplay.conf found; editing safe defaults."
+                return
+            }
+
             let data = try await client.download(remotePath: CarPlayCommands.remoteConfigPath)
-            let text = String(data: data, encoding: .utf8) ?? ""
+            guard let text = String(data: data, encoding: .utf8) else {
+                errorMessage = "carplay.conf is not valid UTF-8; refusing to overwrite."
+                return
+            }
             document = try CarPlayConfigDocument(rawText: text)
             originalText = text
+            canSave = true
             statusMessage = "Loaded carplay.conf from head unit."
         } catch {
-            // File may not exist yet on a fresh install; start from safe defaults.
-            document = (try? CarPlayConfigDocument(rawText: "")) ?? CarPlayConfigDocument.empty
-            originalText = ""
-            statusMessage = "No existing carplay.conf found; editing safe defaults."
+            // Do not silently reset to empty defaults on SSH or syntax error; block saving to prevent data loss.
+            errorMessage = "Failed to load carplay.conf: \(error.localizedDescription)"
         }
     }
 
@@ -52,6 +66,7 @@ final class ConfigEditorViewModel: ObservableObject {
     }
 
     func save(using client: any SSHClientProtocol) async {
+        guard canSave else { return }
         isSaving = true
         errorMessage = nil
         statusMessage = nil

@@ -6,7 +6,9 @@ import NIO
 import NIOSSH
 
 /// Production SSH client backed by Citadel (`swift-nio-ssh`).
-/// Enforces TOFU host-key pinning via `TOFUHostKeyVerifier` before completing any connection.
+/// Enforces TOFU host-key pinning via `TOFUHostKeyVerifier` without being raced by Citadel's
+/// 10-second handshake timeout: an unknown host key fails the initial probe cleanly, prompts
+/// the user without timeout pressure, and reconnects once pinned.
 actor CitadelSSHClient: SSHClientProtocol {
     typealias HostKeyApprovalHandler = @Sendable (HostKeyRecord) async -> Bool
 
@@ -29,22 +31,39 @@ actor CitadelSSHClient: SSHClientProtocol {
         try config.validate()
         await disconnect()
 
+        do {
+            try await attemptConnect(config: config, password: password)
+        } catch let probe as UnknownHostKeyProbeError {
+            let approved = await onUnknownHostKey(probe.record)
+            guard approved else {
+                throw SSHTransportError.hostKeyRejected
+            }
+            try await hostKeyVerifier.trust(probe.record)
+            try await attemptConnect(config: config, password: password)
+        }
+    }
+
+    private func attemptConnect(config: ConnectionConfig, password: String) async throws {
         let validator = TOFUNIOHostKeyValidator(
             host: config.host,
             port: config.port,
-            verifier: hostKeyVerifier,
-            onUnknownHostKey: onUnknownHostKey
+            verifier: hostKeyVerifier
         )
 
-        let settings = SSHClientSettings(
+        var settings = SSHClientSettings(
             host: config.host,
             port: config.port,
             authenticationMethod: { .passwordBased(username: config.username, password: password) },
             hostKeyValidator: .custom(validator)
         )
+        // EntryNav2 runs older Debian 7 / 2014-era SSH servers that commonly require
+        // ssh-rsa, diffie-hellman-group14-sha1/sha256, or aes128-ctr.
+        settings.algorithms = .all
 
         do {
             self.client = try await SSHClient.connect(to: settings)
+        } catch let probe as UnknownHostKeyProbeError {
+            throw probe
         } catch let err as SSHTransportError {
             throw err
         } catch {
@@ -58,11 +77,11 @@ actor CitadelSSHClient: SSHClientProtocol {
     ) async throws -> SSHCommandResult {
         guard let client else { throw SSHTransportError.notConnected }
 
+        var stdout = ""
+        var stderr = ""
+
         do {
             let streams = try await client.executeCommandStream(command)
-            var stdout = ""
-            var stderr = ""
-
             for try await chunk in streams {
                 switch chunk {
                 case .stdout(let buffer):
@@ -77,7 +96,13 @@ actor CitadelSSHClient: SSHClientProtocol {
             }
             return SSHCommandResult(command: command, exitCode: 0, stdout: stdout, stderr: stderr)
         } catch let exitErr as SSHClient.CommandFailed {
-            return SSHCommandResult(command: command, exitCode: Int32(exitErr.exitCode), stdout: "", stderr: exitErr.localizedDescription)
+            // Preserve all streamed stdout/stderr emitted before the non-zero exit status.
+            return SSHCommandResult(
+                command: command,
+                exitCode: Int32(exitErr.exitCode),
+                stdout: stdout,
+                stderr: stderr.isEmpty ? exitErr.localizedDescription : stderr
+            )
         } catch {
             let desc = error.localizedDescription.lowercased()
             if desc.contains("closed") || desc.contains("eof") || desc.contains("reset") {
@@ -91,21 +116,51 @@ actor CitadelSSHClient: SSHClientProtocol {
         guard let client else { throw SSHTransportError.notConnected }
         do {
             let sftp = try await client.openSFTP()
-            try await sftp.withFile(filePath: remotePath, flags: [.write, .create, .truncate]) { file in
-                var buffer = ByteBufferAllocator().buffer(capacity: data.count)
-                buffer.writeBytes(data)
-                try await file.write(buffer)
+            do {
+                try await sftp.withFile(filePath: remotePath, flags: [.write, .create, .truncate]) { file in
+                    var buffer = ByteBufferAllocator().buffer(capacity: data.count)
+                    buffer.writeBytes(data)
+                    try await file.write(buffer)
+                }
+                try? await sftp.close()
+            } catch {
+                try? await sftp.close()
+                throw error
             }
-            try? await sftp.close()
         } catch {
-            // Fallback: base64 stream over SSH exec if SFTP subsystem is unavailable on older head units
-            let b64 = data.base64EncodedString()
-            let escapedPath = remotePath.replacingOccurrences(of: "'", with: "'\\''")
-            let cmd = "printf '%s' '\(b64)' | base64 -d > '\(escapedPath)'"
-            let res = try await execute(cmd, onOutput: nil)
+            // Chunked base64 fallback (<= 24 KiB raw -> <= 32 KiB base64 per exec) to stay well
+            // below Linux MAX_ARG_STRLEN (128 KiB) and SSH channel packet limits on older head units.
+            try await uploadChunkedBase64(data: data, remotePath: remotePath)
+        }
+    }
+
+    private func uploadChunkedBase64(data: Data, remotePath: String) async throws {
+        let escapedPath = remotePath.replacingOccurrences(of: "'", with: "'\\''")
+        let tmpPath = "\(escapedPath).b64.tmp"
+
+        let initRes = try await execute(": > '\(tmpPath)'", onOutput: nil)
+        guard initRes.succeeded else {
+            throw SSHTransportError.uploadFailed(initRes.combinedOutput)
+        }
+
+        let chunkSize = 24 * 1024
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + chunkSize, data.count)
+            let chunk = data.subdata(in: offset..<end)
+            let b64 = chunk.base64EncodedString()
+            let res = try await execute("printf '%s' '\(b64)' >> '\(tmpPath)'", onOutput: nil)
             guard res.succeeded else {
+                _ = try? await execute("rm -f '\(tmpPath)'", onOutput: nil)
                 throw SSHTransportError.uploadFailed(res.combinedOutput)
             }
+            offset = end
+        }
+
+        let decodeRes = try await execute("base64 -d '\(tmpPath)' > '\(escapedPath)' && rm -f '\(tmpPath)'", onOutput: nil)
+        guard decodeRes.succeeded else {
+            _ = try? await execute("rm -f '\(tmpPath)'", onOutput: nil)
+            throw SSHTransportError.uploadFailed(decodeRes.combinedOutput)
         }
     }
 
@@ -113,11 +168,16 @@ actor CitadelSSHClient: SSHClientProtocol {
         guard let client else { throw SSHTransportError.notConnected }
         do {
             let sftp = try await client.openSFTP()
-            let buffer = try await sftp.withFile(filePath: remotePath, flags: .read) { file in
-                try await file.readAll()
+            do {
+                let buffer = try await sftp.withFile(filePath: remotePath, flags: .read) { file in
+                    try await file.readAll()
+                }
+                try? await sftp.close()
+                return Data(buffer: buffer)
+            } catch {
+                try? await sftp.close()
+                throw error
             }
-            try? await sftp.close()
-            return Data(buffer: buffer)
         } catch {
             let escapedPath = remotePath.replacingOccurrences(of: "'", with: "'\\''")
             let res = try await execute("base64 '\(escapedPath)'", onOutput: nil)
@@ -137,22 +197,19 @@ actor CitadelSSHClient: SSHClientProtocol {
     }
 }
 
+private struct UnknownHostKeyProbeError: Error, Sendable {
+    let record: HostKeyRecord
+}
+
 private final class TOFUNIOHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
     private let host: String
     private let port: Int
     private let verifier: TOFUHostKeyVerifier
-    private let onUnknownHostKey: CitadelSSHClient.HostKeyApprovalHandler
 
-    init(
-        host: String,
-        port: Int,
-        verifier: TOFUHostKeyVerifier,
-        onUnknownHostKey: @escaping CitadelSSHClient.HostKeyApprovalHandler
-    ) {
+    init(host: String, port: Int, verifier: TOFUHostKeyVerifier) {
         self.host = host
         self.port = port
         self.verifier = verifier
-        self.onUnknownHostKey = onUnknownHostKey
     }
 
     func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
@@ -160,8 +217,9 @@ private final class TOFUNIOHostKeyValidator: NIOSSHClientServerAuthenticationDel
         _ = hostKey.write(to: &buffer)
         let keyBytes = Data(buffer: buffer)
         let digest = SHA256.hash(data: keyBytes)
-        let fingerprint = "SHA256:" + Data(digest).base64EncodedString()
-        let algorithm = String(describing: type(of: hostKey))
+        // Strip '=' padding to match OpenSSH `ssh-keygen -lf` SHA256 fingerprint format.
+        let fingerprint = "SHA256:" + Data(digest).base64EncodedString().trimmingCharacters(in: CharacterSet(charactersIn: "="))
+        let algorithm = Self.parseSSHAlgorithmName(from: keyBytes) ?? "ssh-unknown"
 
         Task {
             let result = await verifier.verify(
@@ -174,17 +232,9 @@ private final class TOFUNIOHostKeyValidator: NIOSSHClientServerAuthenticationDel
             case .trusted:
                 validationCompletePromise.succeed(())
             case .unknownHost(let record):
-                let approved = await onUnknownHostKey(record)
-                if approved {
-                    do {
-                        try await verifier.trust(record)
-                        validationCompletePromise.succeed(())
-                    } catch {
-                        validationCompletePromise.fail(error)
-                    }
-                } else {
-                    validationCompletePromise.fail(SSHTransportError.hostKeyRejected)
-                }
+                // Fail probe immediately so the user can review the fingerprint without hitting
+                // Citadel's 10s handshake timeout; `connect()` will prompt and reconnect once trusted.
+                validationCompletePromise.fail(UnknownHostKeyProbeError(record: record))
             case .mismatch(let expected, let actual):
                 validationCompletePromise.fail(
                     SSHTransportError.hostKeyMismatch(
@@ -194,5 +244,14 @@ private final class TOFUNIOHostKeyValidator: NIOSSHClientServerAuthenticationDel
                 )
             }
         }
+    }
+
+    /// Reads the leading SSH wire-format string (uint32 big-endian length + ASCII algorithm name).
+    private static func parseSSHAlgorithmName(from wireBytes: Data) -> String? {
+        guard wireBytes.count >= 4 else { return nil }
+        let length = wireBytes.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard length > 0, length <= 64, wireBytes.count >= 4 + Int(length) else { return nil }
+        let nameData = wireBytes.subdata(in: 4..<(4 + Int(length)))
+        return String(data: nameData, encoding: .utf8)
     }
 }

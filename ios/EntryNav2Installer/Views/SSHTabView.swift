@@ -45,6 +45,7 @@ struct SSHTabView: View {
                             .autocorrectionDisabled()
                             .submitLabel(.send)
                             .onSubmit {
+                                guard !installerVM.isBusy else { return }
                                 Task { await terminalVM.runCommand(using: installerVM.sshClient) }
                             }
 
@@ -54,7 +55,7 @@ struct SSHTabView: View {
                             Image(systemName: "arrow.up.circle.fill")
                                 .font(.title2)
                         }
-                        .disabled(terminalVM.isRunning || terminalVM.commandInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(installerVM.isBusy || terminalVM.isRunning || terminalVM.commandInput.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                     .padding(12)
                 }

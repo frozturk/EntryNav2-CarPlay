@@ -7,7 +7,8 @@ import Foundation
 /// - Separatorless 12-hex MACs in MAC/BT/Wi-Fi key=value contexts
 /// - IPv6 link-local addresses (`fe80::...`, which embed the interface MAC)
 /// - 17-character VINs (both uppercase and lowercase)
-/// - Credentials (`ssid=`, `passwd=`, `password=`, `psk=`, `wpa_passphrase=`, `secret=`, `key=`)
+/// - Credentials (`ssid=`, `passwd=`, `password=`, `psk=`, `wpa_passphrase=`, `secret=`, `key=`, `token=`), quoted or unquoted
+/// - Device names (`device_name=`, `bt_name=`)
 /// - Apple UDIDs (40-hex or 8-16 hyphenated)
 /// - Non-`169.254.x.x` IPv4 addresses (preserving `127.0.0.1` and `0.0.0.0`)
 public enum LogRedactor {
@@ -22,8 +23,8 @@ public enum LogRedactor {
             return Rule(regex: regex, replacement: replacement)
         }
         return [
-            // Key/value secrets and Wi-Fi credentials
-            make(#"(?i)\b(ssid|passwd|password|psk|wpa_passphrase|passphrase|secret|auth_key|api_key)\s*([=:])\s*[^\s,;\"']+"#, "$1$2<REDACTED>"),
+            // Key/value secrets, Wi-Fi credentials, tokens, and device names (supports double-quoted, single-quoted, and unquoted values)
+            make(#"(?i)\b(ssid|passwd|password|psk|wpa_passphrase|passphrase|secret|auth_key|api_key|key|token|device_name|bt_name)\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;"']+)"#, "$1$2<REDACTED>"),
 
             // BlueZ device paths: dev_AA_BB_CC_DD_EE_FF
             make(#"\bdev_(?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2}\b"#, "dev_<REDACTED_MAC>"),

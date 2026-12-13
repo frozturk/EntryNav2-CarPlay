@@ -61,7 +61,7 @@ struct ConfigEditorView: View {
             switch spec.kind {
             case .bool:
                 Toggle(spec.label, isOn: Binding(
-                    get: { current == "1" || current.lowercased() == "true" },
+                    get: { ["1", "true", "yes", "on"].contains(current.lowercased()) },
                     set: { vm.update(key: spec.key, value: $0 ? "1" : "0") }
                 ))
             case .choice(let options):
@@ -73,7 +73,7 @@ struct ConfigEditorView: View {
                         Text(opt.isEmpty ? "(auto)" : opt).tag(opt)
                     }
                 }
-            case .intRange, .text, .absolutePath:
+            case .intRange, .text, .absolutePath, .usbPortName, .mfiI2cSpec:
                 HStack {
                     Text(spec.label)
                     Spacer()

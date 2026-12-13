@@ -36,8 +36,11 @@ public enum CarPlayCommands {
     public static let checkKillSwitchStatus =
         "[ -f /var/local/data/CarPlay/killswitch ] && echo ACTIVE || echo INACTIVE"
 
-    public static let uninstallDryRun =
-        "sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run"
+    public static func uninstallDryRun(keepData: Bool) -> String {
+        keepData
+            ? "sh /var/local/data/CarPlay/.install-backup/uninstall.sh --keep-data --dry-run"
+            : "sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run"
+    }
 
     public static func uninstall(keepData: Bool) -> String {
         keepData
@@ -48,8 +51,8 @@ public enum CarPlayCommands {
     public static let ensureConfigDirAndBackup =
         "mkdir -p /var/local/data/CarPlay && ([ -f /var/local/data/CarPlay/carplay.conf ] && cp -p /var/local/data/CarPlay/carplay.conf /var/local/data/CarPlay/carplay.conf.bak || true)"
 
-    public static let liveLogTail =
-        "tail -n 100 -f /var/local/data/CarPlay/app.log /tmp/entry-carplay-service.log 2>&1"
+    public static let checkConfigExists =
+        "[ -f /var/local/data/CarPlay/carplay.conf ] && echo EXISTS || echo MISSING"
 
     public static let headUnitVersion = "cat /etc/version 2>/dev/null || echo unknown"
 }

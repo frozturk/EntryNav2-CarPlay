@@ -1,0 +1,78 @@
+name: iOS Installer CI
+
+on:
+  push:
+    branches: [main, feat/ios-installer]
+    paths:
+      - "ios/**"
+      - "docs/IOS_INSTALLER*.md"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "docs/IOS_INSTALLER*.md"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-tests:
+    name: InstallerCore Swift Tests
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run Swift tests
+        working-directory: ios/Packages/InstallerCore
+        run: swift test --verbose
+
+  ios-build:
+    name: Build iOS App & Unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 30
+    needs: core-tests
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app (arm64)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project EntryNav2Installer.xcodeproj \
+            -scheme EntryNav2Installer \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA for sideloading
+        working-directory: ios
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/EntryNav2Installer.app build/ipa/Payload/
+          (cd build/ipa && zip -qr EntryNav2Installer-unsigned.ipa Payload)
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: EntryNav2Installer-unsigned-ipa
+          path: ios/build/ipa/EntryNav2Installer-unsigned.ipa
+          retention-days: 14

@@ -76,7 +76,7 @@ Bounded rotating logs (`Keep logs`), one-click `Copy logs to USB stick`, and Ed2
 
 1. **Requirements:** BMW `HU_ENTRYNAV2` (EntryEvo), ENET cable (`root@169.254.1.0` SSH access), and a certified Lightning or USB-C **data** cable for wired CarPlay.
 2. **Download** the latest release archive (`entrynav2-carplay-v0.3.1-armhf.tar.gz`) from [Releases](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
-3. **Check & install once over SSH** (`--compat` → `--dry-run` → `--mode safe` → `systemctl reboot`); see [Installation](#installation) below and [docs/CAR_VISIT.md](docs/CAR_VISIT.md).
+3. **Check & install once over SSH** (`--compat` → `--dry-run` → `--mode safe` → `systemctl reboot`); see [Installation](#installation) below, [docs/CAR_VISIT.md](docs/CAR_VISIT.md), or the [iOS Installer app guide](docs/IOS_INSTALLER.md) to install directly from an iPhone over ENET.
 4. **Enable wired or wireless** in `/var/local/data/CarPlay/carplay.conf` (or toggle *USB cable instead of wireless* in the iDrive menu). Wired mode uses the head unit's MFi chip (`mfi_i2c=/dev/i2c-0:0x10`) automatically; set `mfi_i2c=` (empty) only to opt out.
 5. **Start:** In iDrive, open **Media → Apple CarPlay → Start Apple CarPlay**.
 

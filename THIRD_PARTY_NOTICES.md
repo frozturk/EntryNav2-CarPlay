@@ -20,6 +20,7 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY 
 - **Notice:**
   > Required Notice: Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Auto
 - **Scope:** BMW `HU_ENTRYNAV2` platform/HAL integration patterns, RHMI HMI integration, Wayland/IVI Volume Pill overlay, safe-mode deployment guards, vehicle coding detection, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP bindings.
+- **Method only (no code copied):** the fast head unit restart over vMOST in `head_unit_restart.cpp` and the loader check before a USB update follow the approach found and described by Jiraiya43; they are independent GPL-3.0-or-later implementations.
 
 ### DiPlay
 - **Source:** <https://github.com/shihabal3amri/DiPlay>

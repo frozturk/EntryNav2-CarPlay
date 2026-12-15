@@ -120,6 +120,26 @@ static const char* const kReleaseUpdateKeyHex =
 /// Loads trusted Ed25519 update public keys (built-in + optional `<data_dir>/update-pubkey.hex`).
 std::vector<Ed25519PublicKeyBytes> loadTrustedUpdateKeys(const std::string& data_dir);
 
+/// Finds the newest valid archive among the `entrynav2-carplay-*.tar` files of `stick_root`. The
+/// rest of the name is free ("... (1).tar"): the version is the signed one inside the file.
+/// Returns kUpdateNewer when one was found (whatever its version), else kUpdateNoPackage, kUpdateInvalid or kUpdateIncompatible.
+UsbUpdateResult selectUpdateArchive(const std::string& stick_root,
+                                    const std::vector<Ed25519PublicKeyBytes>& trusted_keys,
+                                    VerifiedUpdatePackage& pkg_out,
+                                    std::string& error_out);
+
+/// Missing libraries, versions and symbols in the output of the dynamic loader's trace mode.
+/// `program` is replaced by "<program>" so that two copies of a file can be compared.
+std::vector<std::string> loaderProblems(const std::string& output, const std::string& program);
+
+/// Asks the unit's loader, without running anything, whether the new programs would start. A
+/// problem the installed copy has too does not count. The files are placed below `tmp_dir`.
+UsbUpdateResult checkPrograms(const VerifiedUpdatePackage& pkg,
+                              const std::string& target_root,
+                              const std::string& loader,
+                              const std::string& tmp_dir,
+                              std::string& error_out);
+
 /// Stages `.new` files, reads back & verifies SHA-256, persists pending-swap list, and renames
 /// atomically into `target_root` (`"/"` on car, temp dir in unit tests).
 UsbUpdateResult applyVerifiedUpdateToRoot(const VerifiedUpdatePackage& pkg,

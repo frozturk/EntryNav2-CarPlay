@@ -4,6 +4,7 @@
 #include "carplay/airplay_crypto.hpp"
 #include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/file_util.hpp"
+#include "carplay/platform/head_unit_restart.hpp"
 #include "carplay/platform/update_flow.hpp"
 #include "carplay/platform/usb_update.hpp"
 #include "test_support.hpp"
@@ -11,6 +12,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <string>
 #include <vector>
@@ -298,11 +305,13 @@ TEST_CASE(updateFlowTwoPressAndSafetyGuards) {
              static_cast<int>(flow.poll(110L, stopped_ok)));
     CHECK_EQ(plat::rhmi::kTextUpdateInstalling, flow.textId());
 
-    // Install succeeds -> Restarting -> after 60 s switches to RestartByHand.
+    // Install succeeds -> Restarting -> after 240 s switches to RestartByHand.
     flow.helperExited(static_cast<int>(plat::kUpdateInstalled), 115L);
     CHECK_EQ(plat::rhmi::kTextUpdateRestarting, flow.textId());
     CHECK(flow.blocksCarPlayStart());
-    flow.poll(180L, stopped_ok);
+    flow.poll(354L, stopped_ok);
+    CHECK_EQ(plat::rhmi::kTextUpdateRestarting, flow.textId());
+    flow.poll(355L, stopped_ok);
     CHECK_EQ(plat::rhmi::kTextUpdateRestartByHand, flow.textId());
 }
 
@@ -326,6 +335,249 @@ TEST_CASE(releaseKeyIsBuiltInAndDataDirAddsAnother) {
 
     removeTempDir(empty_dir);
 }
+
+#ifndef _WIN32
+namespace {
+
+void putFile(const std::string& path, const std::string& data) {
+    CHECK(plat::writeFileAtomic(path, reinterpret_cast<const uint8_t*>(data.data()), data.size()));
+}
+
+// vMOST message as libvmostclient hands it over.
+struct RawMsg {
+    uint16_t addr;
+    uint8_t fblock;
+    uint8_t inst;
+    uint16_t fkt;
+    uint32_t op;
+    uint16_t len;
+    const uint8_t* data;
+};
+
+struct FakeM4 {
+    int fds[2];
+    plat::VmostCallback cb;
+    void* user;
+    std::vector<std::string> answers;  // payloads after the request
+    int send_result;
+    int process_result;
+    plat::VmostMsgOut sent;
+    std::string sent_data;
+    int sends;
+    int disconnects;
+} g_m4;
+
+int m4Connect(plat::VmostCallback cb, void* user, int) {
+    g_m4.cb = cb;
+    g_m4.user = user;
+    return 0;
+}
+int m4Register(uint8_t, uint8_t) { return 0; }
+int m4Fd(int* fd) {
+    *fd = g_m4.fds[0];
+    return 0;
+}
+int m4Process() {
+    char c;
+    if (read(g_m4.fds[0], &c, 1) != 1 || g_m4.process_result != 0) return -1;
+    const std::string a = g_m4.answers.front();
+    g_m4.answers.erase(g_m4.answers.begin());
+    RawMsg m;
+    memset(&m, 0, sizeof(m));
+    m.addr = 0x0100U;
+    m.fblock = 0xFDU;
+    m.inst = 0x41U;
+    m.fkt = 0xC00U;
+    m.op = plat::kMostOpStatus;
+    m.len = static_cast<uint16_t>(a.size());
+    m.data = reinterpret_cast<const uint8_t*>(a.data());
+    g_m4.cb(&m, g_m4.user);
+    return 0;
+}
+int m4Disconnect() {
+    ++g_m4.disconnects;
+    return 0;
+}
+int m4Send(void* msg) {
+    g_m4.sent = *static_cast<plat::VmostMsgOut*>(msg);
+    g_m4.sent_data.assign(reinterpret_cast<const char*>(g_m4.sent.data), g_m4.sent.len);
+    ++g_m4.sends;
+    for (size_t i = 0; i < g_m4.answers.size(); ++i) {
+        if (write(g_m4.fds[1], "x", 1) != 1) return -1;
+    }
+    return g_m4.send_result;
+}
+
+plat::HardResetReply askM4(const std::vector<std::string>& answers, int send_result = 0,
+                           int process_result = 0) {
+    g_m4 = FakeM4();
+    CHECK_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, g_m4.fds));
+    g_m4.answers = answers;
+    g_m4.send_result = send_result;
+    g_m4.process_result = process_result;
+    plat::VmostApi api;
+    api.connect = &m4Connect;
+    api.shadowRegister = &m4Register;
+    api.shadowDeregister = &m4Register;
+    api.fileDescriptorGet = &m4Fd;
+    api.processMessages = &m4Process;
+    api.disconnect = &m4Disconnect;
+    api.send = &m4Send;
+    plat::VmostClient vmost;
+    vmost.setApiOverride(&api);
+    const plat::HardResetReply r = plat::requestHardReset(vmost, 60, 60);
+    close(g_m4.fds[0]);
+    close(g_m4.fds[1]);
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE(archiveNameIsFreeAndNewestValidOneWins) {
+    uint8_t seed[32];
+    memset(seed, 7, sizeof(seed));
+    uint8_t secret[64];
+    plat::Ed25519PublicKeyBytes key;
+    crypto_ed25519_key_pair(secret, key.bytes, seed);
+    const std::vector<plat::Ed25519PublicKeyBytes> keys(1U, key);
+    const std::string bin = makeFakeArm32Elf(false, plat::kEntryNav2Interpreter);
+    const std::string so = makeFakeArm32Elf(true, NULL);
+    const std::string dir = makeTempDir("usb_names");
+    plat::VerifiedUpdatePackage pkg;
+    std::string err;
+
+    CHECK_EQ(static_cast<int>(plat::kUpdateNoPackage),
+             static_cast<int>(plat::selectUpdateArchive(dir, keys, pkg, err)));
+    // Without our prefix it is not ours.
+    putFile(dir + "/update.tar", buildSignedTestArchive("9.0.0", secret, bin, so, "x"));
+    CHECK_EQ(static_cast<int>(plat::kUpdateNoPackage),
+             static_cast<int>(plat::selectUpdateArchive(dir, keys, pkg, err)));
+
+    // Damaged alone: refused, with the reason.
+    putFile(dir + "/entrynav2-carplay-9.9.9.tar",
+            buildSignedTestArchive("9.9.9", secret, bin, so, "x", true));
+    CHECK_EQ(static_cast<int>(plat::kUpdateInvalid),
+             static_cast<int>(plat::selectUpdateArchive(dir, keys, pkg, err)));
+    CHECK(err.find("signature") != std::string::npos);
+
+    // Browser-renamed copies are accepted; the signed version decides, not the name.
+    putFile(dir + "/entrynav2-carplay-0.4.0-beta.9 (1).tar",
+            buildSignedTestArchive("0.4.0-beta.10", secret, bin, so, "x"));
+    putFile(dir + "/entrynav2-carplay-0.5.0.tar",
+            buildSignedTestArchive("0.4.0-beta.9", secret, bin, so, "x"));
+    CHECK_EQ(static_cast<int>(plat::kUpdateNewer),
+             static_cast<int>(plat::selectUpdateArchive(dir, keys, pkg, err)));
+    CHECK_EQ(std::string("0.4.0-beta.10"), pkg.manifest.version);
+    CHECK(err.empty());
+    removeTempDir(dir);
+}
+
+TEST_CASE(loaderCheckRefusesOnlyNewProblems) {
+    const std::vector<std::string> p = plat::loaderProblems(
+        "\tlibdl.so.2 => /lib/libdl.so.2 (0x76f0)\n"
+        "\tlibnope.so.1 => not found\n"
+        "undefined symbol: foo\t(/tmp/x/program)\n"
+        "/tmp/x/program: /lib/libc.so.6: version `GLIBC_2.17' not found (required by /tmp/x/program)\n",
+        "/tmp/x/program");
+    REQUIRE(p.size() == 3U);
+    CHECK_EQ(std::string("libnope.so.1 => not found"), p[0]);
+    CHECK_EQ(std::string("undefined symbol: foo\t(<program>)"), p[1]);
+    CHECK(p[2].find("/tmp/x") == std::string::npos);
+
+    // The host's own loader, on this test program and on a copy that needs an unknown library.
+    const char* const loaders[] = {"/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1",
+                                   "/lib/ld-linux-armhf.so.3"};
+    std::string loader;
+    for (size_t i = 0; i < 3U && loader.empty(); ++i) {
+        if (plat::pathExists(loaders[i])) loader = loaders[i];
+    }
+    std::vector<uint8_t> self;
+    if (loader.empty() ||
+        plat::readFileBounded("/proc/self/exe", 64U * 1024U * 1024U, self) != plat::kFileReadOk) {
+        return;
+    }
+    const std::string good(self.begin(), self.end());
+    std::string bad = good;
+    const std::string lib("libstdc++.so.6\0", 15);
+    const size_t at = bad.find(lib);
+    REQUIRE(at != std::string::npos);
+    bad.replace(at, lib.size() - 1U, "libnothere.so6");
+
+    const std::string dir = makeTempDir("usb_loader");
+    const std::string tmp = dir + "/tmp";
+    REQUIRE(mkdir(tmp.c_str(), 0755) == 0);
+    plat::VerifiedUpdatePackage pkg;
+    plat::UpdateManifestFile mf;
+    mf.rel_path = "carplayd";
+    mf.mode = 0755U;
+    mf.sha256_hex = "a";
+    pkg.manifest.files.push_back(mf);
+    pkg.contents.push_back(good);
+    std::string err;
+    CHECK_EQ(static_cast<int>(plat::kUpdateNewer),
+             static_cast<int>(plat::checkPrograms(pkg, dir, loader, tmp, err)));
+    CHECK_EQ(std::string(), err);
+
+    pkg.contents[0] = bad;
+    CHECK_EQ(static_cast<int>(plat::kUpdateIncompatible),
+             static_cast<int>(plat::checkPrograms(pkg, dir, loader, tmp, err)));
+    CHECK(err.find("libnothere.so6") != std::string::npos);
+    putFile(dir + "/carplayd", good);
+    CHECK_EQ(static_cast<int>(plat::kUpdateIncompatible),
+             static_cast<int>(plat::checkPrograms(pkg, dir, loader, tmp, err)));
+
+    // The installed copy has the same problem and evidently runs: not a reason to refuse.
+    putFile(dir + "/carplayd", bad);
+    CHECK_EQ(static_cast<int>(plat::kUpdateNewer),
+             static_cast<int>(plat::checkPrograms(pkg, dir, loader, tmp, err)));
+    pkg.contents[0] = "not a program";
+    CHECK_EQ(static_cast<int>(plat::kUpdateIncompatible),
+             static_cast<int>(plat::checkPrograms(pkg, dir, loader, tmp, err)));
+
+    CHECK_EQ(0, rmdir(tmp.c_str()));  // nothing left behind
+    CHECK(getenv("LD_TRACE_LOADED_OBJECTS") == NULL);
+    CHECK_EQ(static_cast<int>(plat::kUpdateFailed),
+             static_cast<int>(plat::checkPrograms(pkg, dir, loader, tmp, err)));
+    removeTempDir(dir);
+}
+
+TEST_CASE(fastRestartRequestAndAnswers) {
+    const std::string ok("\xF4\x63\x51\x01", 4);
+    const std::string pending("\xF4\x63\x7F\x11\x78", 5);
+    const std::string refused("\xF4\x63\x7F\x11\x22", 5);
+    const std::string unrelated("\xF4\x63\x62\xF1\x90", 5);
+    std::vector<std::string> a;
+
+    CHECK_EQ(static_cast<int>(plat::kHardResetNoReply), static_cast<int>(askM4(a)));
+    CHECK_EQ(1, g_m4.sends);
+    CHECK_EQ(1, g_m4.disconnects);
+    CHECK_EQ(static_cast<unsigned>(0x0100U), static_cast<unsigned>(g_m4.sent.addr));
+    CHECK_EQ(0xFDU, static_cast<unsigned>(g_m4.sent.fblock));
+    CHECK_EQ(0x04U, static_cast<unsigned>(g_m4.sent.inst));
+    CHECK_EQ(0xC00U, static_cast<unsigned>(g_m4.sent.fkt));
+    CHECK_EQ(0U, static_cast<unsigned>(g_m4.sent.op));
+    CHECK_EQ(std::string("\xF4\x63\x11\x01", 4), g_m4.sent_data);
+
+    a.push_back(unrelated);
+    CHECK_EQ(static_cast<int>(plat::kHardResetNoReply), static_cast<int>(askM4(a)));
+    a.push_back(pending);
+    CHECK_EQ(static_cast<int>(plat::kHardResetPending), static_cast<int>(askM4(a)));
+    a.push_back(ok);
+    CHECK_EQ(static_cast<int>(plat::kHardResetAccepted), static_cast<int>(askM4(a)));
+    a[2] = refused;
+    CHECK_EQ(static_cast<int>(plat::kHardResetRefused), static_cast<int>(askM4(a)));
+    CHECK_EQ(static_cast<int>(plat::kHardResetNotSent), static_cast<int>(askM4(a, -1)));
+    // The library dropped the link: sent, unanswered, and no second disconnect.
+    CHECK_EQ(static_cast<int>(plat::kHardResetNoReply), static_cast<int>(askM4(a, 0, -1)));
+    CHECK_EQ(0, g_m4.disconnects);
+
+    CHECK_EQ(0, plat::restartFallbackDelaySec(plat::kHardResetNotSent));
+    CHECK_EQ(0, plat::restartFallbackDelaySec(plat::kHardResetRefused));
+    CHECK_EQ(30, plat::restartFallbackDelaySec(plat::kHardResetNoReply));
+    CHECK_EQ(120, plat::restartFallbackDelaySec(plat::kHardResetPending));
+    CHECK_EQ(120, plat::restartFallbackDelaySec(plat::kHardResetAccepted));
+}
+#endif
 
 int main() {
     return test_support::runAll("test_usb_update");

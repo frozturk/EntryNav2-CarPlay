@@ -23,6 +23,7 @@
 #include "carplay/airplay_crypto.hpp"
 #include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/file_util.hpp"
+#include "carplay/platform/head_unit_restart.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/log_copy.hpp"
 #include "carplay/platform/service_contract.hpp"
@@ -300,34 +301,60 @@ void writeReportFile(const std::string& path, const std::string& text) {
     writeFileAtomic(path, reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 
-std::string findBestArchiveOnStick(const std::string& stick_root) {
+const size_t kMaxArchiveCandidates = 16U;
+
+std::vector<std::string> archiveNamesOnStick(const std::string& stick_root) {
+    std::vector<std::string> names;
     DIR* d = opendir(stick_root.c_str());
     if (d == NULL) {
-        return std::string();
+        return names;
     }
-    std::string best_ver;
-    std::string best_path;
-    const size_t pfx_len = strlen(kUpdateArchivePrefix);
     struct dirent* ent = NULL;
     while ((ent = readdir(d)) != NULL) {
         const std::string name = ent->d_name;
-        if (name.size() <= pfx_len + 4U) {
-            continue;
-        }
-        if (name.compare(0U, pfx_len, kUpdateArchivePrefix) != 0 || !endsWith(name, ".tar")) {
-            continue;
-        }
-        const std::string ver = name.substr(pfx_len, name.size() - pfx_len - 4U);
-        if (!isValidSemVer(ver)) {
-            continue;
-        }
-        if (best_ver.empty() || compareSemVer(ver, best_ver) > 0) {
-            best_ver = ver;
-            best_path = stick_root + "/" + name;
+        if (name.compare(0U, strlen(kUpdateArchivePrefix), kUpdateArchivePrefix) == 0 &&
+            endsWith(name, ".tar")) {
+            names.push_back(name);
         }
     }
     closedir(d);
-    return best_path;
+    std::sort(names.rbegin(), names.rend());
+    if (names.size() > kMaxArchiveCandidates) {
+        names.resize(kMaxArchiveCandidates);
+    }
+    return names;
+}
+
+std::vector<std::string> traceProgram(const std::string& loader, const std::string& program) {
+    // The loader inherits these; nothing else is started meanwhile.
+    setenv("LD_LIBRARY_PATH", "/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib", 0);
+    setenv("LD_TRACE_LOADED_OBJECTS", "1", 1);
+    setenv("LD_WARN", "yes", 1);
+    setenv("LD_BIND_NOW", "yes", 1);
+    std::vector<std::string> args(1U, program);
+    std::string out;
+    CommandReport report;
+    const bool ok = runCommand(loader, args, out, 30000, &report);
+    unsetenv("LD_TRACE_LOADED_OBJECTS");
+    unsetenv("LD_WARN");
+    unsetenv("LD_BIND_NOW");
+    std::vector<std::string> problems = loaderProblems(report.text, program);
+    if (!ok && problems.empty()) {
+        problems.push_back(report.timed_out ? "the loader did not finish" : "the loader failed");
+    }
+    return problems;
+}
+
+UsbUpdateResult loadPackageFromStick(const std::string& stick,
+                                     const std::string& base,
+                                     VerifiedUpdatePackage& pkg,
+                                     std::string& err) {
+    const UsbUpdateResult found =
+        selectUpdateArchive(stick, loadTrustedUpdateKeys(base), pkg, err);
+    if (found != kUpdateNewer) {
+        return found;
+    }
+    return checkPrograms(pkg, "/", kEntryNav2Interpreter, "/tmp", err);
 }
 #endif
 
@@ -836,6 +863,137 @@ std::vector<Ed25519PublicKeyBytes> loadTrustedUpdateKeys(const std::string& data
     return keys;
 }
 
+UsbUpdateResult selectUpdateArchive(const std::string& stick_root,
+                                    const std::vector<Ed25519PublicKeyBytes>& trusted_keys,
+                                    VerifiedUpdatePackage& pkg_out,
+                                    std::string& error_out) {
+    pkg_out = VerifiedUpdatePackage();
+    error_out.clear();
+#ifdef _WIN32
+    (void)stick_root;
+    (void)trusted_keys;
+    return kUpdateNoPackage;
+#else
+    const std::vector<std::string> names = archiveNamesOnStick(stick_root);
+    if (names.empty()) {
+        return kUpdateNoPackage;
+    }
+    UsbUpdateResult result = kUpdateInvalid;
+    for (size_t i = 0U; i < names.size(); ++i) {
+        std::string err;
+        VerifiedUpdatePackage pkg;
+        {
+            std::vector<uint8_t> raw;
+            if (readFileBounded(stick_root + "/" + names[i], kUpdateMaxArchiveBytes, raw) !=
+                    kFileReadOk || raw.empty()) {
+                err = "cannot read the file";
+            } else {
+                verifyUpdateArchive(std::string(raw.begin(), raw.end()), trusted_keys, pkg, err, true);
+            }
+        }
+        if (!err.empty()) {
+            CARPLAY_LOG_WARN("update", "USB archive %s rejected: %s", names[i].c_str(), err.c_str());
+            error_out += names[i] + ": " + err + "\n";
+            if (result == kUpdateInvalid && err.find("ELF") != std::string::npos) {
+                result = kUpdateIncompatible;
+            }
+            continue;
+        }
+        if (result != kUpdateNewer ||
+            compareSemVer(pkg.manifest.version, pkg_out.manifest.version) > 0) {
+            pkg_out = pkg;
+            result = kUpdateNewer;
+        }
+    }
+    if (result == kUpdateNewer) {
+        error_out.clear();
+    }
+    return result;
+#endif
+}
+
+std::vector<std::string> loaderProblems(const std::string& output, const std::string& program) {
+    static const char* const kSigns[] = {"not found", "undefined symbol", "not defined in file",
+                                         "error while loading"};
+    std::vector<std::string> problems;
+    std::istringstream lines(output);
+    std::string line;
+    while (std::getline(lines, line)) {
+        bool bad = false;
+        for (size_t i = 0U; i < sizeof(kSigns) / sizeof(kSigns[0]); ++i) {
+            bad = bad || line.find(kSigns[i]) != std::string::npos;
+        }
+        if (!bad) {
+            continue;
+        }
+        size_t at = 0U;
+        while (!program.empty() && (at = line.find(program, at)) != std::string::npos) {
+            line.replace(at, program.size(), "<program>");
+            at += strlen("<program>");
+        }
+        const size_t start = line.find_first_not_of(" \t");
+        problems.push_back(line.substr(start));
+    }
+    return problems;
+}
+
+UsbUpdateResult checkPrograms(const VerifiedUpdatePackage& pkg,
+                              const std::string& target_root,
+                              const std::string& loader,
+                              const std::string& tmp_dir,
+                              std::string& error_out) {
+#ifdef _WIN32
+    (void)pkg;
+    (void)target_root;
+    (void)loader;
+    (void)tmp_dir;
+    (void)error_out;
+    return kUpdateNewer;
+#else
+    std::string dir = tmp_dir + "/entrycarplay-update-XXXXXX";
+    std::vector<char> name(dir.begin(), dir.end());
+    name.push_back('\0');
+    if (mkdtemp(&name[0]) == NULL) {
+        error_out = "cannot create a temporary folder for the loader check\n";
+        return kUpdateFailed;
+    }
+    dir = &name[0];
+    const std::string root = (target_root == "/") ? std::string() : target_root;
+    const std::string copy = dir + "/program";
+    UsbUpdateResult result = kUpdateNewer;
+    std::set<std::string> done;
+    for (size_t i = 0U; i < pkg.manifest.files.size(); ++i) {
+        const UpdateManifestFile& mf = pkg.manifest.files[i];
+        if (mf.mode != 0755U || !done.insert(mf.sha256_hex).second) {
+            continue;
+        }
+        if (!writeFileSyncedMode(copy, pkg.contents[i].data(), pkg.contents[i].size(), 0755U)) {
+            error_out += "cannot write the temporary copy of " + mf.rel_path + "\n";
+            result = kUpdateFailed;
+            break;
+        }
+        const std::vector<std::string> now = traceProgram(loader, copy);
+        if (now.empty()) {
+            continue;
+        }
+        const std::string installed = root + "/" + mf.rel_path;
+        std::vector<std::string> before;
+        if (pathExists(installed)) {
+            before = traceProgram(loader, installed);
+        }
+        for (size_t k = 0U; k < now.size(); ++k) {
+            if (std::find(before.begin(), before.end(), now[k]) == before.end()) {
+                error_out += mf.rel_path + " would not start: " + now[k] + "\n";
+                result = kUpdateIncompatible;
+            }
+        }
+    }
+    unlink(copy.c_str());
+    rmdir(dir.c_str());
+    return result;
+#endif
+}
+
 UsbUpdateResult applyVerifiedUpdateToRoot(const VerifiedUpdatePackage& pkg,
                                           const std::string& target_root,
                                           const std::string& pending_file,
@@ -952,23 +1110,15 @@ int checkUpdateFromUsbMain(const std::string& data_dir) {
     if (stick.empty()) {
         return static_cast<int>(kUpdateNoStick);
     }
-    const std::string tar_path = findBestArchiveOnStick(stick);
-    if (tar_path.empty()) {
-        return static_cast<int>(kUpdateNoPackage);
-    }
-    std::vector<uint8_t> raw;
-    if (readFileBounded(tar_path, kUpdateMaxArchiveBytes, raw) != kFileReadOk || raw.empty()) {
-        return static_cast<int>(kUpdateInvalid);
-    }
-    const std::vector<Ed25519PublicKeyBytes> keys = loadTrustedUpdateKeys(base);
     VerifiedUpdatePackage pkg;
     std::string err;
-    const std::string archive_str(raw.begin(), raw.end());
-    if (!verifyUpdateArchive(archive_str, keys, pkg, err, true)) {
-        CARPLAY_LOG_WARN("update", "USB archive %s rejected: %s", tar_path.c_str(), err.c_str());
-        writeReportFile(base + "/update-report.txt", "check failed: " + err + "\n");
-        return static_cast<int>(
-            err.find("ELF") != std::string::npos ? kUpdateIncompatible : kUpdateInvalid);
+    const UsbUpdateResult loaded = loadPackageFromStick(stick, base, pkg, err);
+    if (loaded != kUpdateNewer) {
+        if (!err.empty()) {
+            CARPLAY_LOG_WARN("update", "USB update rejected: %s", err.c_str());
+            writeReportFile(base + "/update-report.txt", "check failed: " + err);
+        }
+        return static_cast<int>(loaded);
     }
     const int cmp = compareSemVer(pkg.manifest.version, contract::kVersion);
     if (cmp > 0) {
@@ -1013,9 +1163,7 @@ int installUpdateFromUsbMain(const std::string& data_dir) {
             sync();
         }
         if (res == kUpdateInstalled) {
-            std::string dummy;
-            std::vector<std::string> rargs;
-            runCommand("/sbin/reboot", rargs, dummy, 3000);
+            restartHeadUnitDetached(base, report_path);
         }
         return static_cast<int>(res);
     }
@@ -1023,25 +1171,17 @@ int installUpdateFromUsbMain(const std::string& data_dir) {
     if (stick.empty()) {
         return static_cast<int>(kUpdateNoStick);
     }
-    const std::string tar_path = findBestArchiveOnStick(stick);
-    if (tar_path.empty()) {
-        return static_cast<int>(kUpdateNoPackage);
-    }
-    std::vector<uint8_t> raw;
-    if (readFileBounded(tar_path, kUpdateMaxArchiveBytes, raw) != kFileReadOk || raw.empty()) {
-        return static_cast<int>(kUpdateInvalid);
-    }
-    const std::vector<Ed25519PublicKeyBytes> keys = loadTrustedUpdateKeys(base);
     VerifiedUpdatePackage pkg;
     std::string err;
-    const std::string archive_str(raw.begin(), raw.end());
-    if (!verifyUpdateArchive(archive_str, keys, pkg, err, true)) {
-        report = "install refused: " + err + "\n";
-        writeReportFile(report_path, report);
-        writeReportFile(stick + "/EntryCarPlay-update.txt", report);
-        sync();
-        return static_cast<int>(
-            err.find("ELF") != std::string::npos ? kUpdateIncompatible : kUpdateInvalid);
+    const UsbUpdateResult loaded = loadPackageFromStick(stick, base, pkg, err);
+    if (loaded != kUpdateNewer) {
+        if (!err.empty()) {
+            report = "install refused: " + err;
+            writeReportFile(report_path, report);
+            writeReportFile(stick + "/EntryCarPlay-update.txt", report);
+            sync();
+        }
+        return static_cast<int>(loaded);
     }
 
     if (mount(NULL, "/", NULL, MS_REMOUNT, NULL) != 0) {
@@ -1057,9 +1197,7 @@ int installUpdateFromUsbMain(const std::string& data_dir) {
     sync();
 
     if (res == kUpdateInstalled) {
-        std::string dummy;
-        std::vector<std::string> rargs;
-        runCommand("/sbin/reboot", rargs, dummy, 3000);
+        restartHeadUnitDetached(base, report_path);
     }
     return static_cast<int>(res);
 #endif

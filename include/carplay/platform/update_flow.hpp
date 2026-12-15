@@ -20,7 +20,7 @@ public:
     static const long kConfirmWindowSec = 30L;
     static const long kMessageHoldSec = 15L;
     static const long kStopTimeoutSec = 45L;
-    static const long kRebootPromptSec = 60L;
+    static const long kRebootPromptSec = 240L;  // the fallback restart comes up to ~130 s late
 
     enum Action {
         kActionNone = 0,

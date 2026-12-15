@@ -169,6 +169,8 @@ EntryNav2-CarPlay is free and open source. If it helped you and you would like t
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor%20on-GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/oguzkarcan)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-oguzkarcan-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/oguzkarcan)
 
+**iPhone installer on the App Store:** the app already exists, and I would like to publish it on the App Store so it is easier to install. Apple charges $99 a year for a developer account, and donations will go toward that first. Apple still has to approve the app, so I can't promise a release or a date. Until then, you can [install it yourself for free](docs/IOS_INSTALLER.md).
+
 ## Acknowledgements
 
 - **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)** by **Jiraiya43** (`PolyForm-Noncommercial-1.0.0`) — huge thanks for the foundational `HU_ENTRYNAV2` research and platform integration reference: RHMI HMI plugin ABI, Wayland/IVI Volume Pill overlay, vehicle coding auto-detection, safe-mode deployment guards, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP platform bindings.

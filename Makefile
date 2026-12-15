@@ -96,7 +96,7 @@ TEST_HDRS   := $(wildcard tests/*.hpp)
 TEST_SRCS := $(sort $(wildcard tests/test_*.cpp))
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%$(BIN_EXT),$(TEST_SRCS))
 
-.PHONY: all core platform daemon hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp
+.PHONY: all core platform daemon speaker-test hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp
 
 all: test-host
 
@@ -133,6 +133,13 @@ $(BUILD_DIR)/mono_%.o: third_party/monocypher/%.c | $(BUILD_DIR)
 
 $(DAEMON_BIN): src/daemon/main.cpp $(PLATFORM_LIB) $(CORE_LIB) $(PUBLIC_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
+
+# Stand-alone bench tool for the car (issue #13); not part of any package.
+SPEAKER_TEST_VERSION ?= 1
+speaker-test: $(BUILD_DIR)/speaker-test
+
+$(BUILD_DIR)/speaker-test: src/tools/speaker_test.cpp $(PLATFORM_LIB) $(CORE_LIB) $(PUBLIC_HDRS) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DSPEAKER_TEST_VERSION='"$(SPEAKER_TEST_VERSION)"' $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
 
 # The plugin is loaded into HmiMain3D: export only the entry points that carry an
 # explicit default-visibility attribute, never the statically linked core/platform/

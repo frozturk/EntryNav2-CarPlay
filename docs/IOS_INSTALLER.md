@@ -10,7 +10,7 @@ Install, configure, and troubleshoot `EntryNav2-CarPlay` directly from your iPho
 
 ## Getting the App
 
-1. **Sideloading (free):** Download `EntryNav2Installer-unsigned.ipa` from the CI artifacts or GitHub Releases and install it with **AltStore**, **SideStore**, or **Sideloadly**.
+1. **Sideloading (free):** Sign in to GitHub, open the newest successful [iOS Installer CI run](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ios.yml?query=is%3Asuccess), and download `EntryNav2Installer-unsigned-ipa` under **Artifacts**. Unzip it and install the `.ipa` file with **AltStore**, **SideStore**, or **Sideloadly**. GitHub deletes these builds after 14 days; if none is left, build the app from source.
 2. **Build from source with Xcode:**
    ```sh
    brew install xcodegen

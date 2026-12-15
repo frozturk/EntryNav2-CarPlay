@@ -34,7 +34,7 @@ std::string readBootId(const std::string& path) {
 }
 
 uint8_t carPlayInterface(const std::string& data_dir, uint8_t def) {
-    const std::string s = readBootId(joinPath(data_dir, kEnableFile));  // trimmed file content
+    const std::string s = readBootId(joinPath(data_dir, kOptionsFile));  // trimmed file content
     if (s.size() == 7U && s.compare(0U, 6U, "iface=") == 0 && s[6] >= '0' && s[6] <= '9') {
         return static_cast<uint8_t>(s[6] - '0');
     }

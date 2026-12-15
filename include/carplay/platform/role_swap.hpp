@@ -10,8 +10,8 @@
 // interfaces. Endpoint traffic goes through socketpairs to a helper process
 // (`carplayd --role-swap-helper`), which owns all kernel state and always restores host mode.
 //
-// Off unless <data_dir>/role_swap exists. A file, not a carplay.conf key: older carplayd builds
-// refuse to start on unknown keys, and going back to one must stay possible.
+// On unless <data_dir>/role_swap.disabled exists. A file, not a carplay.conf key: older carplayd
+// builds refuse to start on unknown keys, and going back to one must stay possible.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -28,7 +28,7 @@ namespace platform {
 
 namespace role_swap {
 
-static const char* const kEnableFile = "role_swap";
+static const char* const kOptionsFile = "role_swap";
 static const char* const kTrialFile = "role_swap.trial";
 static const char* const kDisabledFile = "role_swap.disabled";
 static const char* const kLockFile = "/run/entry-carplayd-rswap.lock";
@@ -46,12 +46,12 @@ static const uint8_t kDataFailed = 'e';
 
 static const size_t kMaxTransfer = 16384U;
 
-/// True if the previous attempt ended with a head-unit reset (trial file from another boot); then
+/// True if role swaps are off: the previous attempt ended with a head-unit reset (trial file from another boot); then
 /// the disabled file is written. Also true if it already exists.
 bool checkDisabled(const std::string& data_dir, const std::string& boot_id);
 std::string readBootId(const std::string& path = kBootIdFile);
 
-/// USB interface number to identify with in iAP2. The enable file may contain "iface=N" to try
+/// USB interface number to identify with in iAP2. The optional options file may contain "iface=N" to try
 /// another number on the car without a new build; otherwise `def`.
 uint8_t carPlayInterface(const std::string& data_dir, uint8_t def);
 

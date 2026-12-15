@@ -311,7 +311,7 @@ TEST_CASE(resetGuardDisablesAfterAnotherBoot) {
 TEST_CASE(interfaceNumberOverride) {
     const std::string dir = makeTempDir();
     REQUIRE(!dir.empty());
-    const std::string f = joinPath(dir, role_swap::kEnableFile);
+    const std::string f = joinPath(dir, role_swap::kOptionsFile);
     CHECK_EQ(1, static_cast<int>(role_swap::carPlayInterface(dir, 1U)));
     REQUIRE(writeFileAtomic(f, reinterpret_cast<const uint8_t*>("iface=0\n"), 8U));
     CHECK_EQ(0, static_cast<int>(role_swap::carPlayInterface(dir, 1U)));

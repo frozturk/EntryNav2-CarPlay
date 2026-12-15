@@ -249,6 +249,8 @@ static const int kParkAssistOn = 1;
 static const int kScreenUnknown = -1;
 // hmi.graphicalContext visibleContext of iDrive's FM station page (auto-raised by AF tuner).
 static const int kRadioStationScreen = 523;
+// iDrive's incoming call popup (answer / decline), drawn over our blank state (issue #12).
+static const int kIncomingCallScreen = 510;
 
 class HoldIo {
 public:

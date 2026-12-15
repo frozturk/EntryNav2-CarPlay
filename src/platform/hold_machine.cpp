@@ -497,8 +497,11 @@ void HoldMachine::poll(const ServiceState& service, long now) {
         // iDrive is back on our blank state: an earlier departure was transient, not a hard key.
         left_seen_ = 0;
     }
+    // During a call CarPlay stays up, except while it rings: the controller then drives iDrive's
+    // popup, and the picture on top would send the same press to the iPhone too.
     updatePopupPeek(!rose && !fell && overlay && holding_ && blank &&
-                        !cp_focused_ && !in_call_ && !cameraWins() && !under_popup_ && !popup_open_,
+                        !cp_focused_ && (!in_call_ || screen_ == kIncomingCallScreen) &&
+                        !cameraWins() && !under_popup_ && !popup_open_,
                     overlay,
                     now);
     if (rose) {

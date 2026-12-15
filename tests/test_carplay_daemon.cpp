@@ -716,6 +716,61 @@ TEST_CASE(testHoldMachineAndCdsParsers) {
     }
 }
 
+// Issue #12: iDrive's incoming call popup has the focus, so the controller drives it. While CarPlay's
+// picture stayed on top, the same press also went to the iPhone and the call was hung up.
+TEST_CASE(holdMachineStepsAsideForIncomingCallPopup) {
+    MockHoldIo io;
+    plat::HoldMachine hold(io);
+    io.service = plat::ServiceState("connected", 3003, 1);
+    hold.gearChanged(0, 100L);
+    hold.tellService(io.service);
+    hold.showAndHold("start", 100L);
+    hold.screenChanged(50002);
+    hold.carPlayVisible(true, 101L);
+    hold.carPlayFocus(true);
+    hold.poll(io.service, 101L);
+    io.clearOutputs();
+
+    // Ringing: the popup takes the focus and the picture makes room for it.
+    hold.callChanged(true, 102L);
+    hold.screenChanged(plat::kIncomingCallScreen);
+    hold.carPlayFocus(false);
+    hold.poll(io.service, 102L);
+    REQUIRE(io.sent.size() == 1U);
+    CHECK_EQ(std::string("popup 1"), io.sent[0]);
+    CHECK(!hold.pictureOnTop(io.service));
+    hold.poll(io.service, 103L);
+    CHECK_EQ(static_cast<size_t>(1U), io.sent.size());
+    CHECK(io.events.empty());
+    io.clearOutputs();
+
+    // Answered: iDrive keeps the focus on "Active calls", CarPlay's picture comes back.
+    hold.screenChanged(50002);
+    hold.screenChanged(508);
+    hold.poll(io.service, 104L);
+    REQUIRE(io.sent.size() == 1U);
+    CHECK_EQ(std::string("popup 0"), io.sent[0]);
+    CHECK(hold.pictureOnTop(io.service));
+    io.clearOutputs();
+    hold.poll(io.service, 105L);
+    CHECK(io.sent.empty());
+    CHECK(io.events.empty());
+
+    // Declined: the call is over and the focus comes back.
+    hold.screenChanged(plat::kIncomingCallScreen);
+    hold.poll(io.service, 106L);
+    REQUIRE(io.sent.size() == 1U);
+    CHECK_EQ(std::string("popup 1"), io.sent[0]);
+    io.clearOutputs();
+    hold.callChanged(false, 107L);
+    hold.screenChanged(50002);
+    hold.carPlayFocus(true);
+    hold.poll(io.service, 107L);
+    REQUIRE(io.sent.size() == 1U);
+    CHECK_EQ(std::string("popup 0"), io.sent[0]);
+    CHECK(hold.pictureOnTop(io.service));
+}
+
 // =================================================================================================
 // 5. HMI Plugin Shared Library (libEntryCarPlay.so) ABI, Guards & Mock Framework Lifecycle
 // =================================================================================================

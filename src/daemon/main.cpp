@@ -21,6 +21,7 @@
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/log_copy.hpp"
 #include "carplay/platform/net_compat.hpp"
+#include "carplay/platform/role_swap.hpp"
 #include "carplay/platform/usb_config_hold.hpp"
 #include "carplay/platform/usb_update.hpp"
 #include "carplay/platform/wired_firewall.hpp"
@@ -212,6 +213,10 @@ int main(int argc, char** argv) {
     // alpha.9: car-native Wi-Fi AP switch (vMOST WLAN 0xA0.01), same one-connection reason.
     if (argc == 4 && strcmp(argv[1], "--wlan-ap") == 0) {
         return carplay::platform::wlanApHelperMain(argv[2], argv[3]);
+    }
+    // USB role swap for wireless dongles (role_swap.hpp): owns and restores the USB controller.
+    if (argc >= 6 && strcmp(argv[1], carplay::platform::role_swap::kHelperFlag) == 0) {
+        return carplay::platform::roleSwapHelperMain(argc - 2, argv + 2);
     }
     CliOverrides cli;
 

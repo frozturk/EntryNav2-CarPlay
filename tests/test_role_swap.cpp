@@ -1,0 +1,709 @@
+// Host tests for the USB role swap wrapper (role_swap.hpp). The helper process is replaced by the
+// far ends of the socketpairs, so the kernel side (role_swap_helper.cpp) is not exercised here.
+
+#include "test_support.hpp"
+
+#ifndef __linux__
+int main() { return 0; }  // the feature is Linux only
+#else
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <string>
+#include <vector>
+
+#include "carplay/cdc_ncm.hpp"
+#include "carplay/platform/file_util.hpp"
+#include "carplay/platform/reactor.hpp"
+#include "carplay/platform/role_swap.hpp"
+#include "carplay/platform/usb_carplay_bridge.hpp"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+using namespace carplay;
+using namespace carplay::platform;
+
+namespace {
+
+// ---- fakes ----------------------------------------------------------------------------------------
+
+class FakeRealHost : public UsbHostInterface {
+public:
+    FakeRealHost()
+        : starts(0),
+          stops(0),
+          open(true),
+          accept_carplay_switch(false),
+          offer_role_swap(true),
+          role_swap_queries(0),
+          listener(NULL) {}
+
+    int starts;
+    int stops;
+    bool open;
+    bool accept_carplay_switch;
+    bool offer_role_swap;
+    int role_swap_queries;
+    UsbDeviceInfo info;
+    usb::DeviceDescriptor desc;
+    std::vector<usb::ConfigurationDescriptor> configs;
+
+    UsbHostListener* listener;
+    virtual bool start(Reactor&, UsbHostListener* l) {
+        ++starts;
+        listener = l;
+        return true;
+    }
+    virtual void stop() {
+        ++stops;
+        open = false;
+    }
+    virtual bool isDeviceOpen() const { return open; }
+    virtual const UsbDeviceInfo& currentDevice() const { return info; }
+    virtual const usb::DeviceDescriptor& deviceDescriptor() const { return desc; }
+    virtual const std::vector<usb::ConfigurationDescriptor>& configurations() const {
+        return configs;
+    }
+    virtual bool setConfiguration(uint8_t) { return true; }
+    virtual bool switchConfiguration(uint8_t, uint8_t, bool, bool, UsbClaimStatus& st,
+                                     std::string& drv) {
+        st = kUsbClaimOk;
+        drv.clear();
+        return true;
+    }
+    virtual bool claimInterface(uint8_t, bool) { return true; }
+    virtual bool claimInterfaceWithStatus(uint8_t, bool, bool, UsbClaimStatus& st,
+                                          std::string& drv) {
+        st = kUsbClaimOk;
+        drv.clear();
+        return true;
+    }
+    virtual bool releaseInterface(uint8_t) { return true; }
+    virtual bool setInterface(uint8_t, uint8_t) { return true; }
+    virtual bool resetDevice() { return true; }
+    virtual bool controlTransfer(uint8_t type, uint8_t req, uint16_t, uint16_t,
+                                 std::vector<uint8_t>& data, uint32_t, int* actual) {
+        if (type == kUsbVendorDeviceIn && req == 0x53U) {
+            ++role_swap_queries;
+            if (!offer_role_swap) {
+                return false;  // stall
+            }
+            data.assign(4U, 0U);
+            data[0] = 1U;
+            if (actual != NULL) {
+                *actual = 4;
+            }
+            return true;
+        }
+        return false;
+    }
+    virtual bool readStringDescriptor(uint8_t, std::string&) { return false; }
+    virtual bool queryActiveConfiguration(uint8_t& v) {
+        v = 2U;
+        return true;
+    }
+    virtual bool queryAppleUsbMode(std::vector<uint8_t>&) { return false; }
+    virtual bool requestCarPlayModeSwitch(const AppleCarPlaySwitchRequest&) {
+        return accept_carplay_switch;
+    }
+    virtual uint64_t submitBulkIn(uint8_t, size_t, void*) { return 77U; }
+    virtual uint64_t submitBulkOut(uint8_t, const uint8_t*, size_t, bool, void*) { return 78U; }
+    virtual bool discardUrb(uint64_t) { return true; }
+    virtual void ignoreCurrentDevice() {}
+    virtual void closeCurrentDevice() { open = false; }
+};
+
+/// Keeps the helper ends of the three socketpairs.
+class FakeLauncher : public RoleSwapLauncher {
+public:
+    FakeLauncher() : launches(0), is_busy(false), fail(false) {
+        for (int i = 0; i < 3; ++i) {
+            helper[i] = -1;
+        }
+    }
+    ~FakeLauncher() { closeHelper(); }
+
+    int launches;
+    bool is_busy;
+    bool fail;
+    int helper[3];  // control, iAP2, NCM
+
+    virtual bool launch(int fds_out[3]) {
+        ++launches;
+        if (fail) {
+            return false;
+        }
+        closeHelper();
+        for (int i = 0; i < 3; ++i) {
+            int sv[2];
+            if (::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0) {
+                return false;
+            }
+            ::fcntl(sv[0], F_SETFL, O_NONBLOCK);
+            ::fcntl(sv[1], F_SETFL, O_NONBLOCK);
+            fds_out[i] = sv[0];
+            helper[i] = sv[1];
+        }
+        return true;
+    }
+    virtual bool busy() { return is_busy; }
+
+    void closeHelper() {
+        for (int i = 0; i < 3; ++i) {
+            if (helper[i] >= 0) {
+                ::close(helper[i]);
+                helper[i] = -1;
+            }
+        }
+    }
+    bool send(int which, const std::vector<uint8_t>& m) {
+        return ::send(helper[which], &m[0], m.size(), MSG_NOSIGNAL) ==
+               static_cast<ssize_t>(m.size());
+    }
+    /// Next message on a helper end, empty if none.
+    std::vector<uint8_t> recv(int which) {
+        uint8_t b[role_swap::kMaxTransfer + 8U];
+        const ssize_t n = ::recv(helper[which], b, sizeof(b), MSG_DONTWAIT);
+        if (n <= 0) {
+            return std::vector<uint8_t>();
+        }
+        return std::vector<uint8_t>(b, b + n);
+    }
+};
+
+struct Completion {
+    uint64_t id;
+    uint8_t ep;
+    bool in;
+    int status;
+    std::vector<uint8_t> data;
+};
+
+class RecordingListener : public UsbHostListener {
+public:
+    RecordingListener() : arrivals(0), removals(0) {}
+    int arrivals;
+    int removals;
+    std::vector<usb::ConfigurationDescriptor> last_configs;
+    UsbDeviceInfo last_info;
+    std::vector<Completion> completions;
+
+    virtual void onUsbDeviceArrived(const UsbDeviceInfo& info, const usb::DeviceDescriptor&,
+                                    const std::vector<usb::ConfigurationDescriptor>& configs) {
+        ++arrivals;
+        last_info = info;
+        last_configs = configs;
+    }
+    virtual void onUsbDeviceRemoved() { ++removals; }
+    virtual void onUsbUrbComplete(uint64_t id, uint8_t ep, bool in, int status,
+                                  const uint8_t* data, size_t len, void*) {
+        Completion c;
+        c.id = id;
+        c.ep = ep;
+        c.in = in;
+        c.status = status;
+        if (data != NULL) {
+            c.data.assign(data, data + len);
+        }
+        completions.push_back(c);
+    }
+};
+
+void pump(Reactor& r, int rounds = 6) {
+    for (int i = 0; i < rounds; ++i) {
+        r.runOnce(20);
+    }
+}
+
+std::vector<uint8_t> bytes(const char* s) {
+    return std::vector<uint8_t>(s, s + strlen(s));
+}
+
+std::vector<uint8_t> readyMessage(uint32_t ntb) {
+    std::vector<uint8_t> m(5U);
+    m[0] = role_swap::kMsgReady;
+    for (int i = 0; i < 4; ++i) {
+        m[1 + i] = static_cast<uint8_t>(ntb >> (8 * i));
+    }
+    return m;
+}
+
+struct Rig {
+    Reactor reactor;
+    FakeRealHost real;
+    FakeLauncher launcher;
+    RecordingListener listener;
+    RoleSwapUsbHost host;
+
+    Rig() : host(real, launcher) {
+        reactor.init();
+    }
+
+    /// Up to the synthetic device: swap accepted, helper started, helper reports ready.
+    bool toGadget(uint32_t ntb = 8192U) {
+        if (!host.start(reactor, &listener)) {
+            return false;
+        }
+        AppleCarPlaySwitchRequest req;
+        if (!host.requestCarPlayModeSwitch(req)) {
+            return false;
+        }
+        pump(reactor);
+        if (launcher.launches != 1) {
+            return false;
+        }
+        launcher.send(0, readyMessage(ntb));
+        pump(reactor);
+        return listener.arrivals == 1;
+    }
+};
+
+std::string makeTempDir() {
+    char tmpl[] = "/tmp/test_role_swap.XXXXXX";
+    const char* d = ::mkdtemp(tmpl);
+    return d != NULL ? std::string(d) : std::string();
+}
+
+}  // namespace
+
+// ---- pure helpers -----------------------------------------------------------------------------------
+
+TEST_CASE(iap2FirstPartSplitsOnlyPacketMultiples) {
+    CHECK_EQ(static_cast<size_t>(0U), role_swap::iap2FirstPart(0U));
+    CHECK_EQ(static_cast<size_t>(100U), role_swap::iap2FirstPart(100U));
+    CHECK_EQ(static_cast<size_t>(511U), role_swap::iap2FirstPart(512U));
+    CHECK_EQ(static_cast<size_t>(1023U), role_swap::iap2FirstPart(1024U));
+    CHECK_EQ(static_cast<size_t>(1025U), role_swap::iap2FirstPart(1025U));
+}
+
+TEST_CASE(ntbPaddedLengthAddsOneByteBelowTheLimit) {
+    CHECK_EQ(static_cast<size_t>(0U), role_swap::ntbPaddedLength(0U, 16384U));
+    CHECK_EQ(static_cast<size_t>(1000U), role_swap::ntbPaddedLength(1000U, 16384U));
+    CHECK_EQ(static_cast<size_t>(1025U), role_swap::ntbPaddedLength(1024U, 16384U));
+    // At the dongle's limit no pad byte fits: sent as is.
+    CHECK_EQ(static_cast<size_t>(16384U), role_swap::ntbPaddedLength(16384U, 16384U));
+}
+
+TEST_CASE(resetGuardDisablesAfterAnotherBoot) {
+    const std::string dir = makeTempDir();
+    REQUIRE(!dir.empty());
+    CHECK(!role_swap::checkDisabled(dir, "boot-a"));
+
+    const std::string trial = joinPath(dir, role_swap::kTrialFile);
+    REQUIRE(writeFileAtomic(trial, reinterpret_cast<const uint8_t*>("boot-a"), 6U));
+    CHECK(!role_swap::checkDisabled(dir, "boot-a"));  // same boot: an attempt is running
+    CHECK(pathExists(trial));
+
+    CHECK(role_swap::checkDisabled(dir, "boot-b"));  // reset during the attempt
+    CHECK(!pathExists(trial));
+    CHECK(pathExists(joinPath(dir, role_swap::kDisabledFile)));
+    CHECK(role_swap::checkDisabled(dir, "boot-b"));  // stays off
+
+    removeFile(joinPath(dir, role_swap::kDisabledFile));
+    CHECK(!role_swap::checkDisabled(dir, "boot-b"));
+    ::rmdir(dir.c_str());
+}
+
+TEST_CASE(interfaceNumberOverride) {
+    const std::string dir = makeTempDir();
+    REQUIRE(!dir.empty());
+    const std::string f = joinPath(dir, role_swap::kEnableFile);
+    CHECK_EQ(1, static_cast<int>(role_swap::carPlayInterface(dir, 1U)));
+    REQUIRE(writeFileAtomic(f, reinterpret_cast<const uint8_t*>("iface=0\n"), 8U));
+    CHECK_EQ(0, static_cast<int>(role_swap::carPlayInterface(dir, 1U)));
+    REQUIRE(writeFileAtomic(f, reinterpret_cast<const uint8_t*>("junk\n"), 5U));
+    CHECK_EQ(1, static_cast<int>(role_swap::carPlayInterface(dir, 1U)));
+    removeFile(f);
+    ::rmdir(dir.c_str());
+}
+
+TEST_CASE(resetGuardTreatsUnknownBootAsReset) {
+    const std::string dir = makeTempDir();
+    REQUIRE(!dir.empty());
+    REQUIRE(writeFileAtomic(joinPath(dir, role_swap::kTrialFile),
+                            reinterpret_cast<const uint8_t*>("boot-a"), 6U));
+    CHECK(role_swap::checkDisabled(dir, ""));
+    removeFile(joinPath(dir, role_swap::kDisabledFile));
+    ::rmdir(dir.c_str());
+}
+
+// ---- wrapper: host path unchanged ------------------------------------------------------------------
+
+TEST_CASE(iphoneKeepsTheNormalHostPath) {
+    Rig rig;
+    rig.real.accept_carplay_switch = true;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    CHECK_EQ(1, rig.real.starts);
+    AppleCarPlaySwitchRequest req;
+    CHECK(rig.host.requestCarPlayModeSwitch(req));
+    pump(rig.reactor);
+    CHECK(!rig.host.swapped());
+    CHECK_EQ(0, rig.real.role_swap_queries);
+    CHECK_EQ(0, rig.launcher.launches);
+    // Pass-through
+    CHECK_EQ(static_cast<uint64_t>(77U), rig.host.submitBulkIn(0x81U, 512U, NULL));
+}
+
+TEST_CASE(deviceWithoutRoleSwapIsRejected) {
+    Rig rig;
+    rig.real.offer_role_swap = false;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    AppleCarPlaySwitchRequest req;
+    CHECK(!rig.host.requestCarPlayModeSwitch(req));
+    pump(rig.reactor);
+    CHECK_EQ(1, rig.real.role_swap_queries);
+    CHECK(!rig.host.swapped());
+    CHECK_EQ(0, rig.launcher.launches);
+}
+
+// ---- wrapper: swap ---------------------------------------------------------------------------------
+
+TEST_CASE(swapStopsHostAndAnnouncesSyntheticDevice) {
+    Rig rig;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    AppleCarPlaySwitchRequest req;
+    CHECK(rig.host.requestCarPlayModeSwitch(req));
+    CHECK(rig.host.swapped());
+    CHECK_EQ(0, rig.launcher.launches);  // deferred until the bridge closed the device
+    pump(rig.reactor);
+    CHECK_EQ(1, rig.launcher.launches);
+    CHECK_EQ(1, rig.real.stops);
+    CHECK_EQ(0, rig.listener.arrivals);
+    CHECK(!rig.host.isDeviceOpen());
+
+    rig.launcher.send(0, readyMessage(8192U));
+    pump(rig.reactor);
+    REQUIRE(rig.listener.arrivals == 1);
+    CHECK(rig.host.isDeviceOpen());
+    CHECK_EQ(static_cast<uint16_t>(0x05acU), rig.listener.last_info.vendor_id);
+    REQUIRE(rig.listener.last_configs.size() == 1U);
+
+    const usb::CarPlayUsbSelection sel =
+        usb::selectCarPlayInterfaces(rig.listener.last_configs, usb::Iap2SelectionCriteria());
+    CHECK(sel.found_config);
+    CHECK(sel.iap2.found);
+    CHECK(sel.ncm.found);
+    CHECK_EQ(static_cast<uint8_t>(1U), sel.ncm.control_interface);
+}
+
+TEST_CASE(ntbParametersReflectDongleLimit) {
+    Rig rig;
+    REQUIRE(rig.toGadget(4096U));
+    std::vector<uint8_t> d(28U, 0U);
+    int actual = 0;
+    CHECK(rig.host.controlTransfer(ncm::kReqTypeClassIn, ncm::kReqGetNtbParameters, 0U, 1U, d,
+                                   1000U, &actual));
+    CHECK_EQ(28, actual);
+    ncm::NtbParameters p;
+    REQUIRE(ncm::parseNtbParameters(&d[0], d.size(), p));
+    CHECK_EQ(static_cast<uint32_t>(4096U), p.ntb_out_max_size);
+    CHECK_EQ(static_cast<uint32_t>(role_swap::kMaxTransfer), p.ntb_in_max_size);
+
+    std::vector<uint8_t> four(4U, 0U);
+    CHECK(rig.host.controlTransfer(ncm::kReqTypeClassOut, 0x86U, 0U, 1U, four, 1000U, NULL));
+}
+
+TEST_CASE(bulkInWaitsForHelperDataAndViceVersa) {
+    Rig rig;
+    REQUIRE(rig.toGadget());
+
+    // Submit first, data later.
+    const uint64_t id1 = rig.host.submitBulkIn(0x81U, 16384U, NULL);
+    CHECK(id1 != 0U);
+    std::vector<uint8_t> m = bytes("diap2");
+    m[0] = role_swap::kDataIn;
+    rig.launcher.send(1, m);
+    pump(rig.reactor);
+    REQUIRE(rig.listener.completions.size() == 1U);
+    CHECK_EQ(id1, rig.listener.completions[0].id);
+    CHECK(rig.listener.completions[0].in);
+    CHECK_EQ(0, rig.listener.completions[0].status);
+    CHECK_BYTES_EQ(bytes("iap2"), rig.listener.completions[0].data);
+
+    // Data first, submit later: completes on the next reactor turn, never inside submit.
+    std::vector<uint8_t> n = bytes("dNTB!");
+    n[0] = role_swap::kDataIn;
+    rig.launcher.send(2, n);
+    pump(rig.reactor);
+    CHECK_EQ(static_cast<size_t>(1U), rig.listener.completions.size());
+    const uint64_t id2 = rig.host.submitBulkIn(0x83U, 16384U, NULL);
+    CHECK_EQ(static_cast<size_t>(1U), rig.listener.completions.size());
+    pump(rig.reactor);
+    REQUIRE(rig.listener.completions.size() == 2U);
+    CHECK_EQ(id2, rig.listener.completions[1].id);
+    CHECK_BYTES_EQ(bytes("NTB!"), rig.listener.completions[1].data);
+}
+
+TEST_CASE(bulkOutReachesHelperAndCompletesOnAck) {
+    Rig rig;
+    REQUIRE(rig.toGadget());
+    const std::vector<uint8_t> payload = bytes("hello dongle");
+    const uint64_t id = rig.host.submitBulkOut(0x01U, &payload[0], payload.size(), false, NULL);
+    CHECK(id != 0U);
+    CHECK_BYTES_EQ(payload, rig.launcher.recv(1));
+    CHECK(rig.listener.completions.empty());
+
+    std::vector<uint8_t> ack(1U, role_swap::kDataSent);
+    rig.launcher.send(1, ack);
+    pump(rig.reactor);
+    REQUIRE(rig.listener.completions.size() == 1U);
+    CHECK_EQ(id, rig.listener.completions[0].id);
+    CHECK(!rig.listener.completions[0].in);
+    CHECK_EQ(0, rig.listener.completions[0].status);
+
+    // A failed write reports an error status.
+    const uint64_t id2 = rig.host.submitBulkOut(0x03U, &payload[0], payload.size(), false, NULL);
+    CHECK_BYTES_EQ(payload, rig.launcher.recv(2));
+    ack[0] = role_swap::kDataFailed;
+    rig.launcher.send(2, ack);
+    pump(rig.reactor);
+    REQUIRE(rig.listener.completions.size() == 2U);
+    CHECK_EQ(id2, rig.listener.completions[1].id);
+    CHECK(rig.listener.completions[1].status != 0);
+
+    // Oversized and unknown endpoints are refused.
+    std::vector<uint8_t> big(role_swap::kMaxTransfer + 1U, 0U);
+    CHECK_EQ(static_cast<uint64_t>(0U), rig.host.submitBulkOut(0x03U, &big[0], big.size(), false, NULL));
+    CHECK_EQ(static_cast<uint64_t>(0U), rig.host.submitBulkOut(0x05U, &payload[0], payload.size(), false, NULL));
+}
+
+TEST_CASE(sessionLossRemovesDeviceAndRestartsHost) {
+    Rig rig;
+    REQUIRE(rig.toGadget());
+    rig.launcher.is_busy = true;  // helper still restoring host mode
+    std::vector<uint8_t> lost = bytes("Xdongle unplugged");
+    lost[0] = role_swap::kMsgLost;
+    rig.launcher.send(0, lost);
+    pump(rig.reactor);
+    CHECK_EQ(1, rig.listener.removals);
+    CHECK(rig.host.swapped());
+    CHECK(!rig.host.isDeviceOpen());
+    CHECK_EQ(1, rig.real.starts);  // not yet
+
+    rig.launcher.is_busy = false;
+    for (int i = 0; i < 30 && rig.real.starts < 2; ++i) {
+        rig.reactor.runOnce(20);
+    }
+    CHECK_EQ(2, rig.real.starts);
+    CHECK(!rig.host.swapped());
+}
+
+TEST_CASE(helperExitWithoutMessageEndsSession) {
+    Rig rig;
+    REQUIRE(rig.toGadget());
+    rig.launcher.closeHelper();  // helper crashed: end of file on every socket
+    pump(rig.reactor);
+    CHECK_EQ(1, rig.listener.removals);
+    for (int i = 0; i < 30 && rig.real.starts < 2; ++i) {
+        rig.reactor.runOnce(20);
+    }
+    CHECK_EQ(2, rig.real.starts);
+}
+
+TEST_CASE(bridgeCloseEndsSessionWithoutRemovalCallback) {
+    Rig rig;
+    REQUIRE(rig.toGadget());
+    rig.host.closeCurrentDevice();
+    CHECK_EQ(0, rig.listener.removals);  // the bridge asked for it
+    std::vector<uint8_t> probe(1U, 0U);
+    // The helper end sees end of file.
+    CHECK(::recv(rig.launcher.helper[0], &probe[0], 1U, MSG_DONTWAIT) == 0);
+    for (int i = 0; i < 30 && rig.real.starts < 2; ++i) {
+        rig.reactor.runOnce(20);
+    }
+    CHECK_EQ(2, rig.real.starts);
+}
+
+TEST_CASE(launchFailureFallsBackToHostMode) {
+    Rig rig;
+    rig.launcher.fail = true;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    AppleCarPlaySwitchRequest req;
+    CHECK(rig.host.requestCarPlayModeSwitch(req));
+    for (int i = 0; i < 80 && rig.real.starts < 2; ++i) {
+        rig.reactor.runOnce(20);
+    }
+    CHECK_EQ(1, rig.launcher.launches);
+    CHECK_EQ(2, rig.real.starts);
+    CHECK(!rig.host.swapped());
+    CHECK_EQ(0, rig.listener.arrivals);
+}
+
+TEST_CASE(givesUpAfterRepeatedSwapsWithoutNetworkData) {
+    Rig rig;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    AppleCarPlaySwitchRequest req;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        rig.real.open = true;
+        REQUIRE(rig.host.requestCarPlayModeSwitch(req));
+        pump(rig.reactor);
+        rig.launcher.closeHelper();
+        for (int i = 0; i < 30 && rig.host.swapped(); ++i) {
+            rig.reactor.runOnce(20);
+        }
+        REQUIRE(!rig.host.swapped());
+    }
+    CHECK_EQ(4, rig.launcher.launches);
+    rig.real.open = true;
+    CHECK(!rig.host.requestCarPlayModeSwitch(req));
+    CHECK_EQ(4, rig.launcher.launches);
+}
+
+TEST_CASE(networkDataResetsTheFailureCount) {
+    Rig rig;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    AppleCarPlaySwitchRequest req;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        rig.real.open = true;
+        REQUIRE(rig.host.requestCarPlayModeSwitch(req));
+        pump(rig.reactor);
+        rig.launcher.send(0, readyMessage(16384U));
+        std::vector<uint8_t> n = bytes("dx");
+        n[0] = role_swap::kDataIn;
+        rig.launcher.send(2, n);
+        pump(rig.reactor);
+        rig.launcher.closeHelper();
+        for (int i = 0; i < 30 && rig.host.swapped(); ++i) {
+            rig.reactor.runOnce(20);
+        }
+        REQUIRE(!rig.host.swapped());
+    }
+    CHECK_EQ(6, rig.launcher.launches);
+}
+
+TEST_CASE(busyHelperAtStartDelaysHostMode) {
+    Rig rig;
+    rig.launcher.is_busy = true;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    CHECK_EQ(0, rig.real.starts);
+    CHECK(rig.host.swapped());
+    pump(rig.reactor);
+    CHECK_EQ(0, rig.real.starts);
+    rig.launcher.is_busy = false;
+    for (int i = 0; i < 30 && rig.real.starts < 1; ++i) {
+        rig.reactor.runOnce(20);
+    }
+    CHECK_EQ(1, rig.real.starts);
+    CHECK(!rig.host.swapped());
+}
+
+TEST_CASE(stopClosesHelperSockets) {
+    Rig rig;
+    REQUIRE(rig.toGadget());
+    rig.host.stop();
+    std::vector<uint8_t> probe(1U, 0U);
+    CHECK(::recv(rig.launcher.helper[0], &probe[0], 1U, MSG_DONTWAIT) == 0);
+    CHECK(::recv(rig.launcher.helper[1], &probe[0], 1U, MSG_DONTWAIT) == 0);
+    CHECK(::recv(rig.launcher.helper[2], &probe[0], 1U, MSG_DONTWAIT) == 0);
+}
+
+// ---- with the real UsbCarPlayBridge on top ------------------------------------------------------------
+
+namespace {
+
+struct FakeTap : public TapPortInterface {
+    FakeTap() : listener(NULL), opened(false), name("carplay0") {}
+    TapListener* listener;
+    bool opened;
+    std::string name;
+    std::vector<std::vector<uint8_t> > written;
+    virtual bool open(Reactor&, TapListener* l) {
+        listener = l;
+        opened = true;
+        return true;
+    }
+    virtual void close() { opened = false; }
+    virtual bool isOpen() const { return opened; }
+    virtual const std::string& interfaceName() const { return name; }
+    virtual uint32_t ifIndex() const { return 9U; }
+    virtual void getMacAddress(uint8_t mac[6]) const { memset(mac, 2, 6U); }
+    virtual TapWriteResult writeFrame(const uint8_t* d, size_t n) {
+        written.push_back(std::vector<uint8_t>(d, d + n));
+        return kTapWriteSent;
+    }
+    virtual bool queryIpv6LinkLocal(Address&) const { return false; }
+};
+
+struct BridgeEvents : public UsbCarPlayBridgeListener {
+    BridgeEvents() : iap2(0), ncm(0), removed(0) {}
+    int iap2, ncm, removed;
+    std::vector<uint8_t> rx;
+    virtual void onIap2Ready(const usb::Iap2InterfaceSelection&) { ++iap2; }
+    virtual void onIap2Data(const uint8_t* d, size_t n) { rx.insert(rx.end(), d, d + n); }
+    virtual void onNcmReady(const std::string&, uint32_t, const uint8_t[6]) { ++ncm; }
+    virtual void onDeviceRemoved() { ++removed; }
+};
+
+}  // namespace
+
+TEST_CASE(bridgeRunsIap2AndNetworkOverSwappedRoles) {
+    Rig rig;
+    FakeTap tap;
+    BridgeEvents ev;
+    UsbCarPlayBridgeConfig cfg;
+    cfg.auto_request_carplay_switch = true;
+    UsbCarPlayBridge bridge(rig.host, tap, cfg);
+    REQUIRE(bridge.start(rig.reactor, &ev));
+    REQUIRE(rig.real.listener != NULL);
+
+    for (int round = 1; round <= 2; ++round) {  // second round: dongle replugged
+        rig.real.open = true;
+        rig.real.info.vendor_id = 0x05acU;
+        rig.real.info.product_id = 0x12a8U;
+        std::vector<usb::ConfigurationDescriptor> plain(1U);  // neither iAP2 nor NCM
+        plain[0].configuration_value = 1U;
+        rig.real.listener->onUsbDeviceArrived(rig.real.info, rig.real.desc, plain);
+        pump(rig.reactor);
+        REQUIRE(rig.launcher.launches == round);
+        rig.launcher.send(0, readyMessage(16384U));
+        pump(rig.reactor);
+        CHECK_EQ(round, ev.iap2);
+        CHECK_EQ(round, ev.ncm);
+        CHECK_EQ(static_cast<int>(kBridgeActive), static_cast<int>(bridge.state()));
+
+        // iAP2 both ways
+        const std::vector<uint8_t> hello = bytes("hello");
+        CHECK(bridge.writeIap2(&hello[0], hello.size()));
+        pump(rig.reactor, 2);
+        CHECK_BYTES_EQ(hello, rig.launcher.recv(1));
+        ev.rx.clear();
+        rig.launcher.send(1, bytes("dworld"));
+        pump(rig.reactor, 2);
+        CHECK_BYTES_EQ(bytes("world"), ev.rx);
+
+        // Ethernet frames both ways
+        const std::vector<uint8_t> frame(100U, static_cast<uint8_t>(0x40 + round));
+        std::vector<std::vector<uint8_t> > frames(1U, frame);
+        std::vector<uint8_t> ntb;
+        size_t packed = 0;
+        REQUIRE(ncm::packNtb16Batch(frames, 0U, 0U, ncm::NtbBuildOptions(), ntb, packed));
+        ntb.insert(ntb.begin(), role_swap::kDataIn);
+        tap.written.clear();
+        rig.launcher.send(2, ntb);
+        pump(rig.reactor, 3);
+        REQUIRE(tap.written.size() == 1U);
+        CHECK_BYTES_EQ(frame, tap.written[0]);
+        bridge.onTapFrame(&frame[0], frame.size());
+        pump(rig.reactor, 2);
+        const std::vector<uint8_t> out = rig.launcher.recv(2);
+        ncm::Ntb16Frame parsed;
+        REQUIRE(!out.empty());
+        CHECK(ncm::parseNtb16(&out[0], out.size(), ncm::NtbParseOptions(), parsed));
+
+        rig.launcher.closeHelper();
+        for (int i = 0; i < 30 && rig.host.swapped(); ++i) {
+            rig.reactor.runOnce(20);
+        }
+        CHECK_EQ(round, ev.removed);
+        CHECK_EQ(round + 1, rig.real.starts);
+    }
+    bridge.stop();
+}
+
+int main() { return test_support::runAll("test_role_swap"); }
+
+#endif

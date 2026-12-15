@@ -267,6 +267,8 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       usb_host_override_(NULL),
       tap_port_override_(NULL),
       owned_usb_host_(NULL),
+      role_swap_launcher_(NULL),
+      role_swap_host_(NULL),
       owned_tap_port_(NULL),
       usb_host_(NULL),
       tap_port_(NULL),
@@ -701,6 +703,7 @@ bool CarPlayConnectivity::startWiredSubsystem() {
     } else {
         owned_usb_host_ = new UsbHost(config_.usb_host_config);
         usb_host_ = owned_usb_host_;
+        maybeEnableRoleSwap();
     }
 
     if (tap_port_override_ != NULL) {
@@ -734,10 +737,7 @@ bool CarPlayConnectivity::startWiredSubsystem() {
         wired_iap2_session_ = NULL;
         delete usb_bridge_;
         usb_bridge_ = NULL;
-        if (owned_usb_host_ != NULL) {
-            delete owned_usb_host_;
-            owned_usb_host_ = NULL;
-        }
+        deleteOwnedUsbHost();
         if (owned_tap_port_ != NULL) {
             delete owned_tap_port_;
             owned_tap_port_ = NULL;
@@ -762,6 +762,36 @@ bool CarPlayConnectivity::startWiredSubsystem() {
                      static_cast<long long>(config_.wired_bus_drop_retry_max_ms),
                      config_.wired_failure_max_attempts);
     return true;
+}
+
+void CarPlayConnectivity::maybeEnableRoleSwap() {
+#ifdef __linux__
+    if (config_.data_dir.empty() ||
+        !pathExists(joinPath(config_.data_dir, role_swap::kEnableFile))) {
+        return;
+    }
+    if (role_swap::checkDisabled(config_.data_dir, role_swap::readBootId())) {
+        CARPLAY_LOG_WARN(kTag,
+                         "USB role swap is off: the head unit restarted during an earlier attempt "
+                         "(delete %s/%s to try again)",
+                         config_.data_dir.c_str(), role_swap::kDisabledFile);
+        return;
+    }
+    role_swap_launcher_ = new ProcessRoleSwapLauncher(config_.data_dir);
+    role_swap_host_ = new RoleSwapUsbHost(*owned_usb_host_, *role_swap_launcher_);
+    usb_host_ = role_swap_host_;
+    CARPLAY_LOG_INFO(kTag, "USB role swap for wireless CarPlay dongles enabled (%s/%s)",
+                     config_.data_dir.c_str(), role_swap::kEnableFile);
+#endif
+}
+
+void CarPlayConnectivity::deleteOwnedUsbHost() {
+    delete role_swap_host_;
+    role_swap_host_ = NULL;
+    delete role_swap_launcher_;
+    role_swap_launcher_ = NULL;
+    delete owned_usb_host_;
+    owned_usb_host_ = NULL;
 }
 
 void CarPlayConnectivity::ensureWiredRestartIfEnabled() {
@@ -942,10 +972,7 @@ void CarPlayConnectivity::stop() {
         usb_bridge_ = NULL;
     }
     usb_own_.release("carplayd stopping", true);
-    if (owned_usb_host_ != NULL) {
-        delete owned_usb_host_;
-        owned_usb_host_ = NULL;
-    }
+    deleteOwnedUsbHost();
     if (owned_tap_port_ != NULL) {
         delete owned_tap_port_;
         owned_tap_port_ = NULL;
@@ -1560,9 +1587,25 @@ void CarPlayConnectivity::handleUsbIap2Ready(const usb::Iap2InterfaceSelection& 
         wired_iap2_session_ = NULL;
     }
 
-    const iap2::IdentificationConfig ident = makeWiredIdent(iap2.interface_number);
-    const iap2::SessionConfig scfg =
-        iap2::SessionConfig::wiredUsb(ident, wired_effective_current_ma_);
+    // With swapped roles the dongle is the USB host and looks for the interface that carries
+    // CarPlay: our NCM control interface.
+    const bool swapped = role_swap_host_ != NULL && role_swap_host_->swapped() && usb_bridge_ != NULL;
+    uint8_t carplay_iface = iap2.interface_number;
+    if (swapped) {
+        carplay_iface = role_swap::carPlayInterface(config_.data_dir,
+                                                    usb_bridge_->selection().ncm.control_interface);
+        CARPLAY_LOG_INFO(kTag, "iAP2 over swapped USB roles: CarPlay interface number %u",
+                         static_cast<unsigned>(carplay_iface));
+    }
+    const iap2::IdentificationConfig ident = makeWiredIdent(carplay_iface);
+    iap2::SessionConfig scfg = iap2::SessionConfig::wiredUsb(ident, wired_effective_current_ma_);
+    if (swapped) {
+        // One SYN, after the dongle's detect: it answers every SYN with a new sequence number.
+        scfg.link.send_syn_with_detect = false;
+        // The dongle may have to find and join the phone before it goes on.
+        scfg.identification_timeout_ms = 120000U;
+        scfg.authentication_timeout_ms = 30000U;
+    }
     wired_iap2_ready_ms_ = -1;
     wired_iap2_session_ = new iap2::Session(usb_adapter_,
                                             effectiveAuthProvider(),
@@ -2002,7 +2045,15 @@ void CarPlayConnectivity::handleTimer(uint32_t timer_id) {
         if (!started_ || stopping_) {
             return;
         }
-        if (now_ms - state_entered_ms_ >= config_.handoff_timeout_ms) {
+        // A wireless dongle first has to find and join the phone; leaving device mode early would
+        // only make it start over.
+        static const int64_t kSwappedHandoffMs = 120000;
+        const bool swapped = active_mode_ == kActiveWired && role_swap_host_ != NULL &&
+                             role_swap_host_->swapped();
+        const int64_t limit_ms = swapped && config_.handoff_timeout_ms < kSwappedHandoffMs
+                                     ? kSwappedHandoffMs
+                                     : config_.handoff_timeout_ms;
+        if (now_ms - state_entered_ms_ >= limit_ms) {
             if (active_mode_ == kActiveWireless) {
                 teardownWirelessSession("wireless handoff timeout", true);
             } else if (active_mode_ == kActiveWired) {

@@ -243,6 +243,9 @@ ddp_handoff=0
 # Wired: hold flag that suppresses BMW's 99-ipod.rules configuration revert (needs the udev rule
 # installed by install.sh; 0 = BMW behaviour, configuration 6 gets reverted to 2):
 usb_cfg_hold=1
+# Music and calls: bluetooth = BMW's own Bluetooth (pair the iPhone with the car), carplay = CarPlay
+# audio over vMOST/ALSA (only works on some units):
+audio_output=bluetooth
 crash_guard_max=3
 crash_guard_window_sec=120
 crash_guard_stable_sec=120

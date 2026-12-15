@@ -43,7 +43,7 @@ struct DaemonFileConfig {
     bool wired_ncm_class_requests;    // `wired_ncm_class_requests` (default 1, visit 9)
     bool wired_ncm_device_mac;        // `wired_ncm_device_mac` (default 1, visit 9)
     int log_level;                    // `log_level` debug|info|warn (default info, visit 9b)
-    bool audio_over_bluetooth;        // `audio_output=carplay|bluetooth` (default carplay, visit 10)
+    bool audio_over_bluetooth;        // `audio_output=bluetooth|carplay` (default bluetooth)
     std::vector<std::string> audio_main_pcm;  // `audio_main_pcm` comma list (empty = built-in)
     std::vector<std::string> audio_alt_pcm;   // `audio_alt_pcm` comma list (empty = built-in)
     bool vmost_audio_route;           // `vmost_audio_route` (default 1, alpha.9): OEM 0x315/0x31A
@@ -103,7 +103,7 @@ struct DaemonFileConfig {
           wired_ncm_class_requests(true),
           wired_ncm_device_mac(true),
           log_level(2),
-          audio_over_bluetooth(false),
+          audio_over_bluetooth(true),
           audio_main_pcm(),
           audio_alt_pcm(),
           vmost_audio_route(true),

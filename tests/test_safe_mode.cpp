@@ -464,6 +464,29 @@ TEST_CASE(parsesLogLevelKey) {
     removeTempDir(dir);
 }
 
+TEST_CASE(audioOutputDefaultsToBluetoothAndCarplayIsOptIn) {
+    const std::string dir = makeTempDir("safe_mode_audio_default");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    const std::string without_key = "wired=1\n";
+    REQUIRE(plat::writeFileAtomic(
+        conf, reinterpret_cast<const uint8_t*>(without_key.data()), without_key.size()));
+    plat::DaemonFileConfig fcfg;
+    std::string err;
+    REQUIRE(plat::loadDaemonConfigFile(conf, fcfg, err));
+    plat::CarPlayDaemonConfig dcfg;
+    plat::applyDaemonFileConfig(fcfg, dcfg);
+    CHECK(dcfg.audio_over_bluetooth);
+
+    const std::string opt_in = "audio_output=carplay\n";
+    REQUIRE(plat::writeFileAtomic(
+        conf, reinterpret_cast<const uint8_t*>(opt_in.data()), opt_in.size()));
+    plat::DaemonFileConfig fcfg2;
+    REQUIRE(plat::loadDaemonConfigFile(conf, fcfg2, err));
+    plat::applyDaemonFileConfig(fcfg2, dcfg);
+    CHECK(!dcfg.audio_over_bluetooth);
+    removeTempDir(dir);
+}
+
 TEST_CASE(parsesAudioRoutingAndDdpLendBackKeys) {
     const std::string dir = makeTempDir("safe_mode_audio");
     const std::string conf = plat::joinPath(dir, "carplay.conf");
@@ -475,7 +498,6 @@ TEST_CASE(parsesAudioRoutingAndDdpLendBackKeys) {
         "ddp_max_stopped_sec=120\n";
     REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(txt.data()), txt.size()));
     plat::DaemonFileConfig fcfg;
-    CHECK(!fcfg.audio_over_bluetooth);
     CHECK(!fcfg.ddp_lend_back);
     std::string err;
     REQUIRE(plat::loadDaemonConfigFile(conf, fcfg, err));

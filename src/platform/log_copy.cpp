@@ -177,6 +177,8 @@ std::vector<LogCopySource> defaultCarPlayLogSources(const std::string& data_dir)
     sources.push_back(LogCopySource(base + "/app.log", "app.log", true));
     sources.push_back(LogCopySource(base + "/app.old.log", "app.old.log", true));
     sources.push_back(LogCopySource(base + "/carplayd.log", "carplayd.log", true));
+    sources.push_back(LogCopySource(base + "/role_swap.log", "role_swap.log", false));
+    sources.push_back(LogCopySource(base + "/role_swap.old.log", "role_swap.old.log", false));
     sources.push_back(LogCopySource(base + "/carplayd.old.log", "carplayd.old.log", true));
 #ifndef _WIN32
     struct stat ram;

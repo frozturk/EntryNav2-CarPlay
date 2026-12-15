@@ -699,6 +699,49 @@ TEST_CASE(diplayPresetsAndZeroAckMode) {
     }
 }
 
+// Wireless dongle on the car, 2026-12-15 (one session: 125 bytes in, 104 out): it answers each SYN with a
+// SYN|ACK of its own sequence number and goes on from the last one.
+static void feedSynAck(iap2::Link& link, uint8_t seq) {
+    iap2::LinkPacket p;
+    p.control = iap2::kCtrlSyn | iap2::kCtrlAck;
+    p.seq = seq;
+    p.ack = 99U;
+    Bytes syn, wire;
+    iap2::LinkConfig::wiredUsb().local_syn.encode(syn);
+    p.payload = syn;
+    p.encode(wire);
+    link.feed(wire);
+}
+
+TEST_CASE(secondSynAckWithNewSequenceIsAdopted) {
+    RecordingSink sink;
+    RecordingListener listener;
+    iap2::Link link(sink, listener, iap2::LinkConfig::wiredUsb());
+    link.start();
+    link.feed(iap2::kDetectSequence, iap2::kDetectSequenceBytes);  // makes us send a second SYN
+    feedSynAck(link, 10U);
+    feedSynAck(link, 11U);
+    feedSynAck(link, 11U);  // retransmission
+    iap2::LinkPacket data;
+    data.control = iap2::kCtrlAck;
+    data.seq = 12U;
+    data.ack = 99U;
+    data.session_id = iap2::kDefaultControlSessionId;
+    const uint8_t start_ident[6] = {0x40, 0x40, 0x00, 0x06, 0x1d, 0x00};
+    data.payload.assign(start_ident, start_ident + 6);
+    Bytes wire;
+    data.encode(wire);
+    link.feed(wire);
+    link.feed(wire);
+    CHECK_EQ(static_cast<size_t>(1U), listener.payloads.size());
+    // Another SYN|ACK after data has passed: no jump back.
+    feedSynAck(link, 40U);
+    data.seq = 13U;
+    data.encode(wire);
+    link.feed(wire);
+    CHECK_EQ(static_cast<size_t>(2U), listener.payloads.size());
+}
+
 int main() {
     return test_support::runAll("test_iap2_link");
 }

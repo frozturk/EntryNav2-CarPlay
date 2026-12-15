@@ -817,6 +817,17 @@ void Link::handleSynAck(const LinkPacket& pkt) {
         sendAckOnly();
         return;
     }
+    if (state_ == kLinkConnected && peer_syn_seen_ && pkt.ack == config_.initial_seq &&
+        last_rx_in_order_ == peer_syn_seq_ && last_tx_seq_ == config_.initial_seq) {
+        // We sent SYN twice (again after the peer's detect) and the peer answered each with its own
+        // sequence number (wireless dongle). No data has passed yet: go on from the newest one.
+        peer_syn_seq_ = pkt.seq;
+        last_rx_in_order_ = pkt.seq;
+        rx_expected_seq_ = static_cast<uint8_t>(pkt.seq + 1U);
+        rx_reorder_.clear();
+        sendAckOnly();
+        return;
+    }
     if (state_ != kLinkSynSent) {
         return;
     }

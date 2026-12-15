@@ -35,6 +35,7 @@
 #include "carplay/platform/bt_transport.hpp"
 #include "carplay/platform/mdns_advertiser.hpp"
 #include "carplay/platform/reactor.hpp"
+#include "carplay/platform/role_swap.hpp"
 #include "carplay/platform/session_server.hpp"
 #include "carplay/platform/tap_iface.hpp"
 #include "carplay/platform/transport_adapters.hpp"
@@ -452,6 +453,8 @@ private:
     bool populateWiredStartSession(iap2::StartSessionConfig& out) const;
 
     bool startWirelessSubsystem();
+    void maybeEnableRoleSwap();
+    void deleteOwnedUsbHost();
     bool startWiredSubsystem();
     void ensureWiredRestartIfEnabled();
 
@@ -551,6 +554,9 @@ private:
     UsbHostInterface* usb_host_override_;
     TapPortInterface* tap_port_override_;
     UsbHostInterface* owned_usb_host_;
+    // Wraps owned_usb_host_ when <data_dir>/role_swap exists (wireless dongles); else NULL.
+    RoleSwapLauncher* role_swap_launcher_;
+    RoleSwapUsbHost* role_swap_host_;
     TapPortInterface* owned_tap_port_;
     UsbHostInterface* usb_host_;
     TapPortInterface* tap_port_;

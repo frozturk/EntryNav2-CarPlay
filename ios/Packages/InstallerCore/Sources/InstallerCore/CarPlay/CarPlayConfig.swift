@@ -103,7 +103,7 @@ public enum CarPlayConfigSchema {
         .init(key: "wireless_frame_pacing_ms", label: "Wireless Frame Pacing (ms)", section: "Display & UI", kind: .intRange(0...50), defaultValue: "25", help: "Frame pacing interval for wireless video (0–50 ms)."),
 
         // Audio & Safety
-        .init(key: "audio_output", label: "Audio Output Route", section: "Audio & Safety", kind: .choice(["carplay", "bluetooth"]), defaultValue: "carplay", help: "Route audio via CarPlay PCM or OEM Bluetooth."),
+        .init(key: "audio_output", label: "Audio Output Route", section: "Audio & Safety", kind: .choice(["bluetooth", "carplay"]), defaultValue: "bluetooth", help: "Keep audio on the car's Bluetooth (pair the iPhone with the car), or route it via CarPlay PCM."),
         .init(key: "vmost_audio_route", label: "VMOST Audio Route", section: "Audio & Safety", kind: .bool, defaultValue: "1", help: "Use OEM 0x315/0x31A VMOST audio routing."),
         .init(key: "ddp_handoff", label: "DDP Handoff", section: "Audio & Safety", kind: .bool, defaultValue: "0", help: "Keep 0 to preserve native BMW Bluetooth audio without reboot."),
         .init(key: "log_level", label: "Log Level", section: "Audio & Safety", kind: .choice(["warn", "info", "debug"]), defaultValue: "info", help: "Daemon logging verbosity."),

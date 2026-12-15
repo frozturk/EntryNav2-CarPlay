@@ -113,6 +113,10 @@ bool verifyUpdateArchive(const std::string& archive,
                          std::string& error_out,
                          bool check_arm_elf = true);
 
+/// Public half of the key that signs the release archives (entrynav2-carplay-<version>.tar).
+static const char* const kReleaseUpdateKeyHex =
+    "4c952b84bb993d225acbc3cdfdac8cd50f1e914cdfe306d01778bc162e624e7c";
+
 /// Loads trusted Ed25519 update public keys (built-in + optional `<data_dir>/update-pubkey.hex`).
 std::vector<Ed25519PublicKeyBytes> loadTrustedUpdateKeys(const std::string& data_dir);
 

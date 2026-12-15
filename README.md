@@ -54,7 +54,7 @@ Decodes CarPlay iAP2 turn-by-turn navigation onto F-series 6WA/KOMBI MOST `HUD_T
 <td valign="top">
 
 **🔄 USB logs & updates**<br>
-Bounded rotating logs (`Keep logs`), one-click `Copy logs to USB stick`, and Ed25519-signed `Update from USB stick` right from the iDrive menu.
+Bounded rotating logs (`Keep logs`), one-click `Copy logs to USB stick`, and signed `Update from USB stick` right from the iDrive menu (from `v0.4.0-beta.3`, see [docs/USB_UPDATE.md](docs/USB_UPDATE.md)).
 
 </td>
 <td valign="top">
@@ -85,7 +85,7 @@ Bounded rotating logs (`Keep logs`), one-click `Copy logs to USB stick`, and Ed2
 | | |
 |---|---|
 | **Latest stable release** | [`v0.3.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.1) — wired CarPlay enables the MFi coprocessor (`/dev/i2c-0:0x10`) by default, fixing "keeps connecting, then fails" after the iPhone's Trust prompt (#2, #4). [`v0.3.0`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.0) — automatic 6WA cluster guidance field creation & adoption on cars without BMW navigation (ported from `EntryNav2-Android-Auto` PR #381), iDrive touch hand-back under camera/PDC/pop-ups (#380), and commercial license lock removed |
-| **Test pre-release** | [`v0.4.0-beta.2`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.4.0-beta.2) — experimental support for 2-in-1 wireless CarPlay USB dongles (#10); audio stays on the car's Bluetooth by default; while the phone rings, iDrive's own call window is shown so the controller only acts there (#12) |
+| **Test pre-release** | [`v0.4.0-beta.3`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.4.0-beta.3) — experimental support for 2-in-1 wireless CarPlay USB dongles (#10); audio stays on the car's Bluetooth by default; while the phone rings, iDrive's own call window is shown so the controller only acts there (#12); updates from a USB stick ([docs/USB_UPDATE.md](docs/USB_UPDATE.md)) |
 | **Experimental pre-releases** | [`v0.2.5`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.5) – [`v0.2.9`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.9) — ID6L Home Screen CarPlay bar enabled by default (known `HmiMain3D` crash; in `v0.2.10` opt-in via `/var/local/data/CarPlay/enable-home-bar`) |
 | **Reference car** | `2017 BMW F20 HU_ENTRYNAV2` (`/etc/version` `202402191339`) — wired CarPlay, ZBE3, Volume Pill, PDC recovery, coding auto-detect, and `EntryAad` coexistence verified with 0 resets / 0 CoreDumps |
 | **Known limitation** | If `ddp_handoff=1` is used, a full `systemctl reboot` (~3 min) is required to restore native `DDPServer` / BMW Bluetooth audio ([docs/COEXISTENCE.md](docs/COEXISTENCE.md)). Default `ddp_handoff=0` keeps Bluetooth audio uninterrupted |

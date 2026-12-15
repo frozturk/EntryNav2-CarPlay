@@ -1,0 +1,24 @@
+# Updating from a USB stick
+
+The first install, and the step up to `v0.4.0-beta.3`, still needs the ENET cable and SSH. From `v0.4.0-beta.3` on, later versions can be installed from a USB stick. Your settings and paired phones are kept.
+
+1. Download `entrynav2-carplay-<version>.tar` from the [release page](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases). Do not rename or unpack it. The `.tar.gz` file is only for SSH installs.
+2. Copy it to the top folder of a FAT32 stick.
+3. Park the car and keep the ignition on. Unplug the iPhone or wireless dongle and plug in the stick.
+4. In the CarPlay menu in iDrive, select **Update from USB stick**. After the check, the row shows what it will install, for example *Install the update*.
+5. Select the row again within 30 seconds to install. iDrive restarts by itself.
+
+Do not switch off the ignition or remove the stick while it installs. If the update is interrupted, plug the stick in again and select the row; it offers to finish the update.
+
+The car only accepts files signed for this project. The result is also written to `EntryCarPlay-update.txt` on the stick.
+
+Some releases may also change files that a USB update cannot replace (the service file and udev rule). Their release notes will say so.
+
+## For maintainers
+
+```sh
+python3 scripts/package_release.py --stage <install-root> \
+    --sign-key <seed file outside the repository> --out entrynav2-carplay-<version>.tar
+```
+
+The public key is `kReleaseUpdateKeyHex` in `include/carplay/platform/usb_update.hpp`. Keep a backup of the seed file: without it, installed units can only be updated over SSH.

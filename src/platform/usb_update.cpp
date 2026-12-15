@@ -820,6 +820,10 @@ bool verifyUpdateArchive(const std::string& archive,
 
 std::vector<Ed25519PublicKeyBytes> loadTrustedUpdateKeys(const std::string& data_dir) {
     std::vector<Ed25519PublicKeyBytes> keys;
+    Ed25519PublicKeyBytes release_key;
+    if (parseHexPublicKey32(kReleaseUpdateKeyHex, release_key)) {
+        keys.push_back(release_key);
+    }
     const std::string base = data_dir.empty() ? std::string(contract::kDataDir) : data_dir;
     const std::string key_file = base + "/update-pubkey.hex";
     std::vector<uint8_t> raw;

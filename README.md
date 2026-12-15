@@ -19,6 +19,8 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 </div>
 
 
+> **📱 iPhone app in the works:** I'm building an app that installs CarPlay on the head unit straight from an iPhone, and I would like to publish it on the App Store. Apple charges $99 a year for a developer account, so [donations](#support) will go toward that first. The app is not ready yet, and Apple has to approve it, so I can't promise a release or a date.
+
 ## Features
 
 - **USB CarPlay:** works on the reference car, with the controller, steering wheel buttons and reversing camera.
@@ -40,7 +42,7 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 **You need:** a BMW or MINI with the EntryNav2 (EntryEvo, `HU_ENTRYNAV2`) head unit, root SSH access to it, an ENET cable, and a USB **data** cable for the iPhone.
 
 1. **Download** `entrynav2-carplay-v0.3.1-armhf.tar.gz` from the [latest release](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
-2. **Install** it over SSH with the [steps below](#installation), or from an iPhone with the [iOS installer app](docs/IOS_INSTALLER.md). Park the car and keep the ignition on.
+2. **Install** it over SSH with the [steps below](#installation). Park the car and keep the ignition on.
 3. **For USB:** open **Media → Apple CarPlay**, turn on *USB cable instead of wireless*, and plug in the iPhone.<br>
    **For wireless:** leave that option off and change `wireless=0` to `wireless=1` in `/var/local/data/CarPlay/carplay.conf`.
 4. Select **Start Apple CarPlay**.
@@ -168,8 +170,6 @@ EntryNav2-CarPlay is free and open source. If it helped you and you would like t
 
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor%20on-GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/oguzkarcan)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-oguzkarcan-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/oguzkarcan)
-
-**iPhone installer on the App Store:** the app already exists, and I would like to publish it on the App Store so it is easier to install. Apple charges $99 a year for a developer account, and donations will go toward that first. Apple still has to approve the app, so I can't promise a release or a date. Until then, you can [install it yourself for free](docs/IOS_INSTALLER.md).
 
 ## Acknowledgements
 

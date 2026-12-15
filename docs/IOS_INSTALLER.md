@@ -1,5 +1,7 @@
 # EntryNav2-CarPlay iOS Installer Guide
 
+> **The app is still in development and not ready for use yet.** Please install over SSH for now, as described in the [README](../README.md#installation).
+
 Install, configure, and troubleshoot `EntryNav2-CarPlay` directly from your iPhone over an ENET cable — no laptop required.
 
 ## Requirements
@@ -10,7 +12,7 @@ Install, configure, and troubleshoot `EntryNav2-CarPlay` directly from your iPho
 
 ## Getting the App
 
-1. **Sideloading (free):** Sign in to GitHub, open the newest successful [iOS Installer CI run](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ios.yml?query=is%3Asuccess), and download `EntryNav2Installer-unsigned-ipa` under **Artifacts**. Unzip it and install the `.ipa` file with **AltStore**, **SideStore**, or **Sideloadly**. GitHub deletes these builds after 14 days; if none is left, build the app from source.
+1. **Download:** there is no download yet.
 2. **Build from source with Xcode:**
    ```sh
    brew install xcodegen

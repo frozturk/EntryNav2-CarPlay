@@ -1,10 +1,13 @@
 name: Feature request
-description: Propose a new capability or improvement
+description: Propose a new capability or improvement (NOT for bugs, crashes, audio, or connection issues)
 labels: [enhancement]
 body:
   - type: markdown
     attributes:
       value: |
+        > **Not for bug reports or troubleshooting!**
+        > If CarPlay is not connecting, crashing, rebooting, or having audio/USB issues, please use the **Bug report** template and include head-unit logs (`app.log` + `carplayd.log`). Bug reports opened here without logs will be closed.
+
         Please review [PROGRESS.md](https://github.com/oguzkarcan/EntryNav2-CarPlay/blob/main/PROGRESS.md) and existing issues before opening a new request.
   - type: textarea
     id: proposal
@@ -18,3 +21,10 @@ body:
     attributes:
       label: Implementation notes or references
       description: Optional. Relevant head-unit interfaces, iAP2/AirPlay details, or constraints.
+  - type: checkboxes
+    id: confirm_not_bug
+    attributes:
+      label: Confirmation
+      options:
+        - label: This is a feature request — NOT a bug report, crash, reboot, audio, or connection problem.
+          required: true

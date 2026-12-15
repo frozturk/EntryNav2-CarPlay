@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Use the read-only probe (`scripts/probe/car_visit.sh`) and `carplayd --compat` steps in [README.md](https://github.com/oguzkarcan/EntryNav2-CarPlay#collecting-logs-for-a-bug-report) and [docs/CAR_VISIT.md](https://github.com/oguzkarcan/EntryNav2-CarPlay/blob/main/docs/CAR_VISIT.md).
+        Use the read-only probe (`scripts/probe/car_visit.sh`) and `carplayd --compat` steps in [README.md](https://github.com/oguzkarcan/EntryNav2-CarPlay#collecting-logs-for-bug-reports) and [docs/CAR_VISIT.md](https://github.com/oguzkarcan/EntryNav2-CarPlay/blob/main/docs/CAR_VISIT.md).
         Please redact any VIN, MAC addresses, phone name, serials, UDID/IMEI, accessory identity UUID, and non-`169.254.x.x` IPs before submitting.
   - type: input
     id: car

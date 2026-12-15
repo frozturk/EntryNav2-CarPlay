@@ -5,14 +5,15 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please follow the log collection instructions in [README.md](https://github.com/oguzkarcan/EntryNav2-CarPlay#collecting-logs-for-a-bug-report) before submitting.
+        **Logs are required for bug reports.** Reports without logs (`app.log` + `carplayd.log`) cannot be diagnosed and may be closed until logs are attached.
+        Easiest way: turn on **Keep logs** in the iDrive CarPlay menu, reproduce the issue, then plug in a FAT32 USB stick and select **Copy logs to USB stick** — or pull them over SSH as shown in [README.md](https://github.com/oguzkarcan/EntryNav2-CarPlay#collecting-logs-for-bug-reports).
         Never post personal or vehicle-identifying information (VIN, Bluetooth/Wi-Fi MACs, phone name, serial numbers, UDID/IMEI, accessory identity UUID, or non-`169.254.x.x` IP addresses).
   - type: input
     id: version
     attributes:
       label: Version or commit
-      description: Release tag (e.g. `v0.1.0-alpha.1`) or full/short git commit SHA you built from.
-      placeholder: v0.1.0-alpha.1
+      description: Release tag (e.g. `v0.3.1`) or full/short git commit SHA you built from.
+      placeholder: v0.3.1
     validations:
       required: true
   - type: input
@@ -65,14 +66,19 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs (`app.log`, `entry-carplay-service.log`, `--compat`, `car_visit.sh`)
+      label: Logs (`app.log`, `carplayd.log` / `entry-carplay-service.log`, and `CoreDump` if rebooting)
       description: |
-        See [README.md#collecting-logs-for-a-bug-report](https://github.com/oguzkarcan/EntryNav2-CarPlay#collecting-logs-for-a-bug-report) for exact SSH/SCP commands.
-        Attach or paste `/var/local/data/CarPlay/app.log`, `/tmp/entry-carplay-service.log`, `carplayd --compat` output, and (if relevant) `journalctl`/`dmesg` tail or your redacted `carplay-visit-*.tar.gz` archive.
+        **Required.** Use **Keep logs** + **Copy logs to USB stick** in the iDrive CarPlay menu, or copy via SSH (see [README.md#collecting-logs-for-bug-reports](https://github.com/oguzkarcan/EntryNav2-CarPlay#collecting-logs-for-bug-reports)).
+        Attach or paste `/var/local/data/CarPlay/app.log` and `/var/local/data/CarPlay/carplayd.log` (or `/tmp/entry-carplay-service.log`). For crashes/reboots, also include `ls -la /var/local/data/ResetMgr/CoreDump/` and the latest `Coredump_info`.
+      placeholder: Paste logs here or drag-and-drop the redacted log files / archive...
+    validations:
+      required: true
   - type: checkboxes
     id: privacy
     attributes:
-      label: Privacy check
+      label: Verification & privacy check
       options:
+        - label: I attached actual logs from the head unit (not just a text description).
+          required: true
         - label: I have redacted any VIN, Bluetooth/Wi-Fi MAC addresses, phone name, serial numbers, UDID/IMEI, accessory identity UUID, and IP addresses other than `169.254.x.x` from all pasted text and attached files.
           required: true

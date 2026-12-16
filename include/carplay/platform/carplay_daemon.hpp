@@ -25,6 +25,7 @@
 #include "carplay/iap2_route_guidance.hpp"
 #include "carplay/pairing.hpp"
 #include "carplay/platform/audio_route.hpp"
+#include "carplay/platform/audio_source_helper.hpp"
 #include "carplay/platform/carplay_connectivity.hpp"
 #include "carplay/platform/ddp_handoff.hpp"
 #include "carplay/platform/evo_audio.hpp"
@@ -126,6 +127,10 @@ struct CarPlayDaemonConfig {
     /// ConnectionMaster for the OEM CarPlay routes 0x315 (main -> "entertainment") / 0x31A
     /// (alt -> "carplay_alt") before opening those PCMs, and give them back on teardown.
     bool vmost_audio_route;
+    /// Menu "Car speakers": be the audio source 24.70 ourselves (audio_source_helper.hpp) and play
+    /// calls and Siri on the media route too. Needs audio_over_bluetooth = false.
+    bool own_audio_source;
+    std::string settings_restart_file;
     EvoMicConfig mic_config;
     EvoKnobConfig knob_config;
     SessionServerConfig server_config;
@@ -179,6 +184,8 @@ struct CarPlayDaemonConfig {
           audio_config(),
           audio_over_bluetooth(false),
           vmost_audio_route(true),
+          own_audio_source(false),
+          settings_restart_file(contract::kSettingsRestartFile),
           mic_config(),
           knob_config(),
           server_config(),
@@ -236,6 +243,7 @@ public:
     // timed against carplayd's last state (rewritten every 30 s and on each state change).
     void writeBreadcrumb(const char* note);
     // Visit 10: DDPServer lend-back policy (see DdpHandoffConfig::lend_back).
+    void stepAudioSource();
     void stepDdp(int64_t now_ms);
     void beginDdpRestart(const char* reason, int64_t now_ms);
     virtual void onDdpRestartFinished(bool ok,
@@ -369,6 +377,9 @@ private:
     DdpHandoffOps* ddp_ops_override_;
     AudioRouteRunner* audio_route_runner_override_;
     AudioRouteManager* audio_routes_;
+    SourceAudioRouteRunner* audio_source_;
+    bool speakers_worked_;
+    bool speakers_off_;
     DdpHandoff* ddp_handoff_;
     I2cMfiAuthProvider* mfi_auth_;
     SessionServer* server_;

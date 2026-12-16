@@ -17,7 +17,7 @@ namespace platform {
 namespace contract {
 
 // ---- Project version (kept in sync with VERSION and hmiapp/make_db.py) ----
-static const char* const kVersion = "0.4.0-beta.4";
+static const char* const kVersion = "0.4.0";
 
 // ---- System partition binaries & plugin directory (/opt) ----
 static const char* const kSupervisor = "/opt/carplay/carplay-supervisor";
@@ -36,6 +36,9 @@ static const char* const kAutostart = "/var/local/data/CarPlay/autostart";
 static const char* const kEntryDirect = "/var/local/data/CarPlay/entry-direct";
 static const char* const kMaintenance = "/var/local/data/CarPlay/maintenance";
 static const char* const kKeepLogs = "/var/local/data/CarPlay/keep_logs";
+// Menu "Wireless dongle (experimental)" and "Car speakers (experimental)": on while the file exists.
+static const char* const kDongleFlagName = "wireless_dongle";
+static const char* const kSpeakersFlagName = "car_speakers";
 static const char* const kKombiOff = "/var/local/data/CarPlay/kombi-off";
 static const char* const kHomeBarEnable = "/var/local/data/CarPlay/enable-home-bar";
 static const char* const kUsb = "/var/local/data/CarPlay/usb";
@@ -60,6 +63,8 @@ static const char* const kServiceLog = "/tmp/entry-carplay-service.log";
 static const char* const kCrashGuardFile = "/tmp/entry-carplay-crash-guard";
 static const char* const kCrashDisabledFile = "/tmp/entry-carplay-disabled-until-reboot";
 static const char* const kStateFile = "/tmp/entry-carplayd-state";
+// carplayd turned a menu setting off by itself and wants to be started again.
+static const char* const kSettingsRestartFile = "/tmp/entry-carplayd-settings-restart";
 static const char* const kAppKeyFile = "/tmp/entry-carplayd-appkey";
 static const char* const kHardKeyFile = "/tmp/entry-carplayd-hardkey";
 static const char* const kApRebuiltFile = "/tmp/entry-carplayd-ap-rebuilt";

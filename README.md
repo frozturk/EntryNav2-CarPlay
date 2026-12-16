@@ -24,10 +24,14 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 ## Features
 
 - **USB CarPlay:** works on the reference car, with the controller, steering wheel buttons and reversing camera.
-- **Wireless CarPlay:** built in, but still being tested. Needs a head unit with Wi-Fi. Support for 2-in-1 wireless CarPlay USB dongles is in the [test version](#versions).
+- **Wireless CarPlay:** built in, but still being tested. Needs a head unit with Wi-Fi.
+- **Wireless CarPlay dongles:** experimental support for 2-in-1 USB dongles, off by default. See [Experimental settings](#experimental-settings).
+- **Sound:** music and calls play through the car's own Bluetooth. CarPlay can also play directly on the car's speakers, which is experimental and off by default.
+- **Phone calls:** while the phone rings, BMW's own call window opens, so you can answer or decline with the iDrive controller.
 - **Native controls:** the iDrive controller on F- and G-series, hard keys, touchscreen, and a short press on the steering wheel voice button for Siri. A long press still opens the car's own voice control.
 - **Fits into iDrive:** opens from **Media → Apple CarPlay**, steps aside for the reversing camera and parking sensors, and can be installed next to Android Auto.
 - **Cluster arrows:** turn arrows from Apple Maps in the instrument cluster on F-series cars with the 6WA display. Waze does not send the data this needs. Still being tested on the road.
+- **Updates from a USB stick:** from `v0.4.0` on, later versions install without a laptop.
 - **Logs on a USB stick:** copy logs from the iDrive menu, no laptop needed.
 - **Reversible:** the installer backs up every file it changes, and `uninstall.sh` puts them back.
 
@@ -40,6 +44,17 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 | Steering wheel voice button, short press | Siri |
 | Steering wheel voice button, long press | The car's own voice control |
 
+## Experimental settings
+
+Both are in the CarPlay menu and off by default. If CarPlay is running, it restarts by itself when you change one. During a call or in reverse it waits until that is over.
+
+| Setting | What it does |
+|---|---|
+| **Wireless dongle** | For 2-in-1 wireless CarPlay USB dongles. Also turns on *USB cable instead of wireless*. Worked briefly in one car; some dongles do not work yet ([#10](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/10)). Leave it off if you use a cable |
+| **Car speakers** | Plays CarPlay sound directly on the car's speakers instead of over Bluetooth. No FSC code needed. A test sound worked in two cars, but music, calls and Siri have not been tried yet ([#13](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/13)). If the car refuses, CarPlay goes back to Bluetooth by itself |
+
+Try these while parked first.
+
 ## Screenshots
 
 | iDrive Media menu with Android Auto and CarPlay | CarPlay menu |
@@ -50,13 +65,12 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 
 **You need:** a BMW or MINI with the EntryNav2 (EntryEvo, `HU_ENTRYNAV2`) head unit, root SSH access to it, an ENET cable, and a USB **data** cable for the iPhone.
 
-1. **Download** `entrynav2-carplay-v0.3.1-armhf.tar.gz` from the [latest release](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
+1. **Download** `entrynav2-carplay-v0.4.0-armhf.tar.gz` from the [latest release](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
 2. **Install** it over SSH with the [steps below](#installation). Park the car and keep the ignition on.
-3. **For USB:** open **Media → Apple CarPlay**, turn on *USB cable instead of wireless*, and plug in the iPhone.<br>
+3. **For sound:** pair the iPhone with the car's Bluetooth.
+4. **For USB:** open **Media → Apple CarPlay**, turn on *USB cable instead of wireless*, and plug in the iPhone.<br>
    **For wireless:** leave that option off and change `wireless=0` to `wireless=1` in `/var/local/data/CarPlay/carplay.conf`.
-4. Select **Start Apple CarPlay**.
-
-**No sound?** Pair the iPhone with the car's Bluetooth and add `audio_output=bluetooth` to `carplay.conf`. The test version does this by default.
+5. Select **Start Apple CarPlay**.
 
 More settings are in [docs/CONNECTIVITY.md](docs/CONNECTIVITY.md).
 
@@ -64,8 +78,8 @@ More settings are in [docs/CONNECTIVITY.md](docs/CONNECTIVITY.md).
 
 | | |
 |---|---|
-| **Stable** | [`v0.3.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.1), recommended for most people |
-| **Test version** | [`v0.4.0-beta.4`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.4.0-beta.4) adds support for 2-in-1 wireless CarPlay dongles ([#10](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/10)), BMW's own call window while the phone rings ([#12](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/12)), and updates from a USB stick. The dongle support was tried briefly in one car; the rest has not been tried in a car yet. Use it only while parked. |
+| **Stable** | [`v0.4.0`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.4.0), recommended for most people |
+| **Previous** | [`v0.3.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.1) |
 
 Head unit restarts have been reported by some users ([#11](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/11)). If it happens to you, please send the logs.
 
@@ -81,7 +95,7 @@ On your computer, in the folder with the downloaded file:
 
 ```sh
 mkdir -p carplay-stage
-tar -xzf entrynav2-carplay-v0.3.1-armhf.tar.gz -C carplay-stage
+tar -xzf entrynav2-carplay-v0.4.0-armhf.tar.gz -C carplay-stage
 ssh root@169.254.1.0 'mkdir -p /tmp/carplay-stage'
 scp -r carplay-stage/install-root carplay-stage/deploy root@169.254.1.0:/tmp/carplay-stage/
 ```
@@ -109,7 +123,7 @@ The screen can stay black for about three minutes during the restart. This is no
 
 ### Update
 
-- **From `v0.4.0-beta.3` or newer:** use a USB stick. Settings are kept. See [the steps](https://github.com/oguzkarcan/EntryNav2-CarPlay/blob/v0.4.0-beta.4/docs/USB_UPDATE.md).
+- **From `v0.4.0-beta.3` or newer:** use a USB stick. Settings are kept. See [the steps](docs/USB_UPDATE.md).
 - **From an older version:** note down your settings, [uninstall](#uninstall) the old version without restarting, then follow [First install](#first-install) with the new file. Uninstalling resets your CarPlay settings.
 
 ### Uninstall
@@ -184,6 +198,7 @@ EntryNav2-CarPlay is free and open source. If it helped you and you would like t
 
 - **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)** by **Jiraiya43** (`PolyForm-Noncommercial-1.0.0`) — huge thanks for the foundational `HU_ENTRYNAV2` research and platform integration reference: RHMI HMI plugin ABI, Wayland/IVI Volume Pill overlay, vehicle coding auto-detection, safe-mode deployment guards, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP platform bindings.
   > Required Notice: Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Auto
+- **[deathwalker80/entry-carplay](https://github.com/deathwalker80/entry-carplay)** and **[zukica/Entrynav2-wired-carplay-no-wifi-port](https://github.com/zukica/Entrynav2-wired-carplay-no-wifi-port)** — worked out how CarPlay sound reaches the car's speakers without the FSC. The code here is an independent implementation.
 - **[LIVI](https://github.com/f-io/LIVI)** by Lasse Heitgres (`GPL-3.0-or-later`) — the original CarPlay stack that the CarPlay protocol code here derives from.
 
 ## License & Disclaimer

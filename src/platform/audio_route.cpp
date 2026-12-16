@@ -721,6 +721,28 @@ bool AudioRouteManager::shutdown(uint32_t timeout_ms) {
     return drained;
 }
 
+void AudioRouteManager::onTaken(uint16_t route) {
+    TimedLock lock(impl_->sync);
+    Impl::Entry& e = impl_->entryLocked(route);
+    if (e.asked && e.state == kRouteHeld) {
+        e.asked = false;
+        e.state = kRouteIdle;
+        CARPLAY_LOG_INFO(kTag, "vMOST route 0x%x: the car plays another source now",
+                         static_cast<unsigned>(route));
+    }
+}
+
+void AudioRouteManager::onBack(uint16_t route) {
+    TimedLock lock(impl_->sync);
+    Impl::Entry& e = impl_->entryLocked(route);
+    if (!e.asked && e.state == kRouteIdle) {
+        e.asked = true;
+        e.state = kRouteHeld;
+        CARPLAY_LOG_INFO(kTag, "vMOST route 0x%x: the car plays CarPlay again",
+                         static_cast<unsigned>(route));
+    }
+}
+
 bool AudioRouteManager::isAsked(uint16_t route) const {
     TimedLock lock(impl_->sync);
     const Impl::Entry* e = impl_->findLocked(route);

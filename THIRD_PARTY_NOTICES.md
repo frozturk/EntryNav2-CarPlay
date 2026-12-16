@@ -22,6 +22,10 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY 
 - **Scope:** BMW `HU_ENTRYNAV2` platform/HAL integration patterns, RHMI HMI integration, Wayland/IVI Volume Pill overlay, safe-mode deployment guards, vehicle coding detection, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP bindings.
 - **Method only (no code copied):** the fast head unit restart over vMOST in `head_unit_restart.cpp` and the loader check before a USB update follow the approach found and described by Jiraiya43; they are independent GPL-3.0-or-later implementations.
 
+### entry-carplay and Entrynav2-wired-carplay-no-wifi-port
+- **Source:** <https://github.com/deathwalker80/entry-carplay>, <https://github.com/zukica/Entrynav2-wired-carplay-no-wifi-port>
+- **Method only (no code copied):** how CarPlay's audio source is announced on vMOST, so the car connects it to its speakers without the FSC. `carplay_audio_source.cpp`, `vmost_audio_session.cpp` and `audio_source_helper.cpp` are independent GPL-3.0-or-later implementations.
+
 ### DiPlay
 - **Source:** <https://github.com/shihabal3amri/DiPlay>
 - **License:** GNU General Public License v3.0 (`GPL-3.0`)

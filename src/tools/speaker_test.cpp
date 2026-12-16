@@ -12,13 +12,12 @@
 #include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/carplay_audio_source.hpp"
 #include "carplay/platform/evo_audio.hpp"
-#include "carplay/platform/vmost_client.hpp"
+#include "carplay/platform/vmost_audio_session.hpp"
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -34,11 +33,8 @@ using namespace carplay::platform;
 namespace {
 
 const char kLogPath[] = "/tmp/speaker-test.log";
-const uint16_t kFktConnectionTable = 0xC03U;
 const unsigned kHardStopSec = 150U;
 const int64_t kSettleMs = 3000;
-const int64_t kTableMs = 2000;
-const int64_t kAnswerMs = 15000;
 const int64_t kAlsaBusyMs = 6000;
 const int kAlsaNonBlock = 1;  // SND_PCM_NONBLOCK
 const unsigned kRate = 44100U;
@@ -76,11 +72,8 @@ void say(const std::string& line) {
     }
 }
 
-std::string hex16(uint16_t v) {
-    char b[16];
-    snprintf(b, sizeof(b), "0x%03x", static_cast<unsigned>(v));
-    return b;
-}
+void sayLine(const std::string& line, void*) { say(line); }
+bool stopWanted() { return g_stop != 0; }
 
 std::string number(long v) {
     char b[32];
@@ -119,254 +112,6 @@ bool processRunning(const char* name) {
     return found;
 }
 
-// A copied vMOST message: the callback only queues, everything is answered outside of it.
-struct Message {
-    VmostMsgView v;
-    std::vector<uint8_t> data;
-};
-
-class Bench : public CarPlayAudioSourcePort {
-public:
-    Bench()
-        : client_(), source_(*this), queue_(), fd_(-1), connected_(false), cm_(false), sm_(false),
-          own_(false), tables_(0U), table_(), handle_(0xA5C0U), wait_handle_(0U), wait_fkt_(0U),
-          answer_op_(-1), answer_(), processing_(0U) {}
-
-    virtual bool send(uint16_t addr, uint8_t fblock, uint8_t inst, uint16_t fkt, uint32_t op,
-                      const uint8_t* data, size_t len) {
-        VmostMsgOut m;
-        memset(&m, 0, sizeof(m));
-        m.addr = addr;
-        m.fblock = fblock;
-        m.inst = inst;
-        m.fkt = fkt;
-        m.op = op;
-        m.len = static_cast<uint16_t>(len);
-        m.data = data;
-        return connected_ && client_.send(&m) == 0;
-    }
-    virtual void log(const std::string& line) { say(line); }
-
-    bool open() {
-        const VmostClient::Load l = client_.load();
-        if (l != VmostClient::kLoaded) {
-            say("vMOST is not available: " +
-                (l == VmostClient::kNoDaemon ? std::string("vmostd is not running")
-                                             : client_.error()));
-            return false;
-        }
-        if (client_.fblockRegister == NULL || client_.fblockDeregister == NULL) {
-            say("this libvmostclient cannot register a function block");
-            return false;
-        }
-        if (client_.connect(&Bench::onVmost, this, 0) != 0) {
-            say("vmostd refused the connection");
-            return false;
-        }
-        connected_ = true;
-        if (client_.fileDescriptorGet(&fd_) != 0 || fd_ < 0) {
-            say("no vMOST file descriptor");
-            return false;
-        }
-        cm_ = client_.shadowRegister(kConnectionMasterFblock, kConnectionMasterInst) == 0;
-        sm_ = client_.shadowRegister(kStreamManagerFblock, kStreamManagerInst) == 0;
-        say(std::string("listening to the connection master: ") + (cm_ ? "yes" : "REFUSED") +
-            ", audio stream manager: " + (sm_ ? "yes" : "REFUSED"));
-        return cm_ && sm_;
-    }
-
-    bool registerSource() {
-        const int rc = client_.fblockRegister(kAuxInFblock, kCarPlayAuxInInst);
-        own_ = rc == 0;
-        say(own_ ? std::string("registered as CarPlay's audio source (24.70)")
-                 : "could not register 24.70, rc=" + number(rc) + " (is another program using it?)");
-        return own_;
-    }
-
-    void close() {
-        if (own_) {
-            client_.fblockDeregister(kAuxInFblock, kCarPlayAuxInInst);
-        }
-        if (sm_) {
-            client_.shadowDeregister(kStreamManagerFblock, kStreamManagerInst);
-        }
-        if (cm_) {
-            client_.shadowDeregister(kConnectionMasterFblock, kConnectionMasterInst);
-        }
-        if (connected_) {
-            client_.disconnect();
-        }
-        own_ = sm_ = cm_ = connected_ = false;
-    }
-
-    /// Serves the car for `ms` milliseconds at most. False when vmostd has gone.
-    bool pump(int ms) {
-        if (!connected_) {
-            return false;
-        }
-        struct pollfd p;
-        p.fd = fd_;
-        p.events = POLLIN;
-        p.revents = 0;
-        const int r = poll(&p, 1, ms);
-        bool ok = true;
-        if (r > 0 && (p.revents & POLLIN) != 0) {
-            ok = client_.processMessages() == 0;
-        } else if (r > 0) {
-            ok = false;
-        }
-        std::vector<Message> in;
-        in.swap(queue_);
-        for (size_t i = 0; i < in.size(); ++i) {
-            in[i].v.data = in[i].data.empty() ? NULL : &in[i].data[0];
-            handle(in[i].v);
-        }
-        source_.tick(nowMs());
-        if (!ok) {
-            say("vmostd closed the connection");
-            connected_ = own_ = sm_ = cm_ = false;
-        }
-        return ok;
-    }
-
-    /// Waits without answering a signal late. `during_cleanup` ignores the stop request.
-    bool serve(int64_t ms, bool during_cleanup) {
-        const int64_t end = nowMs() + ms;
-        while (nowMs() < end) {
-            if ((g_stop != 0 && !during_cleanup) || !pump(20)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool readTable(std::vector<uint16_t>& out, bool during_cleanup) {
-        const uint8_t whole[2] = {0U, 0U};
-        const unsigned before = tables_;
-        if (!send(0xFFFFU, kConnectionMasterFblock, kConnectionMasterInst, kFktConnectionTable,
-                  kMostOpGet, whole, sizeof(whole))) {
-            return false;
-        }
-        const int64_t end = nowMs() + kTableMs;
-        while (tables_ == before && nowMs() < end) {
-            if ((g_stop != 0 && !during_cleanup) || !pump(20)) {
-                return false;
-            }
-        }
-        if (tables_ == before) {
-            say("the car did not list its audio connections");
-            return false;
-        }
-        out = table_;
-        std::string line = "audio connections now:";
-        for (size_t i = 0; i < out.size(); ++i) {
-            line += " " + hex16(out[i]);
-        }
-        say(out.empty() ? line + " none" : line);
-        return true;
-    }
-
-    /// One Build / Remove request, served until the car's final answer.
-    AudioRouteResult request(bool build, uint16_t route, bool during_cleanup) {
-        wait_handle_ = ++handle_;
-        wait_fkt_ = build ? kFktBuildHighSyncConnection : kFktRemoveHighSyncConnection;
-        answer_op_ = -1;
-        answer_.clear();
-        processing_ = 0U;
-        uint8_t payload[4];
-        buildAudioRoutePayload(payload, wait_handle_, route);
-        say(std::string(build ? "ask for " : "give back ") + hex16(route));
-        const int64_t t0 = nowMs();
-        if (!send(0xFFFFU, kConnectionMasterFblock, kConnectionMasterInst, wait_fkt_,
-                  kMostOpStartResultAck, payload, sizeof(payload))) {
-            say("request NOT SENT");
-            wait_handle_ = 0U;
-            return kAudioRouteUnavailable;
-        }
-        while (answer_op_ < 0 && nowMs() - t0 < kAnswerMs) {
-            if ((g_stop != 0 && !during_cleanup) || !pump(20)) {
-                break;
-            }
-        }
-        wait_handle_ = 0U;
-        const std::string after = " after " + number(static_cast<long>(nowMs() - t0)) + " ms (" +
-                                  number(static_cast<long>(processing_)) + " ProcessingAck)";
-        if (answer_op_ == static_cast<int>(kMostOpResultAck)) {
-            say(hex16(route) + " OK" + after);
-            return kAudioRouteGranted;
-        }
-        if (answer_op_ >= 0) {
-            say(hex16(route) + " REFUSED" + after + ": " +
-                formatAudioRouteErrorReply(answer_.empty() ? NULL : &answer_[0], answer_.size()));
-            return kAudioRouteRefused;
-        }
-        say(hex16(route) + " no answer" + after);
-        return kAudioRouteNoAnswer;
-    }
-
-    /// ErrorAck [handle][07][01][route]: a known connection whose source is not there (yet).
-    bool sourceMissing() const { return answer_.size() >= 4U && answer_[2] == 0x07U && answer_[3] == 0x01U; }
-    bool unknownRoute() const { return answer_.size() >= 4U && answer_[2] == 0x07U && answer_[3] == 0x02U; }
-    const CarPlayAudioSource& source() const { return source_; }
-
-private:
-    static void onVmost(void* msg, void* user) {
-        Message m;
-        if (!parseVmostMsg(msg, m.v)) {
-            return;
-        }
-        Bench* self = static_cast<Bench*>(user);
-        if (self->queue_.size() < 512U) {
-            if (m.v.len > 0U) {
-                m.data.assign(m.v.data, m.v.data + m.v.len);
-            }
-            self->queue_.push_back(m);
-        }
-    }
-
-    void handle(const VmostMsgView& v) {
-        if (source_.onMessage(v, nowMs())) {
-            return;
-        }
-        if (v.fblock != kConnectionMasterFblock || v.inst != kConnectionMasterInst) {
-            return;
-        }
-        if (v.fkt == kFktConnectionTable && v.op == kMostOpStatus) {
-            if (parseConnectionTable(v.data, v.len, table_)) {
-                ++tables_;
-            }
-            return;
-        }
-        if (wait_handle_ == 0U || v.fkt != wait_fkt_ || v.len < 2U ||
-            static_cast<uint16_t>((v.data[0] << 8) | v.data[1]) != wait_handle_) {
-            return;
-        }
-        if (v.op == kMostOpProcessingAck) {
-            ++processing_;
-        } else if (v.op == kMostOpResultAck || v.op == kMostOpErrorAck || v.op == kMostOpError) {
-            answer_op_ = static_cast<int>(v.op);
-            answer_.assign(v.data, v.data + v.len);
-        }
-    }
-
-    VmostClient client_;
-    CarPlayAudioSource source_;
-    std::vector<Message> queue_;
-    int fd_;
-    bool connected_;
-    bool cm_;
-    bool sm_;
-    bool own_;
-    unsigned tables_;
-    std::vector<uint16_t> table_;
-    uint16_t handle_;
-    uint16_t wait_handle_;
-    uint16_t wait_fkt_;
-    int answer_op_;
-    std::vector<uint8_t> answer_;
-    unsigned processing_;
-};
-
 /// Three quiet rising beeps, twice. 10 % of full scale, faded in and out.
 void makeBeeps(std::vector<int16_t>& pcm) {
     static const double kHz[3] = {440.0, 554.4, 659.3};
@@ -389,7 +134,7 @@ void makeBeeps(std::vector<int16_t>& pcm) {
     }
 }
 
-bool playBeeps(Bench& bench, const AlsaApi& api) {
+bool playBeeps(VmostAudioSession& bench, const AlsaApi& api) {
     void* pcm = NULL;
     int err = 0;
     const int64_t t0 = nowMs();
@@ -444,22 +189,6 @@ bool playBeeps(Bench& bench, const AlsaApi& api) {
     return ok && done == frames;
 }
 
-bool has(const std::vector<uint16_t>& t, uint16_t c) { return std::find(t.begin(), t.end(), c) != t.end(); }
-
-/// The car's own source that 0x315 replaced, 0 when that is not clear.
-uint16_t replacedBy315(const std::vector<uint16_t>& before, const std::vector<uint16_t>& during) {
-    uint16_t found = 0U;
-    for (size_t i = 0; i < before.size(); ++i) {
-        if (!has(during, before[i]) && before[i] != kAudioRouteMedia) {
-            if (found != 0U) {
-                return 0U;
-            }
-            found = before[i];
-        }
-    }
-    return found;
-}
-
 int run(bool check_only) {
     say("speaker-test " SPEAKER_TEST_VERSION ", head unit software " + firstLine("/etc/version"));
     if (processRunning("carplayd")) {
@@ -471,7 +200,7 @@ int run(bool check_only) {
         say("ALSA is not available: " + alsa_lib.lastError());
         return 2;
     }
-    Bench bench;
+    VmostAudioSession bench(&sayLine, NULL, &stopWanted);
     std::vector<uint16_t> before;
     if (!bench.open()) {
         bench.close();
@@ -514,11 +243,11 @@ int run(bool check_only) {
     bool played = false;
     if (got == kAudioRouteGranted) {
         if (bench.readTable(during, false)) {
-            previous = replacedBy315(before, during);
+            previous = replacedConnection(before, during, kAudioRouteMedia);
         }
         played = playBeeps(bench, alsa_lib.api());
         if (previous == 0U && bench.readTable(during, true)) {
-            previous = replacedBy315(before, during);  // it may have left the list a little later
+            previous = replacedConnection(before, during, kAudioRouteMedia);  // it may have left the list a little later
         }
     }
 
@@ -532,7 +261,7 @@ int run(bool check_only) {
         }
         bench.serve(1000, true);
         std::vector<uint16_t> after;
-        if (bench.readTable(after, true) && has(after, kAudioRouteMedia)) {
+        if (bench.readTable(after, true) && hasConnection(after, kAudioRouteMedia)) {
             bench.request(false, kAudioRouteMedia, true);
             bench.serve(1000, true);
             bench.readTable(after, true);

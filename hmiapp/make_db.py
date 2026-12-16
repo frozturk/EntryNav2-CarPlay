@@ -30,7 +30,7 @@ def read_project_version():
         v = vfile.read_text(encoding="utf-8").strip()
         if v:
             return v
-    return "0.4.0-beta.4"
+    return "0.4.0"
 
 
 VERSION = read_project_version()
@@ -105,6 +105,8 @@ TEXTS = {
     62: "Busy: try again shortly",
     63: "Installation not recognised",
     64: "Not during a call or in reverse",
+    65: "Wireless dongle (experimental)",
+    66: "Car speakers (experimental)",
 }
 
 # Keep all iDrive language packs consistently in English (every language file in

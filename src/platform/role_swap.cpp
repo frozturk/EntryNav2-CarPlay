@@ -69,6 +69,9 @@ namespace {
 const char* const kTag = "role-swap";
 const uint8_t kReqGetRoleSwap = 0x53U;
 const unsigned kMaxFailedSwaps = 4U;
+#ifdef __linux__
+const unsigned kRetryDelayUs = 300000U;
+#endif
 const size_t kMaxBufferedIn = 256U;
 
 // Addresses of the synthetic device as carplayd (here the "host" of the bridge) sees them.
@@ -314,6 +317,16 @@ bool RoleSwapUsbHost::requestCarPlayModeSwitch(const AppleCarPlaySwitchRequest& 
     if (real_->requestCarPlayModeSwitch(req)) {
         return true;  // an iPhone: the head unit stays the USB host
     }
+#ifdef __linux__
+    // One failed request is no proof of a dongle: an iPhone that was only busy accepts the next.
+    if (real_->isDeviceOpen()) {
+        ::usleep(kRetryDelayUs);
+        if (real_->requestCarPlayModeSwitch(req)) {
+            CARPLAY_LOG_INFO(kTag, "device accepted 0xC0/0x52 at the second request: no dongle");
+            return true;
+        }
+    }
+#endif
     if (!real_->isDeviceOpen()) {
         return false;
     }

@@ -10,8 +10,10 @@
 // interfaces. Endpoint traffic goes through socketpairs to a helper process
 // (`carplayd --role-swap-helper`), which owns all kernel state and always restores host mode.
 //
-// On unless <data_dir>/role_swap.disabled exists. A file, not a carplay.conf key: older carplayd
-// builds refuse to start on unknown keys, and going back to one must stay possible.
+// Only with the menu setting "Wireless dongle" (<data_dir>/wireless_dongle). A file, not a
+// carplay.conf key: older carplayd builds refuse to start on unknown keys, and going back to one
+// must stay possible. <data_dir>/role_swap.disabled: the head unit restarted during an attempt;
+// ticking the setting again deletes it.
 
 #include <stddef.h>
 #include <stdint.h>

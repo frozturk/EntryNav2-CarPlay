@@ -230,6 +230,14 @@ public:
     /// stopAll() (session end) and on stop().
     void setRouteManager(AudioRouteManager* routes, uint16_t media_route, uint16_t alt_route);
 
+    /// Telephony (calls, Siri) also uses the media route: it plays on the media device.
+    void setTelephonyOnMediaRoute(bool on);
+    /// The car switched `route` to another source (the driver chose the radio): the PCM is closed
+    /// so that source can use the output. CarPlay takes it back when a new stream starts, when
+    /// sound starts again after a pause, or on onRouteBack().
+    void onRouteTaken(uint16_t route);
+    void onRouteBack(uint16_t route);
+
     /// Starts the playback worker thread. If no AlsaApi was injected, loads libasound.so.2.
     /// Returns false if libasound symbols are unavailable or thread creation fails.
     bool start();

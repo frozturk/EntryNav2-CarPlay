@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "carplay/platform/audio_route.hpp"
+#include "carplay/platform/audio_source_helper.hpp"
 #include "carplay/platform/carplay_daemon.hpp"
 #include "carplay/platform/compat_check.hpp"
 #include "carplay/platform/evo_wlan.hpp"
@@ -217,6 +218,10 @@ int main(int argc, char** argv) {
     // USB role swap for wireless dongles (role_swap.hpp): owns and restores the USB controller.
     if (argc >= 6 && strcmp(argv[1], carplay::platform::role_swap::kHelperFlag) == 0) {
         return carplay::platform::roleSwapHelperMain(argc - 2, argv + 2);
+    }
+    // Menu "Car speakers": long-lived audio source 24.70 (audio_source_helper.hpp).
+    if (argc == 3 && strcmp(argv[1], carplay::platform::audio_source::kHelperFlag) == 0) {
+        return carplay::platform::audioSourceHelperMain(argv[2]);
     }
     CliOverrides cli;
 
@@ -550,6 +555,20 @@ int main(int argc, char** argv) {
             CARPLAY_LOG_INFO("daemon", "USB flag %s present: forcing wired=1 wireless=0",
                              usb_flag.c_str());
         }
+    }
+    // iDrive menu "Car speakers (experimental)": CarPlay's own sound, played by the car itself.
+    if (carplay::platform::pathExists(carplay::platform::joinPath(
+            cfg.data_dir, carplay::platform::contract::kSpeakersFlagName))) {
+        cfg.audio_over_bluetooth = false;
+        cfg.vmost_audio_route = true;
+        cfg.own_audio_source = true;
+        cfg.audio_config.media_device = "entertainment";
+        cfg.audio_config.telephony_device = "entertainment";
+        cfg.audio_config.telephony_channels = 2U;
+        // Any other output is silent here: wait for the route instead of falling back.
+        cfg.audio_config.media_fallback_devices.clear();
+        cfg.audio_config.route_open_retry_ms = 45000U;
+        CARPLAY_LOG_INFO("daemon", "car speakers are on: CarPlay audio on the car's speakers");
     }
     if (cli.has_control_name) {
         cfg.control_name = cli.control_name;

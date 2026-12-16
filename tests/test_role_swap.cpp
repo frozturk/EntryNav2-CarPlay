@@ -38,6 +38,8 @@ public:
           stops(0),
           open(true),
           accept_carplay_switch(false),
+          switch_requests(0),
+          accept_from_request(0),
           offer_role_swap(true),
           role_swap_queries(0),
           listener(NULL) {}
@@ -46,6 +48,8 @@ public:
     int stops;
     bool open;
     bool accept_carplay_switch;
+    int switch_requests;
+    int accept_from_request;  // 0 = never
     bool offer_role_swap;
     int role_swap_queries;
     UsbDeviceInfo info;
@@ -108,7 +112,9 @@ public:
     }
     virtual bool queryAppleUsbMode(std::vector<uint8_t>&) { return false; }
     virtual bool requestCarPlayModeSwitch(const AppleCarPlaySwitchRequest&) {
-        return accept_carplay_switch;
+        ++switch_requests;
+        return accept_carplay_switch ||
+               (accept_from_request != 0 && switch_requests >= accept_from_request);
     }
     virtual uint64_t submitBulkIn(uint8_t, size_t, void*) { return 77U; }
     virtual uint64_t submitBulkOut(uint8_t, const uint8_t*, size_t, bool, void*) { return 78U; }
@@ -346,6 +352,18 @@ TEST_CASE(iphoneKeepsTheNormalHostPath) {
     CHECK_EQ(0, rig.launcher.launches);
     // Pass-through
     CHECK_EQ(static_cast<uint64_t>(77U), rig.host.submitBulkIn(0x81U, 512U, NULL));
+}
+
+TEST_CASE(busyIphoneIsNotTakenForADongle) {
+    Rig rig;
+    rig.real.accept_from_request = 2;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    AppleCarPlaySwitchRequest req;
+    CHECK(rig.host.requestCarPlayModeSwitch(req));
+    pump(rig.reactor);
+    CHECK_EQ(2, rig.real.switch_requests);
+    CHECK_EQ(0, rig.real.role_swap_queries);
+    CHECK_EQ(0, rig.launcher.launches);
 }
 
 TEST_CASE(deviceWithoutRoleSwapIsRejected) {

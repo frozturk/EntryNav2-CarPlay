@@ -75,6 +75,9 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       ddp_ops_override_(NULL),
       audio_route_runner_override_(NULL),
       audio_routes_(NULL),
+      audio_source_(NULL),
+      speakers_worked_(false),
+      speakers_off_(false),
       ddp_handoff_(NULL),
       mfi_auth_(NULL),
       server_(NULL),
@@ -363,7 +366,16 @@ bool CarPlayDaemon::start() {
             const uint16_t alt_route =
                 config_.audio_config.alt_device == "carplay_alt" ? kAudioRouteAlt : 0U;
             if (media_route != 0U || alt_route != 0U) {
-                audio_routes_ = new AudioRouteManager(audio_route_runner_override_);
+                AudioRouteRunner* runner = audio_route_runner_override_;
+                if (config_.own_audio_source) {
+                    if (runner == NULL) {
+                        audio_source_ = new SourceAudioRouteRunner();
+                        audio_source_->start();
+                        runner = audio_source_;
+                    }
+                    audio_sink_.setTelephonyOnMediaRoute(true);
+                }
+                audio_routes_ = new AudioRouteManager(runner);
                 if (audio_routes_->start()) {
                     audio_sink_.setRouteManager(audio_routes_, media_route, alt_route);
                     CARPLAY_LOG_INFO("audio", "audio route: vMOST ConnectionMaster routes enabled: main "
@@ -708,6 +720,9 @@ void CarPlayDaemon::stop() {
     if (audio_routes_ != NULL) {
         // Give every held route back so BMW FM/BT/Android Auto audio returns without a reboot.
         const std::vector<uint16_t> held = audio_routes_->askedRoutes();
+        if (audio_source_ != NULL) {
+            audio_source_->beginStop();
+        }
         const bool drained = audio_routes_->shutdown(kAudioRouteRemoveWaitMs + kAudioRouteHelperMarginMs +
                                                      1000U);
         const AudioRouteManager::Stats st = audio_routes_->stats();
@@ -719,6 +734,8 @@ void CarPlayDaemon::stop() {
         delete audio_routes_;
         audio_routes_ = NULL;
     }
+    delete audio_source_;
+    audio_source_ = NULL;
     video_.stop();
     video_running_ = false;
 
@@ -930,8 +947,51 @@ void CarPlayDaemon::applyDayNight(int val) {
     }
 }
 
+void CarPlayDaemon::stepAudioSource() {
+    if (audio_routes_ == NULL || !config_.own_audio_source || speakers_off_) {
+        return;
+    }
+    if (audio_source_ != NULL) {
+        std::vector<AudioRouteEvent> events;
+        audio_source_->poll(events);
+        for (size_t i = 0; i < events.size(); ++i) {
+            if (events[i].taken) {
+                audio_routes_->onTaken(events[i].route);
+                audio_sink_.onRouteTaken(events[i].route);
+                if (events[i].route == kAudioRouteMedia && server_ != NULL) {
+                    // Like pulling out headphones: the phone must not play on unheard.
+                    hid::ReportSequence pause;
+                    pause.push_back(hid::mediaReport(hid::MEDIA_PAUSE));
+                    pause.push_back(hid::mediaReport(hid::MEDIA_NONE));
+                    server_->sendHidReports(hid::kUidMedia, pause);
+                }
+            } else {
+                audio_routes_->onBack(events[i].route);
+                audio_sink_.onRouteBack(events[i].route);
+            }
+        }
+    }
+    const AudioRouteState st = audio_routes_->state(kAudioRouteMedia);
+    if (st == kRouteHeld) {
+        speakers_worked_ = true;
+    } else if (!speakers_worked_ && (st == kRouteRefused || st == kRouteFailed)) {
+        // This car does not give us its speakers: untick the setting and start again with
+        // Bluetooth audio. The iDrive plugin does the restart (not during a call or in reverse).
+        speakers_off_ = true;
+        CARPLAY_LOG_WARN("audio", "audio route: the car refused its speakers (%s); turning \"Car "
+                         "speakers\" off and going back to Bluetooth audio",
+                         audioRouteStateName(st));
+        if (!config_.data_dir.empty()) {
+            removeFile(joinPath(config_.data_dir, contract::kSpeakersFlagName));
+        }
+        static const uint8_t kOne[2] = {'1', '\n'};
+        writeFileAtomic(config_.settings_restart_file, kOne, sizeof(kOne));
+    }
+}
+
 void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
     stepVisibility();
+    stepAudioSource();
     const int st = static_cast<int>(connectivity_.state());
     const int64_t now_ms = reactor_.now() / 1000000LL;
     if (st == static_cast<int>(kConnActiveSession)) {

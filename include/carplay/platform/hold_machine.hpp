@@ -51,6 +51,8 @@ static const unsigned kActUsbCable = 26U;
 static const unsigned kActKeepLogs = 27U;
 static const unsigned kActCopyLogs = 28U;
 static const unsigned kActUpdate = 29U;
+static const unsigned kActDongle = 33U;
+static const unsigned kActSpeakers = 49U;
 
 static const unsigned kEntryTextModel = 3U;
 static const unsigned kEntryImageModel = 4U;
@@ -75,6 +77,8 @@ static const unsigned kUsbCableModel = 38U;
 static const unsigned kKeepLogsModel = 41U;
 static const unsigned kCopyLogsModel = 43U;
 static const unsigned kUpdateModel = 44U;
+static const unsigned kDongleModel = 45U;
+static const unsigned kSpeakersModel = 47U;
 static const unsigned kStartButton = 61U;
 static const unsigned kStopButton = 62U;
 

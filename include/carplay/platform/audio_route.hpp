@@ -191,6 +191,11 @@ public:
     /// once its bounded subprocess ends).
     bool shutdown(uint32_t timeout_ms);
 
+    /// The car itself switched a granted route to another source, or back to CarPlay. A taken
+    /// route counts as given back: acquire() asks for it again.
+    void onTaken(uint16_t route);
+    void onBack(uint16_t route);
+
     bool isAsked(uint16_t route) const;
     AudioRouteState state(uint16_t route) const;
     /// Asked routes, for the log.

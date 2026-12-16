@@ -2347,6 +2347,112 @@ TEST_CASE(vmostAltRouteReleasedAfterHoldAndRebuiltForNextPrompt) {
     CHECK_EQ(2U, static_cast<unsigned>(runner.count(false, plat::kAudioRouteAlt)));
 }
 
+TEST_CASE(driverPicksAnotherSourceAndCarPlayComesBack) {
+    mockState().reset();
+    MockRouteRunner runner;
+    plat::AudioRouteManager routes(&runner);
+    REQUIRE(routes.start());
+    plat::EvoAudioSink sink(makeMockApi(), plat::EvoAudioConfig());
+    sink.setRouteManager(&routes, plat::kAudioRouteMedia, 0U);
+    REQUIRE(sink.start());
+    const plat::AudioStreamId id(100, "media");
+    const audio::AudioFormat fmt = lpcmFormat(44100U, 2U);
+    const int16_t loud[4] = {900, 900, 900, 900};
+    const int16_t quiet[4] = {0, 0, 0, 0};
+    sink.onAudioStarted(id, fmt, 0U);
+    sink.onAudioPcm(id, fmt, loud, 4U, 1U, 0U);
+    WrittenCountCtx w = {"entertainment", 4U};
+    REQUIRE(waitForCondition(&hasWrittenSamples, &w));
+    RouteCountCtx b1 = {&runner, true, plat::kAudioRouteMedia, 1U};
+    REQUIRE(waitForCondition(&hasRouteCalls, &b1));
+    REQUIRE(routes.waitIdle(2000U));
+
+    // Radio chosen in iDrive: the PCM closes, and music still playing does not take it back.
+    routes.onTaken(plat::kAudioRouteMedia);
+    sink.onRouteTaken(plat::kAudioRouteMedia);
+    REQUIRE(waitForCondition(&hasActiveOpensZero, NULL));
+    for (int i = 0; i < 40; ++i) {
+        sink.onAudioPcm(id, fmt, loud, 4U, 2U, 0U);
+        sleepMillis(5);
+    }
+    CHECK(hasActiveOpensZero(NULL));
+    CHECK_EQ(1U, static_cast<unsigned>(runner.count(true, plat::kAudioRouteMedia)));
+    CHECK_EQ(0U, static_cast<unsigned>(runner.count(false, plat::kAudioRouteMedia)));
+
+    // CarPlay chosen in iDrive: it plays again without asking the car.
+    routes.onBack(plat::kAudioRouteMedia);
+    sink.onRouteBack(plat::kAudioRouteMedia);
+    for (int i = 0; i < 100 && hasActiveOpensZero(NULL); ++i) {
+        sink.onAudioPcm(id, fmt, loud, 4U, 3U, 0U);
+        sleepMillis(5);
+    }
+    CHECK(!hasActiveOpensZero(NULL));
+    CHECK_EQ(1U, static_cast<unsigned>(runner.count(true, plat::kAudioRouteMedia)));
+
+    // Radio again; the phone is paused, then play is pressed on it: CarPlay asks for the route.
+    routes.onTaken(plat::kAudioRouteMedia);
+    sink.onRouteTaken(plat::kAudioRouteMedia);
+    REQUIRE(waitForCondition(&hasActiveOpensZero, NULL));
+    for (int i = 0; i < 17; ++i) {
+        sink.onAudioPcm(id, fmt, quiet, 4U, 4U, 0U);
+        sleepMillis(100);
+    }
+    CHECK(hasActiveOpensZero(NULL));
+    sink.onAudioPcm(id, fmt, loud, 4U, 5U, 0U);
+    RouteCountCtx b2 = {&runner, true, plat::kAudioRouteMedia, 2U};
+    CHECK(waitForCondition(&hasRouteCalls, &b2));
+    sink.stop();
+    CHECK(routes.shutdown(2000U));
+    CHECK_EQ(1U, static_cast<unsigned>(runner.count(false, plat::kAudioRouteMedia)));
+}
+
+TEST_CASE(siriAloneGivesTheRadioBackAfterwards) {
+    mockState().reset();
+    MockRouteRunner runner;
+    plat::AudioRouteManager routes(&runner);
+    REQUIRE(routes.start());
+    plat::EvoAudioConfig cfg;
+    cfg.telephony_device = "entertainment";
+    cfg.telephony_channels = 2U;
+    plat::EvoAudioSink sink(makeMockApi(), cfg);
+    sink.setRouteManager(&routes, plat::kAudioRouteMedia, 0U);
+    sink.setTelephonyOnMediaRoute(true);
+    REQUIRE(sink.start());
+    const plat::AudioStreamId siri(100, "speechRecognition");
+    const audio::AudioFormat fmt = lpcmFormat(16000U, 1U);
+    const int16_t pcm[4] = {900, 900, 900, 900};
+    sink.onAudioStarted(siri, fmt, 0U);
+    sink.onAudioPcm(siri, fmt, pcm, 4U, 1U, 0U);
+    WrittenCountCtx w = {"entertainment", 4U};
+    REQUIRE(waitForCondition(&hasWrittenSamples, &w));
+    RouteCountCtx b = {&runner, true, plat::kAudioRouteMedia, 1U};
+    REQUIRE(waitForCondition(&hasRouteCalls, &b));
+    sink.onAudioStopped(siri);
+    sleepMillis(500);
+    CHECK_EQ(0U, static_cast<unsigned>(runner.count(false, plat::kAudioRouteMedia)));
+    RouteCountCtx r = {&runner, false, plat::kAudioRouteMedia, 1U};
+    CHECK(waitForCondition(&hasRouteCalls, &r, 4000));
+
+    // After music the route stays for the session, also when Siri spoke in between.
+    const plat::AudioStreamId media(100, "media");
+    const audio::AudioFormat stereo = lpcmFormat(44100U, 2U);
+    sink.onAudioStarted(media, stereo, 0U);
+    sink.onAudioPcm(media, stereo, pcm, 4U, 1U, 0U);
+    RouteCountCtx b2 = {&runner, true, plat::kAudioRouteMedia, 2U};
+    REQUIRE(waitForCondition(&hasRouteCalls, &b2));
+    REQUIRE(routes.waitIdle(2000U));
+    sink.onAudioStopped(media);
+    sink.onAudioStarted(siri, fmt, 0U);
+    sink.onAudioPcm(siri, fmt, pcm, 4U, 2U, 0U);
+    sleepMillis(200);
+    sink.onAudioStopped(siri);
+    sleepMillis(1900);
+    CHECK_EQ(1U, static_cast<unsigned>(runner.count(false, plat::kAudioRouteMedia)));
+    sink.stop();
+    CHECK(routes.shutdown(2000U));
+    CHECK_EQ(2U, static_cast<unsigned>(runner.count(false, plat::kAudioRouteMedia)));
+}
+
 TEST_CASE(noRouteManagerKeepsVisit10Behaviour) {
     mockState().reset();
     plat::EvoAudioSink sink(makeMockApi(), plat::EvoAudioConfig());

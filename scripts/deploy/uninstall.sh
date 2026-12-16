@@ -84,6 +84,15 @@ accessory_ltpk.key
 controller_pairings.tsv
 lockdown_pairings.bin
 last_run.txt
+keep_logs
+wireless_dongle
+car_speakers
+role_swap.disabled
+role_swap.trial
+role_swap.log
+role_swap.old.log
+fast_restart.disabled
+update-report.txt
 "
 
 remove_runtime_data_files() {

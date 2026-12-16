@@ -41,6 +41,7 @@
 #include "carplay/platform/log_copy.hpp"
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/peek_timing.hpp"
+#include "carplay/platform/role_swap.hpp"
 #include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/update_flow.hpp"
 #include "carplay/platform/vehicle_coding.hpp"
@@ -81,6 +82,7 @@ const char* g_app_key_file = contract::kAppKeyFile;
 const char* g_hard_key_file = contract::kHardKeyFile;
 const char* g_day_night_file = contract::kDayNightFile;
 const char* g_media_recall_file = contract::kMediaRecallFile;
+const char* g_settings_restart_file = contract::kSettingsRestartFile;
 const char* g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
 const char* g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
 const char* g_stop_file = contract::kServiceStop;
@@ -95,6 +97,7 @@ char g_app_key_file_buf[576] = "";
 char g_hard_key_file_buf[576] = "";
 char g_day_night_file_buf[576] = "";
 char g_media_recall_file_buf[576] = "";
+char g_settings_restart_file_buf[576] = "";
 char g_ddp_needs_reboot_file_buf[576] = "";
 char g_usbcfg_hold_file_buf[576] = "";
 char g_stop_file_buf[576] = "";
@@ -211,6 +214,7 @@ long g_launch_debounce_ms = kDefaultLaunchDebounceMs;
 
 bool g_stop_pending = false;
 bool g_restart_after_stop = false;
+bool g_settings_restart = false;  // a setting changed: start CarPlay again when possible
 int64_t g_stop_start_ms = 0;
 int g_stop_stage = 0;
 #ifndef _WIN32
@@ -264,6 +268,7 @@ void resetPluginConfigToDefaults() {
     g_hard_key_file = contract::kHardKeyFile;
     g_day_night_file = contract::kDayNightFile;
     g_media_recall_file = contract::kMediaRecallFile;
+    g_settings_restart_file = contract::kSettingsRestartFile;
     g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
     g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
     g_stop_file = contract::kServiceStop;
@@ -290,6 +295,7 @@ void clearPendingStop() {
 void resetSessionRuntimeState() {
     clearPendingStop();
     g_restart_after_stop = false;
+    g_settings_restart = false;
     g_last_launch_ms = -1;
     g_init_time = 0;
     g_autostart_at = 0;
@@ -1045,6 +1051,8 @@ bool entryDirectEnabled() {
     return pathExists(std::string(g_data_dir) + "/entry-direct");
 }
 
+std::string dataPath(const char* name) { return std::string(g_data_dir) + "/" + name; }
+
 void syncSettingsModels(void* app) {
     if (app == NULL || g_fw.update_model_bool == NULL ||
         g_data_dir == NULL || g_data_dir[0] == '\0') {
@@ -1056,6 +1064,9 @@ void syncSettingsModels(void* app) {
                            pathExists(std::string(g_data_dir) + "/usb"));
     g_fw.update_model_bool(app, rhmi::kKeepLogsModel,
                            pathExists(std::string(g_data_dir) + "/keep_logs"));
+    g_fw.update_model_bool(app, rhmi::kDongleModel, pathExists(dataPath(contract::kDongleFlagName)));
+    g_fw.update_model_bool(app, rhmi::kSpeakersModel,
+                           pathExists(dataPath(contract::kSpeakersFlagName)));
 }
 
 #ifndef _WIN32
@@ -1972,6 +1983,71 @@ bool onUsbCableToggle(void*, const BmwParcelStorage&) {
     }
 }
 
+/// Flips the flag file of an experimental setting. CarPlay is started again for it by
+/// stepSettingsRestart(), once no call is active and the car is not in reverse.
+bool toggleFlag(const char* name) {
+    const std::string path = dataPath(name);
+    if (pathExists(path)) {
+        removeFile(path);
+    } else {
+        writeFileAtomic(path, NULL, 0U);
+    }
+    const bool on = pathExists(path);
+    appLog("setting %s: %s", name, on ? "on" : "off");
+    g_settings_restart = true;
+    return on;
+}
+
+bool onDongleToggle(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) {
+            return true;
+        }
+        if (toggleFlag(contract::kDongleFlagName)) {
+            // The dongle hangs on the USB cable, and ticking means "try again" after a reset.
+            writeFileAtomic(dataPath("usb"), NULL, 0U);
+            removeFile(dataPath(role_swap::kDisabledFile));
+        }
+        syncSettingsModels(g_run_app);
+        return true;
+    } catch (...) {
+        appLog("onDongleToggle: caught unexpected exception");
+        return true;
+    }
+}
+
+bool onSpeakersToggle(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) {
+            return true;
+        }
+        toggleFlag(contract::kSpeakersFlagName);
+        syncSettingsModels(g_run_app);
+        return true;
+    } catch (...) {
+        appLog("onSpeakersToggle: caught unexpected exception");
+        return true;
+    }
+}
+
+/// Starts a running CarPlay again after a setting changed here or carplayd turned one off.
+void stepSettingsRestart(const ServiceState& d) {
+    if (g_settings_restart_file != NULL && pathExists(g_settings_restart_file)) {
+        removeFile(g_settings_restart_file);
+        syncSettingsModels(g_run_app);
+        g_settings_restart = true;
+    }
+    if (!g_settings_restart || g_stop_pending || g_restart_after_stop || callActive() ||
+        g_last_gear == kReverseGear || g_update_flow.blocksCarPlayStart()) {
+        return;
+    }
+    g_settings_restart = false;
+    if (d.pid != 0) {
+        g_restart_after_stop = true;
+        beginDaemonStop("setting changed");
+    }
+}
+
 bool onKeepLogsToggle(void*, const BmwParcelStorage&) {
     try {
         if (guardedByOverlay()) {
@@ -2391,6 +2467,7 @@ void statusRun(void*) {
         const ServiceState d = readCurrentServiceState();
         pollCopyLogsHelper(up_sec);
         pollUpdateHelper(up_sec, d);
+        stepSettingsRestart(d);
 
         const bool connecting = d.is("connecting");
         const bool connected = d.is("connected");
@@ -2491,6 +2568,10 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActCopyLogs, d);
             d.stub = &onUpdateRow;
             g_fw.add_action_handler(self, rhmi::kActUpdate, d);
+            d.stub = &onDongleToggle;
+            g_fw.add_action_handler(self, rhmi::kActDongle, d);
+            d.stub = &onSpeakersToggle;
+            g_fw.add_action_handler(self, rhmi::kActSpeakers, d);
         }
         if (g_fw.add_state_handler != NULL) {
             BmwActionDelegate d;
@@ -2690,6 +2771,9 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
             snprintf(g_media_recall_file_buf, sizeof(g_media_recall_file_buf),
                      "%s/media-recall", g_data_dir);
             g_media_recall_file = g_media_recall_file_buf;
+            snprintf(g_settings_restart_file_buf, sizeof(g_settings_restart_file_buf),
+                     "%s/settings-restart", g_data_dir);
+            g_settings_restart_file = g_settings_restart_file_buf;
             snprintf(g_ddp_needs_reboot_file_buf, sizeof(g_ddp_needs_reboot_file_buf),
                      "%s/ddp-needs-reboot", g_data_dir);
             g_ddp_needs_reboot_file = g_ddp_needs_reboot_file_buf;
@@ -2722,6 +2806,8 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
                              test_opts->day_night_file, g_day_night_file);
             copyPathOverride(g_media_recall_file_buf, sizeof(g_media_recall_file_buf),
                              test_opts->media_recall_file, g_media_recall_file);
+            copyPathOverride(g_settings_restart_file_buf, sizeof(g_settings_restart_file_buf),
+                             test_opts->settings_restart_file, g_settings_restart_file);
             copyPathOverride(g_ddp_needs_reboot_file_buf, sizeof(g_ddp_needs_reboot_file_buf),
                              test_opts->ddp_needs_reboot_file, g_ddp_needs_reboot_file);
             if (test_opts->stop_term_ms > 0L) {

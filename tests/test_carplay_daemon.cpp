@@ -1073,13 +1073,15 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
     REQUIRE(on_init_hook != NULL);
     CHECK(on_init_hook(app));
     CHECK(mock_env.base_on_init_called);
-    CHECK_EQ(static_cast<size_t>(8U), mock_env.action_count);
+    CHECK_EQ(static_cast<size_t>(10U), mock_env.action_count);
     CHECK_EQ(static_cast<size_t>(4U), mock_env.state_count);
     CHECK(mock_env.findAction(plat::rhmi::kActStart) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActStop) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActKeepLogs) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActCopyLogs) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActUpdate) != NULL);
+    CHECK(mock_env.findAction(plat::rhmi::kActDongle) != NULL);
+    CHECK(mock_env.findAction(plat::rhmi::kActSpeakers) != NULL);
     CHECK(mock_env.findState(plat::rhmi::kMenuState, plat::rhmi::kHandlerFocus) != NULL);
     CHECK(mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerVisible) != NULL);
     REQUIRE(mock_env.posted_runnables.size() == 2U);
@@ -1920,11 +1922,20 @@ struct SimPhone {
 
 class RecordingRouteRunner : public plat::AudioRouteRunner {
 public:
+    RecordingRouteRunner() : refuse_(false) {}
     virtual plat::AudioRouteResult run(bool build, uint16_t route, std::string& detail) {
         detail = "recorded";
         plat::LockGuard lock(mu_);
         calls_.push_back(std::make_pair(build, route));
-        return plat::kAudioRouteGranted;
+        return refuse_ ? plat::kAudioRouteRefused : plat::kAudioRouteGranted;
+    }
+    void setRefuse(bool refuse) {
+        plat::LockGuard lock(mu_);
+        refuse_ = refuse;
+    }
+    void clear() {
+        plat::LockGuard lock(mu_);
+        calls_.clear();
     }
     size_t count(bool build, uint16_t route) {
         plat::LockGuard lock(mu_);
@@ -1939,6 +1950,7 @@ public:
 
 private:
     plat::Mutex mu_;
+    bool refuse_;
     std::vector<std::pair<bool, uint16_t> > calls_;
 };
 
@@ -2057,6 +2069,9 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     cfg.knob_config.api_override.disconnect = &mockVmostDisc;
     cfg.knob_config.api_override.send = &mockVmostSend;
 
+    cfg.own_audio_source = true;
+    cfg.settings_restart_file = dir + "/settings-restart";
+    const std::string speakers_flag = cfg.data_dir + "/car_speakers";
     plat::CarPlayDaemon daemon(cfg);
 
     // Inject mock video & audio APIs before start()
@@ -2120,6 +2135,21 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     plat::ServiceState st0 = plat::readServiceStateFile(state_file.c_str(), ctrl_name);
     CHECK(st0.is("connecting"));
     CHECK_EQ(0, st0.overlay);
+
+    // "Car speakers" refused by the car: the setting goes off and iDrive is asked for a restart.
+    REQUIRE(plat::writeFileAtomic(speakers_flag, NULL, 0U));
+    route_runner.setRefuse(true);
+    daemon.audioRoutes()->acquire(plat::kAudioRouteMedia);
+    const int64_t refuse_dl = plat::monotonicMillis() + 3000;
+    while (plat::monotonicMillis() < refuse_dl && !plat::pathExists(cfg.settings_restart_file)) {
+        daemon.reactor().runOnce(10);
+    }
+    CHECK(plat::pathExists(cfg.settings_restart_file));
+    CHECK(!plat::pathExists(speakers_flag));
+    daemon.audioRoutes()->release(plat::kAudioRouteMedia);
+    REQUIRE(daemon.audioRoutes()->waitIdle(2000U));
+    route_runner.setRefuse(false);
+    route_runner.clear();
 
     // Pre-register simulated iPhone pairing in daemon's FilePairingStore
     SimPhone phone(daemon.reactor(), "AA11BB22-CC33-44DD-88EE-FF0011223344");
@@ -2616,6 +2646,132 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
     if (on_fin_hook != NULL) {
         on_fin_hook(app);
     }
+    info->destroy(app);
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_bmw = NULL;
+    dlclose(handle);
+    removeTempDir(dir);
+#endif
+}
+
+TEST_CASE(experimentalSettingsRestartCarPlay) {
+#if !defined(_WIN32) && defined(__linux__)
+    const std::string dir = makeTempDir("carplay-settings-hmi");
+    const std::string state_file = dir + "/state";
+    const std::string stop_file = dir + "/STOP";
+    const std::string service_log = dir + "/service.log";
+    const std::string app_log = dir + "/app.log";
+    const std::string dongle = dir + "/wireless_dongle";
+    const std::string speakers = dir + "/car_speakers";
+    char ctrl_name[64];
+    snprintf(ctrl_name, sizeof(ctrl_name), "cp-test-set-%d", static_cast<int>(getpid()));
+
+    void* handle = dlopen(siblingBinaryPath("libEntryCarPlay.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+    SetApiFn set_api = NULL;
+    void* set_api_sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(set_api_sym != NULL);
+    memcpy(&set_api, &set_api_sym, sizeof(set_api));
+
+    MockBmwEnv mock_env;
+    g_mock_bmw = &mock_env;
+    plat::BmwFrameworkApi api;
+    initMockFrameworkApi(api, mock_env);
+    plat::EntryCarPlayTestOptions opts;
+    opts.stop_file = stop_file.c_str();
+    opts.service_bin = g_argv0_exe.c_str();
+    opts.service_log = service_log.c_str();
+    opts.stop_term_ms = 40L;
+    opts.stop_kill_ms = 120L;
+    opts.stop_giveup_ms = 500L;
+    opts.launch_debounce_ms = 0L;
+    set_api(&api, dir.c_str(), ctrl_name, state_file.c_str(), &opts);
+    int dummy = 0;
+    void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app != NULL);
+    void** vtbl = *reinterpret_cast<void***>(app);
+    bool (*on_init_hook)(void*) = NULL;
+    memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+    REQUIRE(on_init_hook(app));
+    REQUIRE(mock_env.posted_runnables.size() == 2U);
+    invokeRunnableObj(mock_env.posted_runnables[0]);
+    void* status_run = mock_env.posted_runnables[1];
+
+    // CarPlay off: only the files change. The dongle also needs the cable setting.
+    REQUIRE(plat::writeFileAtomic(dir + "/role_swap.disabled", NULL, 0U));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActDongle));
+    CHECK(plat::pathExists(dongle));
+    CHECK(plat::pathExists(dir + "/usb"));
+    CHECK(!plat::pathExists(dir + "/role_swap.disabled"));
+    invokeRunnableObj(status_run);
+    CHECK(!plat::pathExists(stop_file));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActDongle));
+    CHECK(!plat::pathExists(dongle));
+    CHECK(plat::pathExists(dir + "/usb"));
+    invokeRunnableObj(status_run);
+
+    // CarPlay on, but the car is in reverse: wait, then stop and start again.
+    CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
+    const pid_t pid1 = waitForMockPidInLog(service_log, 0, 2000);
+    REQUIRE(pid1 > 1);
+    char state[64];
+    snprintf(state, sizeof(state), "connected %d 0\n", static_cast<int>(pid1));
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(state), strlen(state)));
+    const uint16_t reverse[] = {'{', '"', 'g', 'e', 'a', 'r', '"', ':',
+                                static_cast<uint16_t>('0' + plat::kReverseGear), '}', 0U};
+    const uint16_t drive[] = {'{', '"', 'g', 'e', 'a', 'r', '"', ':', '0', '}', 0U};
+    plat::BmwBasicStringU16 gear;
+    gear.data = reverse;
+    mock_env.cds[0].stub(mock_env.cds[0].object, gear);
+    CHECK(mock_env.invokeAction(plat::rhmi::kActSpeakers));
+    CHECK(plat::pathExists(speakers));
+    invokeRunnableObj(status_run);
+    invokeRunnableObj(status_run);
+    CHECK(!plat::pathExists(stop_file));
+    gear.data = drive;
+    mock_env.cds[0].stub(mock_env.cds[0].object, gear);
+    invokeRunnableObj(status_run);
+    CHECK(plat::pathExists(stop_file));
+    sleepMs(55);
+    invokeRunnableObj(status_run);
+    sleepMs(85);
+    invokeRunnableObj(status_run);
+    CHECK(waitForPidReaped(pid1, app_log, 2000));
+    plat::removeFile(state_file);
+    invokeRunnableObj(status_run);
+    const pid_t pid2 = waitForMockPidInLog(service_log, pid1, 2000);
+    REQUIRE(pid2 > 1);
+    CHECK(pid2 != pid1);
+
+    // carplayd turned the speakers off itself: the same restart, once.
+    snprintf(state, sizeof(state), "connected %d 0\n", static_cast<int>(pid2));
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(state), strlen(state)));
+    plat::removeFile(speakers);
+    invokeRunnableObj(status_run);
+    CHECK(!plat::pathExists(stop_file));
+    REQUIRE(plat::writeFileAtomic(dir + "/settings-restart", NULL, 0U));
+    invokeRunnableObj(status_run);
+    CHECK(!plat::pathExists(dir + "/settings-restart"));
+    CHECK(plat::pathExists(stop_file));
+    kill(pid2, SIGKILL);
+    CHECK(waitForPidReaped(pid2, app_log, 2000));
+    plat::removeFile(state_file);
+    invokeRunnableObj(status_run);
+    const pid_t pid3 = waitForMockPidInLog(service_log, pid2, 2000);
+    CHECK(pid3 > 1);
+    invokeRunnableObj(status_run);
+    CHECK(!plat::pathExists(stop_file));
+    if (pid3 > 1) {
+        kill(pid3, SIGKILL);
+        CHECK(waitForPidReaped(pid3, app_log, 2000));
+    }
+
+    void (*on_fin_hook)(void*) = NULL;
+    memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
+    on_fin_hook(app);
     info->destroy(app);
     set_api(NULL, NULL, NULL, NULL, NULL);
     g_mock_bmw = NULL;

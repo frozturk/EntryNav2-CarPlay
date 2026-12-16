@@ -769,20 +769,23 @@ void CarPlayConnectivity::maybeEnableRoleSwap() {
     if (config_.data_dir.empty()) {
         return;
     }
+    const std::string flag = joinPath(config_.data_dir, contract::kDongleFlagName);
+    if (!pathExists(flag)) {
+        return;  // menu "Wireless dongle" is off
+    }
     if (role_swap::checkDisabled(config_.data_dir, role_swap::readBootId())) {
         CARPLAY_LOG_WARN(kTag,
-                         "USB role swap for wireless CarPlay dongles is off: turned off by hand or "
-                         "the head unit restarted during an earlier attempt (delete %s/%s to turn "
-                         "it on)",
+                         "USB role swap for wireless CarPlay dongles is off: the head unit "
+                         "restarted during an earlier attempt (%s/%s). Tick \"Wireless dongle\" in "
+                         "the menu to try again",
                          config_.data_dir.c_str(), role_swap::kDisabledFile);
+        removeFile(flag);
         return;
     }
     role_swap_launcher_ = new ProcessRoleSwapLauncher(config_.data_dir);
     role_swap_host_ = new RoleSwapUsbHost(*owned_usb_host_, *role_swap_launcher_);
     usb_host_ = role_swap_host_;
-    CARPLAY_LOG_INFO(kTag, "USB role swap for wireless CarPlay dongles enabled (create %s/%s to turn "
-                     "it off)",
-                     config_.data_dir.c_str(), role_swap::kDisabledFile);
+    CARPLAY_LOG_INFO(kTag, "USB role swap for wireless CarPlay dongles enabled (menu)");
 #endif
 }
 

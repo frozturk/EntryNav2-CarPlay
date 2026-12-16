@@ -31,6 +31,15 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 - **Logs on a USB stick:** copy logs from the iDrive menu, no laptop needed.
 - **Reversible:** the installer backs up every file it changes, and `uninstall.sh` puts them back.
 
+## Buttons
+
+| Button | What it does |
+|---|---|
+| **MEDIA**, two quick presses | Goes back to CarPlay while it is connected in the background |
+| **MENU** or **OPTION** | Leaves CarPlay and shows iDrive. CarPlay stays connected |
+| Steering wheel voice button, short press | Siri |
+| Steering wheel voice button, long press | The car's own voice control |
+
 ## Screenshots
 
 | iDrive Media menu with Android Auto and CarPlay | CarPlay menu |

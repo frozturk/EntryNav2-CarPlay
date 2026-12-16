@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Question / Troubleshooting
+    url: https://github.com/oguzkarcan/EntryNav2-CarPlay/discussions
+    about: Questions about installing, configuring, or using EntryNav2-CarPlay.
   - name: Documentation (README)
     url: https://github.com/oguzkarcan/EntryNav2-CarPlay#readme
     about: Read installation, configuration, and log-collection instructions first.

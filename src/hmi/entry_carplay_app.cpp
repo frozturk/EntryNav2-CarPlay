@@ -2121,7 +2121,11 @@ bool onUpdateRow(void*, const BmwParcelStorage&) {
 
 bool onMenuFocus(void*, const BmwParcelStorage& p) {
     try {
-        g_hold.menuFocus(rhmi::kMenuState, parcelBool(p), monoSeconds(),
+        const bool focused = parcelBool(p);
+        if (focused) {
+            syncSettingsModels(g_run_app);
+        }
+        g_hold.menuFocus(rhmi::kMenuState, focused, monoSeconds(),
                          static_cast<long>(monotonicMillis()));
         return true;
     } catch (...) {

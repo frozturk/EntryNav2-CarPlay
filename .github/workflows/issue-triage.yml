@@ -1,0 +1,93 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  close-misfiled-bug-reports:
+    name: Close bug reports filed as feature requests
+    runs-on: ubuntu-latest
+    if: |
+      contains(github.event.issue.labels.*.name, 'enhancement') &&
+      !contains(github.event.issue.labels.*.name, 'bug') &&
+      github.event.issue.author_association != 'OWNER' &&
+      github.event.issue.author_association != 'MEMBER' &&
+      github.event.issue.author_association != 'COLLABORATOR'
+    steps:
+      - name: Check if feature request is actually a bug or log report
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const text = `${issue.title || ''}\n${issue.body || ''}`;
+
+            const logPatterns = [
+              /\[\s*\d+\.\d+\]/,
+              /REFUSED:/i,
+              /\b(app\.log|carplayd(\.log)?|entry-carplay-service\.log|g_ffs\.ko)\b/i,
+              /\b(role swap|host mode and stock module restored|journalctl|dmesg)\b/i,
+              /\/var\/local\/data\/CarPlay|\/tmp\/entry-carplay/i,
+              /\b(Segmentation fault|SIGSEGV|backtrace)\b/i,
+            ];
+
+            const problemPatterns = [
+              /\bcan'?t connect\b/i,
+              /\bwon'?t connect\b/i,
+              /\b(not working|doesn'?t work|does not work)\b/i,
+              /\bfails? to (connect|start|load|boot|pair)\b/i,
+              /\bno (audio|sound|video|display)\b/i,
+              /\baudio\b.{0,25}\b(ko|broken|issue|problem|not working)\b/i,
+              /\b(crash(es|ed|ing)?|reboot(s|ed|ing)?|black screen)\b/i,
+              /\bhere (is|are) (the )?logs?\b/i,
+              /\b(please help|how (do i|to) fix)\b/i,
+            ];
+
+            const isMisfiledBug =
+              logPatterns.some((re) => re.test(text)) ||
+              problemPatterns.some((re) => re.test(text));
+
+            if (!isMisfiledBug) {
+              core.info('Issue looks like a legitimate feature request.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const bugUrl = `https://github.com/${owner}/${repo}/issues/new?template=bug_report.yml`;
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issue.number,
+              body: [
+                `Hi @${issue.user.login},`,
+                '',
+                'This issue was opened using the **Feature request** template, but it appears to be a **bug report, log dump, or connection/audio troubleshooting issue**.',
+                '',
+                `Please reopen it using the **[Bug report](${bugUrl})** template and include your head-unit logs (\`app.log\` and \`carplayd.log\`) so it can be diagnosed.`,
+                '',
+                '*(Closed automatically as `not_planned`.)*',
+              ].join('\n'),
+            });
+
+            try {
+              await github.rest.issues.removeLabel({
+                owner,
+                repo,
+                issue_number: issue.number,
+                name: 'enhancement',
+              });
+            } catch (err) {
+              core.info(`Could not remove enhancement label: ${err.message}`);
+            }
+
+            await github.rest.issues.update({
+              owner,
+              repo,
+              issue_number: issue.number,
+              state: 'closed',
+              state_reason: 'not_planned',
+            });

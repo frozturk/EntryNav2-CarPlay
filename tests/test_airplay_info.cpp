@@ -448,7 +448,7 @@ TEST_CASE(bmwProfilesDisplayGeometry) {
     };
     Case cases[3];
     cases[0].cfg = info::bmwEntryNav2_800x480();
-    cases[0].w = 800; cases[0].h = 480; cases[0].wmm = 142; cases[0].hmm = 85;
+    cases[0].w = 800; cases[0].h = 480; cases[0].wmm = 142; cases[0].hmm = 80;
     cases[1].cfg = info::bmwEntryNav2_1280x480();
     cases[1].w = 1280; cases[1].h = 480; cases[1].wmm = 209; cases[1].hmm = 78;
     cases[2].cfg = info::bmwEntryNav2_1440x540();

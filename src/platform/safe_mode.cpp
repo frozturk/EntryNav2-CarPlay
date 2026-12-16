@@ -322,6 +322,18 @@ bool loadDaemonConfigFile(const std::string& path,
             }
             out.has_height = true;
             out.height = static_cast<uint32_t>(u);
+        } else if (key == "display_width_mm") {
+            if (!parseUintRange(val, 10UL, 1000UL, u)) {
+                error_out = path + ": invalid display_width_mm";
+                return false;
+            }
+            out.display_width_mm = static_cast<int32_t>(u);
+        } else if (key == "display_height_mm") {
+            if (!parseUintRange(val, 10UL, 1000UL, u)) {
+                error_out = path + ": invalid display_height_mm";
+                return false;
+            }
+            out.display_height_mm = static_cast<int32_t>(u);
         } else if (key == "video") {
             if (!parseBoolValue(val, b)) {
                 error_out = path + ": invalid boolean for video";
@@ -513,6 +525,8 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     if (file_cfg.has_height) {
         daemon_cfg.fallback_height = file_cfg.height;
     }
+    daemon_cfg.display_width_mm = file_cfg.display_width_mm;
+    daemon_cfg.display_height_mm = file_cfg.display_height_mm;
     daemon_cfg.enable_video = file_cfg.enable_video;
     daemon_cfg.enable_audio = file_cfg.enable_audio;
     daemon_cfg.enable_input = file_cfg.enable_input;

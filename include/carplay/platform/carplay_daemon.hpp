@@ -106,6 +106,8 @@ struct CarPlayDaemonConfig {
     bool query_display_from_ilm;
     uint32_t fallback_width;
     uint32_t fallback_height;
+    int32_t display_width_mm;   // 0 = auto from display profile
+    int32_t display_height_mm;  // 0 = auto from display profile
     bool touch_enabled;
     /// When true (default on vehicle), pressing physical MENU / MAP / OPTIONS while CarPlay is on
     /// screen steps the CarPlay surface aside and returns focus to iDrive (while BACK, MEDIA, NAV,
@@ -175,6 +177,8 @@ struct CarPlayDaemonConfig {
           query_display_from_ilm(true),
           fallback_width(800U),
           fallback_height(480U),
+          display_width_mm(0),
+          display_height_mm(0),
           touch_enabled(true),
           menu_exits_to_idrive(true),
           use_test_touch_udp(false),

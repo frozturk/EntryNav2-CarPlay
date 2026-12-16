@@ -251,6 +251,16 @@ bool CarPlayDaemon::start() {
         panel_h = 480U;
         info::bmwEntryNav2ForDisplay(800, 480, config_.touch_enabled, airplay_config_);
     }
+    if (config_.display_width_mm > 0) {
+        airplay_config_.main.has_width_physical_mm = true;
+        airplay_config_.main.width_physical_mm =
+            info::sanitizeReportedPhysicalMm(config_.display_width_mm);
+    }
+    if (config_.display_height_mm > 0) {
+        airplay_config_.main.has_height_physical_mm = true;
+        airplay_config_.main.height_physical_mm =
+            info::sanitizeReportedPhysicalMm(config_.display_height_mm);
+    }
     if (config_.has_right_hand_drive) {
         airplay_config_.right_hand_drive = config_.right_hand_drive;
     } else if (has_coded_rhd) {

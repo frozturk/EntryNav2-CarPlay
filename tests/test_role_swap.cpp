@@ -722,6 +722,132 @@ TEST_CASE(bridgeRunsIap2AndNetworkOverSwappedRoles) {
     bridge.stop();
 }
 
+static void putLe16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xffU);
+    b[off + 1U] = static_cast<uint8_t>((v >> 8U) & 0xffU);
+}
+
+static void putLe32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xffU);
+    b[off + 1U] = static_cast<uint8_t>((v >> 8U) & 0xffU);
+    b[off + 2U] = static_cast<uint8_t>((v >> 16U) & 0xffU);
+    b[off + 3U] = static_cast<uint8_t>((v >> 24U) & 0xffU);
+}
+
+static uint32_t getLe32(const std::vector<uint8_t>& b, size_t off) {
+    return static_cast<uint32_t>(b[off]) | (static_cast<uint32_t>(b[off + 1U]) << 8U) |
+           (static_cast<uint32_t>(b[off + 2U]) << 16U) |
+           (static_cast<uint32_t>(b[off + 3U]) << 24U);
+}
+
+static void writeShdr(std::vector<uint8_t>& b, size_t off, uint32_t name, uint32_t type,
+                      uint32_t flags, uint32_t sh_off, uint32_t size, uint32_t link,
+                      uint32_t entsize) {
+    putLe32(b, off + 0U, name);
+    putLe32(b, off + 4U, type);
+    putLe32(b, off + 8U, flags);
+    putLe32(b, off + 16U, sh_off);
+    putLe32(b, off + 20U, size);
+    putLe32(b, off + 24U, link);
+    putLe32(b, off + 36U, entsize);
+}
+
+static std::vector<uint8_t> buildSyntheticGffsElf(bool duplicate, bool with_symtab) {
+    // Sections: 0=null, 1=.text, 2=.shstrtab [, 3=.symtab, 4=.strtab]
+    const char shstr[] = "\0.text\0.shstrtab\0.symtab\0.strtab";
+    const char strtab[] = "\0other_fn\0ffs_do_descs";
+    const uint32_t text_off = 52U;
+    const uint32_t text_sz = 32U;
+    const uint32_t shstr_off = text_off + text_sz;
+    const uint32_t shstr_sz = static_cast<uint32_t>(sizeof(shstr));
+    uint32_t cur = shstr_off + shstr_sz;
+    uint32_t sym_off = 0U;
+    const uint32_t sym_sz = 32U;  // 2 * 16B Elf32_Sym
+    uint32_t str_off = 0U;
+    const uint32_t str_sz = static_cast<uint32_t>(sizeof(strtab));
+    if (with_symtab) {
+        sym_off = cur;
+        cur += sym_sz;
+        str_off = cur;
+        cur += str_sz;
+    }
+    const uint32_t shoff = cur;
+    const uint16_t shnum = with_symtab ? 5U : 3U;
+    std::vector<uint8_t> b(shoff + shnum * 40U, 0U);
+
+    b[0] = 0x7fU;
+    b[1] = 'E';
+    b[2] = 'L';
+    b[3] = 'F';
+    b[4] = 1U;  // ELFCLASS32
+    b[5] = 1U;  // ELFDATA2LSB
+    b[6] = 1U;
+    putLe16(b, 16U, 1U);     // ET_REL
+    putLe16(b, 18U, 40U);    // EM_ARM
+    putLe32(b, 32U, shoff);
+    putLe16(b, 42U, 52U);    // e_ehsize
+    putLe16(b, 46U, 40U);    // e_shentsize
+    putLe16(b, 48U, shnum);
+    putLe16(b, 50U, 2U);     // e_shstrndx = .shstrtab
+
+    // .text: two 16-byte halves; 0xea00001f at offset 8 (other_fn) if duplicate, and at 20 (ffs_do_descs)
+    for (uint32_t i = 0; i < text_sz; i += 4U) {
+        putLe32(b, text_off + i, 0xe1a00000U);  // nop
+    }
+    if (duplicate) {
+        putLe32(b, text_off + 8U, 0xea00001fU);
+    }
+    putLe32(b, text_off + 20U, 0xea00001fU);
+
+    memcpy(&b[shstr_off], shstr, shstr_sz);
+    writeShdr(b, shoff + 40U, 1U, 1U, 0x6U, text_off, text_sz, 0U, 0U);       // .text
+    writeShdr(b, shoff + 80U, 7U, 3U, 0x0U, shstr_off, shstr_sz, 0U, 0U);    // .shstrtab
+
+    if (with_symtab) {
+        memcpy(&b[str_off], strtab, str_sz);
+        // sym 0: other_fn at [0, 16)
+        putLe32(b, sym_off + 0U, 1U);
+        putLe32(b, sym_off + 4U, 0U);
+        putLe32(b, sym_off + 8U, 16U);
+        putLe16(b, sym_off + 14U, 1U);
+        // sym 1: ffs_do_descs at [16, 32)
+        putLe32(b, sym_off + 16U + 0U, 10U);
+        putLe32(b, sym_off + 16U + 4U, 16U);
+        putLe32(b, sym_off + 16U + 8U, 16U);
+        putLe16(b, sym_off + 16U + 14U, 1U);
+
+        writeShdr(b, shoff + 120U, 17U, 2U, 0U, sym_off, sym_sz, 4U, 16U);  // .symtab
+        writeShdr(b, shoff + 160U, 25U, 3U, 0U, str_off, str_sz, 0U, 0U);   // .strtab
+    }
+    return b;
+}
+
+TEST_CASE(PatchGffsElfTextSingleMatch) {
+    std::vector<uint8_t> b = buildSyntheticGffsElf(false, false);
+    std::string err;
+    REQUIRE(role_swap::patchGffsModuleBuffer(b, err));
+    CHECK(err.empty());
+    CHECK_EQ(0xea000024U, getLe32(b, 52U + 20U));
+}
+
+TEST_CASE(PatchGffsElfRefusesDuplicateInText) {
+    std::vector<uint8_t> b = buildSyntheticGffsElf(true, false);
+    std::string err;
+    CHECK(!role_swap::patchGffsModuleBuffer(b, err));
+    CHECK(!err.empty());
+    CHECK_EQ(0xea00001fU, getLe32(b, 52U + 8U));
+    CHECK_EQ(0xea00001fU, getLe32(b, 52U + 20U));
+}
+
+TEST_CASE(PatchGffsElfSymtabNarrowsToFfsDoDescs) {
+    std::vector<uint8_t> b = buildSyntheticGffsElf(true, true);
+    std::string err;
+    REQUIRE(role_swap::patchGffsModuleBuffer(b, err));
+    CHECK(err.empty());
+    CHECK_EQ(0xea00001fU, getLe32(b, 52U + 8U));
+    CHECK_EQ(0xea000024U, getLe32(b, 52U + 20U));
+}
+
 int main() { return test_support::runAll("test_role_swap"); }
 
 #endif

@@ -63,6 +63,11 @@ uint8_t carPlayInterface(const std::string& data_dir, uint8_t def);
 size_t iap2FirstPart(size_t len);
 size_t ntbPaddedLength(size_t len, size_t max_ntb);
 
+/// Validates and patches `g_ffs.ko` in-place so `ffs_do_descs()` accepts unknown descriptors.
+/// Supports the pinned reference build and other `3.12.25-FR21.0` builds via ELF32 `.text` /
+/// `ffs_do_descs` matching (requiring a single unique match).
+bool patchGffsModuleBuffer(std::vector<uint8_t>& bytes, std::string& error_out);
+
 }  // namespace role_swap
 
 /// `carplayd --role-swap-helper CTL IAP NCM DATA_DIR [FFS_DIR]`. FFS_DIR: FunctionFS already

@@ -57,6 +57,8 @@ struct DaemonFileConfig {
     uint32_t width;
     bool has_height;
     uint32_t height;
+    int32_t display_width_mm;   // 0 = auto from display profile
+    int32_t display_height_mm;  // 0 = auto from display profile
 
     bool enable_video;
     bool enable_audio;
@@ -115,6 +117,8 @@ struct DaemonFileConfig {
           width(800U),
           has_height(false),
           height(480U),
+          display_width_mm(0),
+          display_height_mm(0),
           enable_video(true),
           enable_audio(true),
           enable_input(true),

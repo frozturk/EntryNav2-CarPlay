@@ -90,6 +90,18 @@ car_speakers
 role_swap.disabled
 role_swap.trial
 role_swap.log
+settings-restart
+ddp-needs-reboot
+kombi-off
+kombi-up
+enable-home-bar
+carplayd.log
+carplayd.old.log
+update-pending
+carplay.conf.bak
+update-pubkey.hex
+role_swap.trial
+role_swap.log
 role_swap.old.log
 fast_restart.disabled
 update-report.txt
@@ -269,11 +281,11 @@ fi
 fw_cleanup_one() {
     _fwb=$1
     [ -n "$_fwb" ] && [ -x "$_fwb" ] || return 0
-    if ! "$_fwb" -S 2>/dev/null | grep -Eq -- '^-N ENTRYCARPLAY_(IN|OUT)$'; then
-        log_act "$_fwb: no ENTRYCARPLAY_IN/OUT chains"
+    if ! "$_fwb" -S 2>/dev/null | grep -Eq -- '^-N ENTRYCARPLAY_(IN|OUT|WIN|WOUT)$'; then
+        log_act "$_fwb: no ENTRYCARPLAY_IN/OUT/WIN/WOUT chains"
         return 0
     fi
-    for _fw_pair in INPUT:ENTRYCARPLAY_IN OUTPUT:ENTRYCARPLAY_OUT; do
+    for _fw_pair in INPUT:ENTRYCARPLAY_IN OUTPUT:ENTRYCARPLAY_OUT INPUT:ENTRYCARPLAY_WIN OUTPUT:ENTRYCARPLAY_WOUT; do
         _fw_base=${_fw_pair%%:*}
         _fw_chain=${_fw_pair#*:}
         _fw_n=0
@@ -284,7 +296,7 @@ fw_cleanup_one() {
             _fw_n=$((_fw_n + 1))
         done
     done
-    for _fw_chain in ENTRYCARPLAY_IN ENTRYCARPLAY_OUT; do
+    for _fw_chain in ENTRYCARPLAY_IN ENTRYCARPLAY_OUT ENTRYCARPLAY_WIN ENTRYCARPLAY_WOUT; do
         log_act "$_fwb -F $_fw_chain; $_fwb -X $_fw_chain"
         if [ "$DRY_RUN" -eq 0 ]; then
             "$_fwb" -F "$_fw_chain" 2>/dev/null || true

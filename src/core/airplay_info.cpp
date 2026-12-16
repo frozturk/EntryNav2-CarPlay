@@ -321,7 +321,8 @@ AirPlayConfig bmwProfile(int32_t width, int32_t height, int32_t width_mm, bool t
     return c;
 }
 
-const int32_t kF20PanelWidthMm = 142;  // estimate for the 800 px wide F20 panel
+const int32_t kF20PanelWidthMm = 142;   // 6.5" 16:9 CID active area width (~142x80 mm)
+const int32_t kF20PanelHeightMm = 80;   // non-square 800x480 pixels on 16:9 6.5" panel
 const int32_t kF20PanelWidthPx = 800;
 
 }  // namespace
@@ -394,10 +395,13 @@ int32_t sanitizeReportedPhysicalMm(int32_t mm) {
     return clampI32(mm, kMinReportedPhysicalMm, kMaxReportedPhysicalMm);
 }
 
-// Physical widths are estimates from the nominal panel diagonals (6.5" 5:3, 8.8" 8:3,
-// 10.25" 8:3); heights are derived from the pixel aspect ratio. Not measured on a car.
+// Physical widths are estimates from the nominal panel diagonals (6.5" 16:9, 8.8" 8:3,
+// 10.25" 8:3); 6.5" 800x480 has non-square pixels (~142x80 mm).
 AirPlayConfig bmwEntryNav2_800x480(bool touch) {
-    return bmwProfile(800, 480, kF20PanelWidthMm, touch, "HU_ENTRYNAV2");
+    AirPlayConfig out = bmwProfile(800, 480, kF20PanelWidthMm, touch, "HU_ENTRYNAV2");
+    out.main.has_height_physical_mm = true;
+    out.main.height_physical_mm = kF20PanelHeightMm;
+    return out;
 }
 
 bool bmwEntryNav2ForDisplay(int32_t width_px, int32_t height_px, bool touch, AirPlayConfig& out) {
@@ -406,7 +410,8 @@ bool bmwEntryNav2ForDisplay(int32_t width_px, int32_t height_px, bool touch, Air
     if (width_px < height_px) return false;
     int32_t width_mm;
     if (width_px == 800 && height_px == 480) {
-        width_mm = kF20PanelWidthMm;
+        out = bmwEntryNav2_800x480(touch);
+        return true;
     } else if (width_px == 1280 && height_px == 480) {
         width_mm = 209;
     } else if (width_px == 1440 && height_px == 540) {

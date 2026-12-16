@@ -10,6 +10,191 @@
 
 #include "carplay/platform/role_swap.hpp"
 
+#include <stdio.h>
+#include <string.h>
+
+namespace carplay {
+namespace platform {
+namespace role_swap {
+
+namespace {
+
+const size_t kPinnedKoSize = 33672U;
+const uint64_t kPinnedKoFnv = 0xc30303e191e96133ULL;
+const size_t kPinnedKoPatchOffset = 0x34U + 0x1c4U;
+const uint32_t kKoWordOld = 0xea00001fU;
+const uint32_t kKoWordNew = 0xea000024U;
+
+uint64_t fnv1a64(const std::vector<uint8_t>& b) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < b.size(); ++i) {
+        h = (h ^ b[i]) * 1099511628211ULL;
+    }
+    return h;
+}
+
+uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U);
+}
+
+uint32_t readLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
+           (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+bool sectionRangeValid(size_t off, size_t sz, size_t total) {
+    return off <= total && sz <= (total - off);
+}
+
+std::string elfStringAt(const std::vector<uint8_t>& b, size_t str_off, size_t str_sz,
+                        uint32_t name_off) {
+    if (name_off >= str_sz || !sectionRangeValid(str_off, str_sz, b.size())) {
+        return std::string();
+    }
+    const size_t start = str_off + name_off;
+    const size_t max_len = str_sz - name_off;
+    const void* nul = memchr(&b[start], '\0', max_len);
+    const size_t len = nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - &b[start])
+                           : max_len;
+    return std::string(reinterpret_cast<const char*>(&b[start]), len);
+}
+
+}  // namespace
+
+bool patchGffsModuleBuffer(std::vector<uint8_t>& b, std::string& error_out) {
+    error_out.clear();
+    if (b.size() == kPinnedKoSize && fnv1a64(b) == kPinnedKoFnv) {
+        const uint32_t w = readLe32(&b[kPinnedKoPatchOffset]);
+        if (w != kKoWordOld) {
+            char msg[80];
+            snprintf(msg, sizeof(msg), "unexpected instruction %08x in pinned g_ffs", w);
+            error_out = msg;
+            return false;
+        }
+        memcpy(&b[kPinnedKoPatchOffset], &kKoWordNew, 4U);
+        return true;
+    }
+
+    // Fallback for other 3.12.25-FR21.0 builds: parse ELF32 ARM ET_REL and locate the single
+    // matching branch instruction inside ffs_do_descs() / .text.
+    if (b.size() < 52U || b[0] != 0x7fU || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' ||
+        b[4] != 1U || b[5] != 1U) {
+        error_out = "not a little-endian ELF32 module";
+        return false;
+    }
+    const uint16_t e_type = readLe16(&b[16]);
+    const uint16_t e_machine = readLe16(&b[18]);
+    const uint32_t e_shoff = readLe32(&b[32]);
+    const uint16_t e_shentsize = readLe16(&b[46]);
+    const uint16_t e_shnum = readLe16(&b[48]);
+    const uint16_t e_shstrndx = readLe16(&b[50]);
+    if (e_type != 1U || e_machine != 40U || e_shentsize < 40U || e_shnum == 0U ||
+        e_shnum > 4096U || e_shoff > b.size() ||
+        (b.size() - e_shoff) / e_shentsize < e_shnum) {
+        error_out = "invalid ELF32 ARM relocatable header";
+        return false;
+    }
+
+    size_t shstr_off = 0U;
+    size_t shstr_sz = 0U;
+    if (e_shstrndx < e_shnum) {
+        const size_t sh = static_cast<size_t>(e_shoff) +
+                          static_cast<size_t>(e_shstrndx) * e_shentsize;
+        shstr_off = readLe32(&b[sh + 16U]);
+        shstr_sz = readLe32(&b[sh + 20U]);
+    }
+
+    int text_idx = -1;
+    size_t text_off = 0U;
+    size_t text_sz = 0U;
+    for (uint16_t i = 0; i < e_shnum; ++i) {
+        const size_t sh = static_cast<size_t>(e_shoff) + static_cast<size_t>(i) * e_shentsize;
+        const uint32_t sh_name = readLe32(&b[sh]);
+        const uint32_t sh_type = readLe32(&b[sh + 4U]);
+        const uint32_t sh_flags = readLe32(&b[sh + 8U]);
+        const uint32_t off = readLe32(&b[sh + 16U]);
+        const uint32_t sz = readLe32(&b[sh + 20U]);
+        if (sh_type != 1U || (sh_flags & 0x6U) != 0x6U || !sectionRangeValid(off, sz, b.size())) {
+            continue;
+        }
+        const std::string name = elfStringAt(b, shstr_off, shstr_sz, sh_name);
+        if (name == ".text") {
+            text_idx = static_cast<int>(i);
+            text_off = off;
+            text_sz = sz;
+            break;
+        }
+        if (text_idx < 0 && name != ".init.text" && name != ".exit.text") {
+            text_idx = static_cast<int>(i);
+            text_off = off;
+            text_sz = sz;
+        }
+    }
+    if (text_idx < 0 || text_sz < 4U) {
+        error_out = "no executable .text section in g_ffs.ko";
+        return false;
+    }
+
+    size_t scan_start = text_off;
+    size_t scan_end = text_off + text_sz;
+
+    // Narrow to ffs_do_descs() when .symtab is present.
+    for (uint16_t i = 0; i < e_shnum; ++i) {
+        const size_t sh = static_cast<size_t>(e_shoff) + static_cast<size_t>(i) * e_shentsize;
+        if (readLe32(&b[sh + 4U]) != 2U) {  // SHT_SYMTAB
+            continue;
+        }
+        const uint32_t sym_off = readLe32(&b[sh + 16U]);
+        const uint32_t sym_sz = readLe32(&b[sh + 20U]);
+        const uint32_t str_idx = readLe32(&b[sh + 24U]);  // sh_link
+        const uint32_t entsz = readLe32(&b[sh + 36U]);
+        if (entsz < 16U || str_idx >= e_shnum || !sectionRangeValid(sym_off, sym_sz, b.size())) {
+            continue;
+        }
+        const size_t str_sh = static_cast<size_t>(e_shoff) + static_cast<size_t>(str_idx) * e_shentsize;
+        const size_t str_off = readLe32(&b[str_sh + 16U]);
+        const size_t str_sz = readLe32(&b[str_sh + 20U]);
+        for (size_t s = 0; s + entsz <= sym_sz; s += entsz) {
+            const size_t p = sym_off + s;
+            const uint32_t st_name = readLe32(&b[p]);
+            const uint32_t st_value = readLe32(&b[p + 4U]);
+            const uint32_t st_size = readLe32(&b[p + 8U]);
+            const uint16_t st_shndx = readLe16(&b[p + 14U]);
+            if (static_cast<int>(st_shndx) == text_idx && st_size >= 4U &&
+                sectionRangeValid(st_value, st_size, text_sz) &&
+                elfStringAt(b, str_off, str_sz, st_name) == "ffs_do_descs") {
+                scan_start = text_off + st_value;
+                scan_end = scan_start + st_size;
+                break;
+            }
+        }
+        break;
+    }
+
+    size_t matches = 0U;
+    size_t match_off = 0U;
+    for (size_t off = scan_start; off + 4U <= scan_end; off += 4U) {
+        if (readLe32(&b[off]) == kKoWordOld) {
+            ++matches;
+            match_off = off;
+        }
+    }
+    if (matches != 1U) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "expected 1 ffs_do_descs branch match in g_ffs.ko, found %u",
+                 static_cast<unsigned>(matches));
+        error_out = msg;
+        return false;
+    }
+
+    memcpy(&b[match_off], &kKoWordNew, 4U);
+    return true;
+}
+
+}  // namespace role_swap
+}  // namespace platform
+}  // namespace carplay
+
 #ifdef __linux__
 
 #include <dirent.h>
@@ -48,13 +233,8 @@ const char* const kPatchedKo = "/tmp/rswap_g_ffs.ko";
 const char* const kStockFfsDir = "/dev/ffs-carlife";
 #define DWC3_DEBUG "/sys/kernel/debug/48890000.usb/"
 
-// One instruction in ffs_do_descs(): "return -EINVAL" for an unknown descriptor type becomes
-// "accept, next descriptor". Size and hash pin the exact module build.
-const size_t kKoSize = 33672U;
-const uint64_t kKoFnv = 0xc30303e191e96133ULL;
-const size_t kKoPatchOffset = 0x34U + 0x1c4U;
-const uint32_t kKoWordOld = 0xea00001fU;
-const uint32_t kKoWordNew = 0xea000024U;
+// Bound module reads to 256 KiB so any 3.12.25-FR21.0 g_ffs.ko build fits safely.
+const size_t kMaxKoBytes = 256U * 1024U;
 
 // khubd debounces the disconnect (>= 100 ms) and BMW's hub_release() then still touches the root
 // hub; switching the controller to device mode removes that hub, so let khubd finish first.
@@ -163,28 +343,17 @@ std::string readText(const std::string& path) {
 
 // ---- kernel module ------------------------------------------------------------------------------
 
-uint64_t fnv1a(const std::vector<uint8_t>& b) {
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < b.size(); ++i) {
-        h = (h ^ b[i]) * 1099511628211ULL;
-    }
-    return h;
-}
-
 bool writePatchedModule() {
     std::vector<uint8_t> b;
-    if (readFileBounded(kStockKo, kKoSize, b) != kFileReadOk || b.size() != kKoSize ||
-        fnv1a(b) != kKoFnv) {
-        note("REFUSED: %s is not the known module build", kStockKo);
+    if (readFileBounded(kStockKo, kMaxKoBytes, b) != kFileReadOk || b.empty()) {
+        note("cannot read %s", kStockKo);
         return false;
     }
-    uint32_t w = 0;
-    memcpy(&w, &b[kKoPatchOffset], 4U);
-    if (w != kKoWordOld) {
-        note("REFUSED: unexpected instruction %08x in g_ffs", w);
+    std::string err;
+    if (!patchGffsModuleBuffer(b, err)) {
+        note("REFUSED: %s (%s)", kStockKo, err.c_str());
         return false;
     }
-    memcpy(&b[kKoPatchOffset], &kKoWordNew, 4U);
     if (!writeFileAtomic(kPatchedKo, &b[0], b.size())) {
         note("cannot write %s", kPatchedKo);
         return false;
@@ -194,7 +363,7 @@ bool writePatchedModule() {
 
 bool insertModule(const char* path, const char* params) {
     std::vector<uint8_t> b;
-    if (readFileBounded(path, kKoSize, b) != kFileReadOk || b.empty()) {
+    if (readFileBounded(path, kMaxKoBytes, b) != kFileReadOk || b.empty()) {
         note("cannot read %s", path);
         return false;
     }
@@ -304,9 +473,11 @@ bool swapRoles() {
     if (!writePatchedModule()) {
         return false;
     }
+    if (!removeModule()) {
+        return false;
+    }
     g_shared->module_changed = 1;
-    if (!removeModule() ||
-        !insertModule(kPatchedKo, "idVendor=0x1d6b idProduct=0x0105 iManufacturer=EntryNav2 iProduct=CarPlay")) {
+    if (!insertModule(kPatchedKo, "idVendor=0x1d6b idProduct=0x0105 iManufacturer=EntryNav2 iProduct=CarPlay")) {
         return false;
     }
     if (!waitForEp0()) {

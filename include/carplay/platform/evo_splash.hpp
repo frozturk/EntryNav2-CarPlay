@@ -1,0 +1,118 @@
+// Copyright (c) 2026 Oguz Karcan - EntryNav2-CarPlay
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Embedded startup splash animation over Wayland wl_shm + ivi_application
+// (surface 0x7ec00003 on LayerManager layer 0x80000000).
+//
+// All animation graphics, bitmap glyphs, and attribution watermark are compiled
+// directly into the binary (no external image or archive files) and verified at
+// startup with a keyed BLAKE2b-256 digest.
+
+#ifndef CARPLAY_PLATFORM_EVO_SPLASH_HPP
+#define CARPLAY_PLATFORM_EVO_SPLASH_HPP
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <string>
+
+#include "carplay/platform/evo_ilm.hpp"
+#include "carplay/platform/thread.hpp"
+
+namespace carplay {
+namespace platform {
+
+struct EvoSplashConfig {
+    uint32_t surface_id;
+    uint32_t layer_id;
+    uint32_t screen_w;
+    uint32_t screen_h;
+    uint32_t min_show_ms;
+    std::string ilm_ctl_path;
+    std::string compositor_conf_path;
+
+    EvoSplashConfig()
+        : surface_id(kDefaultSplashSurfaceId),
+          layer_id(kDefaultCarPlayLayerId),
+          screen_w(800U),
+          screen_h(480U),
+          min_show_ms(3000U),
+          ilm_ctl_path(),
+          compositor_conf_path() {}
+};
+
+class EvoSplash {
+public:
+    static const uint32_t kDefaultMinShowMs = 3000U;
+
+    EvoSplash();
+    ~EvoSplash();
+
+    /// Verifies the embedded splash assets, watermark, and notice strings using
+    /// a keyed BLAKE2b-256 digest. Returns false if any embedded byte was altered.
+    static bool verifyIntegrity();
+
+    /// Computes the keyed BLAKE2b-256 digest for arbitrary splash asset buffers
+    /// (used by verifyIntegrity() and unit tests).
+    static void computeAssetDigest(const char* title,
+                                   const char* watermark,
+                                   const char* notice,
+                                   const uint8_t* glyph_bytes,
+                                   size_t glyph_len,
+                                   uint8_t out_digest[32]);
+
+    /// Renders a single ARGB8888 splash frame (frame_index = 0, 1, ...) into
+    /// `pixels` (must hold width * height uint32_t values).
+    static void renderFrame(uint32_t* pixels,
+                            uint32_t width,
+                            uint32_t height,
+                            uint32_t frame_index);
+
+    /// Starts the Wayland/ILM splash worker thread. Refuses to start if
+    /// verifyIntegrity() fails or geometry is invalid.
+    bool start(const EvoSplashConfig& cfg);
+    void stop();
+
+    /// Shows the animated splash screen.
+    void show();
+
+    /// Requests hiding the splash screen once `min_show_ms` has elapsed since show().
+    /// If `immediate` is true (e.g. CarPlay stepping aside), hides right away.
+    void hide(bool immediate = false);
+
+    /// Notifies that the first CarPlay H.264 video frame is visible.
+    void onVideoReady();
+    void setVideoReady(bool ready);
+
+    bool ready() const;
+    bool visible() const;
+
+private:
+    EvoSplash(const EvoSplash&) = delete;
+    EvoSplash& operator=(const EvoSplash&) = delete;
+
+    struct Wayland;
+
+    static void threadEntry(void* self);
+    void run();
+    void wake();
+
+    mutable Mutex mu_;
+    Thread thread_;
+    bool started_;
+    bool running_;
+    bool ready_;
+    bool shown_;
+    bool want_visible_;
+    bool video_ready_;
+    uint64_t show_started_ms_;
+    uint32_t frame_index_;
+    EvoSplashConfig cfg_;
+    int wake_read_fd_;
+    int wake_write_fd_;
+};
+
+}  // namespace platform
+}  // namespace carplay
+
+#endif  // CARPLAY_PLATFORM_EVO_SPLASH_HPP

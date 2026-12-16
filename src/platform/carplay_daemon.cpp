@@ -93,6 +93,8 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       peek_(),
       volume_state_(),
       pill_(),
+      splash_(),
+      splash_shown_for_session_(false),
       media_press_(),
       cmd_mu_(),
       cmd_queue_(),
@@ -104,6 +106,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       ddp_was_stopped_(false),
       ddp_needs_reboot_(false),
       video_running_(false),
+      video_stopped_at_ms_(0),
       session_focus_initialized_(false),
       focus_(true),
       await_show_(false),
@@ -141,6 +144,11 @@ CarPlayDaemon::~CarPlayDaemon() {
 bool CarPlayDaemon::start() {
     if (started_) {
         return true;
+    }
+    if (!EvoSplash::verifyIntegrity()) {
+        CARPLAY_LOG_ERROR("daemon", "CarPlayDaemon: embedded splash integrity check failed");
+        startup_failure_ = true;
+        return false;
     }
     stopping_ = false;
     startup_failure_ = false;
@@ -449,6 +457,17 @@ bool CarPlayDaemon::start() {
         }
     }
 
+    if (config_.enable_video) {
+        EvoSplashConfig splash_cfg;
+        splash_cfg.surface_id = kDefaultSplashSurfaceId;
+        splash_cfg.layer_id = config_.video_config.layer_id;
+        splash_cfg.screen_w = panel_w;
+        splash_cfg.screen_h = panel_h;
+        splash_cfg.ilm_ctl_path = config_.video_config.ilm_ctl_path;
+        splash_cfg.compositor_conf_path = config_.video_config.compositor_conf_path;
+        splash_.start(splash_cfg);
+    }
+
     if (!config_.day_night_file.empty()) {
         int dn = 0;
         if (readDayNightFile(config_.day_night_file.c_str(), dn)) {
@@ -687,6 +706,7 @@ void CarPlayDaemon::stop() {
     }
 
     pill_.stop();
+    splash_.stop();
 
     connectivity_.setListener(NULL);
     connectivity_.stop();
@@ -738,6 +758,7 @@ void CarPlayDaemon::stop() {
     audio_source_ = NULL;
     video_.stop();
     video_running_ = false;
+    video_stopped_at_ms_ = 0;
 
     if (pairing_store_ != NULL) {
         delete pairing_store_;
@@ -783,7 +804,10 @@ void CarPlayDaemon::stepVisibility() {
     const uint32_t now_ms = static_cast<uint32_t>(now_mono_ms);
     const bool active = hasActiveSession();
     const bool peer_busy = peerProjectionOnScreen(now_mono_ms);
-    const bool video_ok = !config_.enable_video || video_running_;
+    const bool video_grace =
+        (video_stopped_at_ms_ > 0 && now_mono_ms - video_stopped_at_ms_ < 4000);
+    const bool video_ok =
+        !config_.enable_video || video_running_ || splash_.visible() || video_grace;
     const bool on_screen = active && focus_ && !reverse_gear_ && !pdc_active_ && !peer_busy && video_ok;
     const bool asks = active && asking_ && !focus_ && !peer_busy;
 
@@ -810,6 +834,17 @@ void CarPlayDaemon::stepVisibility() {
             video_.setVisible(pic.shown);
             picture_up = video_.isVisible();
         }
+    }
+
+    if (stopping_ || reverse_gear_ || !on_screen) {
+        splash_.hide(true);
+    } else {
+        if (!splash_shown_for_session_ || !video_running_) {
+            splash_.show();
+            splash_shown_for_session_ = true;
+        }
+        splash_.setVideoReady(
+            (!config_.enable_video || video_running_) && pic.shown && picture_up && picture_started);
     }
 
     if (!pic.shown) {
@@ -1274,6 +1309,7 @@ void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
         video_.stop();
         video_running_ = false;
     }
+    video_stopped_at_ms_ = 0;
     focus_ = false;
     asking_ = false;
     media_press_.cancel();
@@ -1298,6 +1334,7 @@ void CarPlayDaemon::onScreenStreamActive(int32_t type, bool active) {
                                         : 0U);
             stream_started_ms_ = monotonicMillis();
             last_keyframe_req_ms_ = 0;
+            video_stopped_at_ms_ = 0;
         }
     } else if (type == 110) {
         stream_started_ms_ = 0;
@@ -1306,6 +1343,7 @@ void CarPlayDaemon::onScreenStreamActive(int32_t type, bool active) {
     video_sink_.onScreenStreamActive(type, active);
     if (type == 110 && !active) {
         video_running_ = false;
+        video_stopped_at_ms_ = monotonicMillis();
     }
     stepVisibility();
 }
@@ -1381,7 +1419,10 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
     const int64_t now_mono_ms = monotonicMillis();
     const uint32_t now_ms = static_cast<uint32_t>(now_mono_ms);
     const bool active = hasActiveSession();
-    const bool video_ok = !config_.enable_video || video_running_;
+    const bool video_grace =
+        (video_stopped_at_ms_ > 0 && now_mono_ms - video_stopped_at_ms_ < 4000);
+    const bool video_ok =
+        !config_.enable_video || video_running_ || splash_.visible() || video_grace;
     const bool peer_busy = peerProjectionOnScreen(now_mono_ms);
     const bool on_screen = active && focus_ && !reverse_gear_ && !pdc_active_ && !peer_busy && video_ok;
 

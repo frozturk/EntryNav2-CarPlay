@@ -17,6 +17,7 @@
 #include "carplay/platform/entry_carplay_plugin.hpp"
 #include "carplay/platform/evo_control.hpp"
 #include "carplay/platform/evo_process.hpp"
+#include "carplay/platform/evo_splash.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
 #include "carplay/platform/sched_policy.hpp"
@@ -717,8 +718,10 @@ TEST_CASE(testHoldMachineAndCdsParsers) {
 }
 
 // Issue #12: iDrive's incoming call popup has the focus, so the controller drives it. While CarPlay's
-// picture stayed on top, the same press also went to the iPhone and the call was hung up.
-TEST_CASE(holdMachineStepsAsideForIncomingCallPopup) {
+// During a native Bluetooth call (ringing on screen 510 or active on screen 508),
+// CarPlay stays on screen (matching EntryNav2-Android-Auto) while `call 1` keeps
+// controller/touch input from forwarding to the iPhone.
+TEST_CASE(holdMachineStaysOnScreenDuringNativeCall) {
     MockHoldIo io;
     plat::HoldMachine hold(io);
     io.service = plat::ServiceState("connected", 3003, 1);
@@ -731,44 +734,54 @@ TEST_CASE(holdMachineStepsAsideForIncomingCallPopup) {
     hold.poll(io.service, 101L);
     io.clearOutputs();
 
-    // Ringing: the popup takes the focus and the picture makes room for it.
+    // Ringing: CarPlay stays on top instead of flickering to iDrive's popup.
     hold.callChanged(true, 102L);
     hold.screenChanged(plat::kIncomingCallScreen);
     hold.carPlayFocus(false);
     hold.poll(io.service, 102L);
-    REQUIRE(io.sent.size() == 1U);
-    CHECK_EQ(std::string("popup 1"), io.sent[0]);
-    CHECK(!hold.pictureOnTop(io.service));
+    CHECK(io.sent.empty());
+    CHECK(hold.pictureOnTop(io.service));
     hold.poll(io.service, 103L);
-    CHECK_EQ(static_cast<size_t>(1U), io.sent.size());
+    CHECK(io.sent.empty());
     CHECK(io.events.empty());
-    io.clearOutputs();
 
-    // Answered: iDrive keeps the focus on "Active calls", CarPlay's picture comes back.
+    // Answered: iDrive moves to "Active calls" (508), CarPlay still stays on top.
     hold.screenChanged(50002);
     hold.screenChanged(508);
     hold.poll(io.service, 104L);
-    REQUIRE(io.sent.size() == 1U);
-    CHECK_EQ(std::string("popup 0"), io.sent[0]);
+    CHECK(io.sent.empty());
     CHECK(hold.pictureOnTop(io.service));
-    io.clearOutputs();
     hold.poll(io.service, 105L);
     CHECK(io.sent.empty());
     CHECK(io.events.empty());
 
-    // Declined: the call is over and the focus comes back.
-    hold.screenChanged(plat::kIncomingCallScreen);
-    hold.poll(io.service, 106L);
-    REQUIRE(io.sent.size() == 1U);
-    CHECK_EQ(std::string("popup 1"), io.sent[0]);
-    io.clearOutputs();
+    // Call ends and focus returns: no popup 1/0 churn happened.
     hold.callChanged(false, 107L);
     hold.screenChanged(50002);
     hold.carPlayFocus(true);
     hold.poll(io.service, 107L);
-    REQUIRE(io.sent.size() == 1U);
-    CHECK_EQ(std::string("popup 0"), io.sent[0]);
+    CHECK(io.sent.empty());
     CHECK(hold.pictureOnTop(io.service));
+}
+
+TEST_CASE(evoSplashIntegrityAndRender) {
+    CHECK(plat::EvoSplash::verifyIntegrity());
+
+    uint8_t d1[32];
+    uint8_t d2[32];
+    const uint8_t glyph[4] = {0x01, 0x02, 0x03, 0x04};
+    plat::EvoSplash::computeAssetDigest("Apple CarPlay", "github.com/oguzkarcan",
+                                        "notice", glyph, sizeof(glyph), d1);
+    plat::EvoSplash::computeAssetDigest("Apple CarPlay", "github.com/stolen",
+                                        "notice", glyph, sizeof(glyph), d2);
+    CHECK(memcmp(d1, d2, sizeof(d1)) != 0);
+
+    std::vector<uint32_t> frame0(800U * 480U, 0U);
+    std::vector<uint32_t> frame12(800U * 480U, 0U);
+    plat::EvoSplash::renderFrame(&frame0[0], 800U, 480U, 0U);
+    plat::EvoSplash::renderFrame(&frame12[0], 800U, 480U, 12U);
+    CHECK(frame0[0] != 0U);
+    CHECK(memcmp(&frame0[0], &frame12[0], frame0.size() * sizeof(uint32_t)) != 0);
 }
 
 // =================================================================================================

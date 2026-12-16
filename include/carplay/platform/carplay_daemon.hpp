@@ -35,6 +35,7 @@
 #include "carplay/platform/evo_knob.hpp"
 #include "carplay/platform/evo_mic.hpp"
 #include "carplay/platform/evo_pill.hpp"
+#include "carplay/platform/evo_splash.hpp"
 #include "carplay/platform/evo_touch.hpp"
 #include "carplay/platform/evo_video.hpp"
 #include "carplay/platform/kombi_most.hpp"
@@ -397,6 +398,8 @@ private:
     PeekTiming peek_;
     VolumeState volume_state_;
     EvoPill pill_;
+    EvoSplash splash_;
+    bool splash_shown_for_session_;
     MediaDoublePress media_press_;
 
     Mutex cmd_mu_;
@@ -410,6 +413,7 @@ private:
     bool ddp_was_stopped_;
     bool ddp_needs_reboot_;
     bool video_running_;
+    int64_t video_stopped_at_ms_;
     bool session_focus_initialized_;
     bool focus_;
     bool await_show_;

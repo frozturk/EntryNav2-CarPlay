@@ -16,6 +16,7 @@ namespace platform {
 static const uint32_t kDefaultCarPlayLayerId = 0x80000000U;
 static const uint32_t kDefaultCarPlaySurfaceId = 0x7ec00001U;
 static const uint32_t kDefaultOverlaySurfaceId = 0x7ec00002U;
+static const uint32_t kDefaultSplashSurfaceId = 0x7ec00003U;
 
 class EvoIlm {
 public:

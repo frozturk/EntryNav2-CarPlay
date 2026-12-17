@@ -249,6 +249,7 @@ enum { kEpIapIn = 1, kEpIapOut, kEpNcmInt, kEpNcmIn, kEpNcmOut };
 
 struct Shared {  // supervisor <-> worker
     volatile int module_changed;
+    volatile int stock_module_was_loaded;
     volatile int mode_changed;
     volatile int ready;
 };
@@ -374,6 +375,55 @@ bool insertModule(const char* path, const char* params) {
     return true;
 }
 
+bool isModuleLoaded(const char* name) {
+    return access((std::string("/sys/module/") + name).c_str(), F_OK) == 0;
+}
+
+bool runModprobeGffs() {
+    const char* bins[] = {"/sbin/modprobe", "/usr/sbin/modprobe", "/bin/modprobe"};
+    const char* bin = NULL;
+    for (size_t i = 0; i < sizeof(bins) / sizeof(bins[0]); ++i) {
+        if (access(bins[i], X_OK) == 0) {
+            bin = bins[i];
+            break;
+        }
+    }
+    if (bin == NULL) {
+        note("modprobe not found; cannot preload g_ffs dependencies");
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        note("fork(modprobe): %s", strerror(errno));
+        return false;
+    }
+    if (pid == 0) {
+        const int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+        execl(bin, "modprobe", "g_ffs", static_cast<char*>(NULL));
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            note("waitpid(modprobe): %s", strerror(errno));
+            return false;
+        }
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        note("modprobe g_ffs failed (status=%d)", status);
+        return false;
+    }
+    return true;
+}
+
 // The car's udev rules mount/unmount /dev/ffs-carlife on module add/remove; unmount first because a
 // mount holds a module reference.
 bool removeModule() {
@@ -473,13 +523,23 @@ bool swapRoles() {
     if (!writePatchedModule()) {
         return false;
     }
+    const bool was_loaded = isModuleLoaded("g_ffs");
+    g_shared->stock_module_was_loaded = was_loaded ? 1 : 0;
+    if (!was_loaded) {
+        // Preload g_ffs via modprobe so its modules.dep prerequisites (libcomposite, u_ether,
+        // RNDIS) are in the kernel before we swap in the patched g_ffs.ko via init_module().
+        (void)runModprobeGffs();
+    }
     if (!removeModule()) {
         return false;
     }
-    g_shared->module_changed = 1;
+    if (was_loaded) {
+        g_shared->module_changed = 1;
+    }
     if (!insertModule(kPatchedKo, "idVendor=0x1d6b idProduct=0x0105 iManufacturer=EntryNav2 iProduct=CarPlay")) {
         return false;
     }
+    g_shared->module_changed = 1;
     if (!waitForEp0()) {
         note("FunctionFS did not mount");
         return false;
@@ -1010,7 +1070,10 @@ int supervise(const std::string& data_dir, bool local) {
             restored = setControllerMode("host");
         }
         if (g_shared->module_changed) {
-            restored = removeModule() && insertModule(kStockKo, "") && restored;
+            restored = removeModule() && restored;
+            if (g_shared->stock_module_was_loaded) {
+                restored = insertModule(kStockKo, "") && restored;
+            }
             unlink(kPatchedKo);
         }
         sleepMs(1000);

@@ -99,3 +99,74 @@ jobs:
               state: 'closed',
               state_reason: 'not_planned',
             });
+
+  warn-missing-logs:
+    name: Warn on bug reports without logs
+    runs-on: ubuntu-latest
+    if: |
+      contains(github.event.issue.labels.*.name, 'bug') &&
+      github.event.issue.author_association != 'OWNER' &&
+      github.event.issue.author_association != 'MEMBER' &&
+      github.event.issue.author_association != 'COLLABORATOR'
+    steps:
+      - name: Check if Logs section is empty or missing
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const body = issue.body || '';
+
+            // Extract the "### Logs (...)" section from the issue form body.
+            const match = body.match(/###\s*Logs[^\n]*\n([\s\S]*?)(?=\n###\s|$)/i);
+            const logsSection = (match ? match[1] : '').trim();
+
+            const hasNoResponse = !logsSection || /^_No response_$/i.test(logsSection);
+            const hasAttachment = /github\.com\/user-attachments\/|!\[.*?\]\(|\[.*?\]\(https?:\/\//i.test(logsSection);
+            const hasLogContent =
+              /\b(app\.log|carplayd|role_swap|compat|CoreDump|\[[IWE]\]|\[\s*\d+\.\d+\]|```\s*\S)/i.test(logsSection) ||
+              logsSection.replace(/\s+/g, '').length >= 120;
+
+            if (!hasNoResponse && (hasAttachment || hasLogContent)) {
+              core.info('Bug report includes logs or attachments.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+
+            try {
+              await github.rest.issues.createLabel({
+                owner,
+                repo,
+                name: 'needs-logs',
+                color: 'fbca04',
+                description: 'Waiting for app.log / carplayd.log from the reporter',
+              });
+            } catch (err) {
+              // 422 means label already exists.
+              core.info(`createLabel skipped: ${err.message}`);
+            }
+
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issue.number,
+              labels: ['needs-logs'],
+            });
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issue.number,
+              body: [
+                `Hi @${issue.user.login},`,
+                '',
+                'It looks like this bug report does not include logs yet. Most CarPlay / audio / connection issues cannot be diagnosed without `app.log` and `carplayd.log`.',
+                '',
+                '**How to export logs (no SSH required):**',
+                '1. Open **CarPlay** in iDrive and enable **Keep logs**.',
+                '2. Reproduce the issue.',
+                '3. Plug in a FAT32 USB stick, open the **CarPlay** menu, and select **Copy logs to USB stick** *(or copy `/var/local/data/CarPlay/app.log` and `carplayd.log` over SSH)*.',
+                '',
+                'Please redact any personal info (VIN, MAC, phone name) and drag-and-drop the log files in a reply here.',
+              ].join('\n'),
+            });

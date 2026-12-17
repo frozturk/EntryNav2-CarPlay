@@ -56,6 +56,10 @@ body:
     attributes:
       label: Logs (`app.log`, `carplayd.log`, and `CoreDump` if rebooting)
       description: |
-        Recommended when available: turn on **Keep logs** + **Copy logs to USB stick** in the iDrive CarPlay menu, or copy via SSH ([README.md](https://github.com/oguzkarcan/EntryNav2-CarPlay#collecting-logs-for-bug-reports)).
+        **No SSH needed** — you can export logs directly to a USB stick:
+        1. In iDrive, open **CarPlay** and enable **Keep logs**
+        2. Reproduce the issue
+        3. Plug in a FAT32 USB stick and select **Copy logs to USB stick** (or copy via SSH: [README.md](https://github.com/oguzkarcan/EntryNav2-CarPlay#collecting-logs-for-bug-reports))
+
         Drag and drop redacted `app.log` and `carplayd.log` (or `/tmp/entry-carplay-service.log`) here.
       placeholder: Paste logs here or drag-and-drop redacted log files...

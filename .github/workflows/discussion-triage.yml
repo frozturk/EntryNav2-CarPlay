@@ -1,0 +1,51 @@
+name: Discussion Triage
+
+on:
+  discussion:
+    types: [created]
+
+permissions:
+  discussions: write
+
+jobs:
+  close-compat-without-output:
+    name: Close compatibility questions missing --compat output
+    runs-on: ubuntu-latest
+    if: |
+      github.event.discussion.author_association != 'OWNER' &&
+      github.event.discussion.author_association != 'MEMBER' &&
+      github.event.discussion.author_association != 'COLLABORATOR'
+    steps:
+      - name: Check for compatibility question without --compat output
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const d = context.payload.discussion;
+            const cleanBody = (d.body || '').replace(/###\s*Confirmation[\s\S]*$/i, '');
+            const text = `${d.title || ''}\n${cleanBody}`;
+
+            const asksCompatibility = /\b(compatib\w*|need confirmation|confirm\w*|will (this|it) work|does (this|it) work|work on (my|this)|support(ed)? for|p\/n|part number|last 7|vin\b|ee0\d{3})\b/i.test(text);
+            const hasCompatOutput = /@(ok|block|warn)\|/i.test(cleanBody) || /LayerManager reported screen/i.test(cleanBody);
+
+            if (!asksCompatibility || hasCompatOutput) {
+              core.info('Discussion does not appear to be an unverified compatibility request.');
+              return;
+            }
+
+            const body =
+              `Please read the [README](https://github.com/oguzkarcan/EntryNav2-CarPlay#readme) before asking here.\n\n` +
+              `Everything needed to check whether your head unit is compatible (including the read-only \`carplayd --compat\` check and the difference between units with and without Wi-Fi) is already documented there. ` +
+              `Please run \`carplayd --compat\` on your unit instead of asking for manual confirmation.\n\n` +
+              `*(Automated response — closing this discussion.)*`;
+
+            await github.graphql(
+              `mutation($id: ID!, $body: String!) {
+                addDiscussionComment(input: {discussionId: $id, body: $body}) {
+                  comment { id }
+                }
+                closeDiscussion(input: {discussionId: $id, reason: RESOLVED}) {
+                  discussion { id }
+                }
+              }`,
+              { id: d.node_id, body }
+            );

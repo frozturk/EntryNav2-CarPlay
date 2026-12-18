@@ -1,0 +1,39 @@
+title: "[Question]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Please read the [README](https://github.com/oguzkarcan/EntryNav2-CarPlay#readme) before posting.**
+        - **Compatibility questions without `carplayd --compat` output are closed automatically.** Run the read-only `carplayd --compat` check from the README on your head unit and paste the full output below.
+        - **SSH unlock** instructions or tools are not provided here.
+  - type: textarea
+    id: question
+    attributes:
+      label: What is your question?
+      description: Explain what you need help with (do not post bug reports here — use the Bug report issue template instead).
+    validations:
+      required: true
+  - type: input
+    id: head_unit
+    attributes:
+      label: Car model, year, and head unit (`/etc/version`)
+      placeholder: e.g. 2019 BMW F20, HU_ENTRYNAV2, /etc/version 202012141616
+    validations:
+      required: true
+  - type: textarea
+    id: compat_output
+    attributes:
+      label: "`carplayd --compat` output (required for compatibility questions)"
+      description: Paste the full output of `carplayd --compat` if you are asking whether your head unit is supported.
+      render: text
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation
+      options:
+        - label: I have read the README, including the installation and compatibility sections.
+          required: true
+        - label: I am not asking how to unlock SSH on my head unit.
+          required: true
+        - label: If asking about head-unit compatibility, I included the output of `carplayd --compat`.
+          required: true

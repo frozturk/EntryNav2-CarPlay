@@ -152,9 +152,8 @@ void EvoInputBridge::releaseHeldInputs(bool send_hid) {
     }
     touch_slots_.reset();
 
-    if (last_knob_state_.select || last_knob_state_.home || last_knob_state_.back ||
-        last_knob_state_.wheel != 0) {
-        const hid::KnobState zero;
+    const hid::KnobState zero;
+    if (!(last_knob_state_ == zero)) {
         if (send_hid && server_.sendHidReport(hid::kUidKnob, hid::knobReport(zero))) {
             ++knob_reports_sent_;
         }

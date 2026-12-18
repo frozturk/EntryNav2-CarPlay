@@ -61,6 +61,8 @@ public:
 
     bool allocated(unsigned source) const;
     bool active(unsigned source) const;
+    /// Connected, but the car plays something else (a call) in front of it: not heard.
+    bool paused(unsigned source) const;
     /// Number of 0xCE5 questions answered.
     unsigned connectionRequests() const { return connection_requests_; }
 
@@ -71,8 +73,10 @@ private:
         uint16_t asker;
         int64_t since;
         bool active;
+        bool paused;
         std::vector<uint8_t> channels;
-        Source() : state(kFree), asker(0U), since(0), active(false), channels() {}
+        Source()
+            : state(kFree), asker(0U), since(0), active(false), paused(false), channels() {}
     };
 
     void onRequest(const VmostMsgView& v, int64_t now_ms);

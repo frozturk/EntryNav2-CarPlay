@@ -142,8 +142,9 @@ private:
         uint16_t previous;  // the car's source it replaced, 0 = unknown
         unsigned source;    // our source number behind it, 0 = unknown
         bool taken;
+        bool paused;        // as told to carplayd
         int64_t quiet_ms;   // since when the source is switched off, 0 = it plays
-        Held() : route(0U), previous(0U), source(0U), taken(false), quiet_ms(0) {}
+        Held() : route(0U), previous(0U), source(0U), taken(false), paused(false), quiet_ms(0) {}
     };
 
     std::vector<Held>::iterator find(uint16_t route) {
@@ -245,6 +246,12 @@ private:
                     h.taken = false;
                     sendAll(fd_, audio_source::kMsgBack, route, 2U);
                 }
+                const bool paused = session_.source().paused(h.source);
+                if (paused != h.paused) {
+                    h.paused = paused;
+                    sendAll(fd_, paused ? audio_source::kMsgPaused : audio_source::kMsgResumed,
+                            route, 2U);
+                }
             } else if (h.quiet_ms == 0) {
                 h.quiet_ms = now;
             } else if (!h.taken && now - h.quiet_ms >= kTakenCheckMs) {
@@ -253,6 +260,7 @@ private:
                     h.quiet_ms = now;
                 } else if (!hasConnection(table, h.route)) {
                     h.taken = true;
+                    h.paused = false;
                     sendAll(fd_, audio_source::kMsgTaken, route, 2U);
                 } else {
                     h.quiet_ms = now;
@@ -419,9 +427,14 @@ struct SourceAudioRouteRunner::Impl {
                 break;
             case audio_source::kMsgTaken:
             case audio_source::kMsgBack:
+            case audio_source::kMsgPaused:
+            case audio_source::kMsgResumed:
                 if (n == 3) {
                     AudioRouteEvent e;
-                    e.taken = b[0] == audio_source::kMsgTaken;
+                    e.kind = b[0] == audio_source::kMsgTaken    ? AudioRouteEvent::kTaken
+                             : b[0] == audio_source::kMsgBack   ? AudioRouteEvent::kBack
+                             : b[0] == audio_source::kMsgPaused ? AudioRouteEvent::kPaused
+                                                                : AudioRouteEvent::kResumed;
                     e.route = static_cast<uint16_t>((b[1] << 8) | b[2]);
                     MutexLock lock(event_mutex);
                     events.push_back(e);

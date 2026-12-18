@@ -220,7 +220,8 @@ public:
             peek_ = false;
             return kEnd;
         }
-        if (decided_) {
+        // Passed over because of a driving mode change, but that no longer counts (a call came in).
+        if (decided_ && (peek_ || last_drive_mode != 0)) {
             return kNone;
         }
         decided_ = true;
@@ -251,10 +252,14 @@ static const int kGearUnknown = -1000;
 static const int kPdcUnknown = -1000;
 static const int kParkAssistOn = 1;
 static const int kScreenUnknown = -1;
+/// iDrive numbers the screens of added apps from here (ours: 50002, 50004, 50006).
+static const int kOurScreensFrom = 50000;
 // hmi.graphicalContext visibleContext of iDrive's FM station page (auto-raised by AF tuner).
 static const int kRadioStationScreen = 523;
 // iDrive's incoming call popup (answer / decline), drawn over our blank state (issue #12).
 static const int kIncomingCallScreen = 510;
+// iDrive's "Active calls" page. While it has the focus a controller press ends the call (issue #24).
+static const int kActiveCallsScreen = 508;
 
 class HoldIo {
 public:
@@ -291,6 +296,8 @@ public:
     static const int kRadioWindowS = 10;
     // Slightly before the daemon's 120 s popup safety limit returns CarPlay over an open popup.
     static const int kPopupAsideS = 115;
+    // During a call: how often iDrive is asked to give the controller back to CarPlay.
+    static const int kCallReclaims = 3;
 
     explicit HoldMachine(HoldIo& io);
 
@@ -330,6 +337,13 @@ public:
     }
 
 private:
+    enum CallStep {
+        kCallIdle = 0,
+        kCallAsked,       // event 52 sent, waiting for the focus
+        kCallOwnPopup,    // our own popup is open over iDrive's call screen
+        kCallAskedUnder   // event 52 sent under our popup, popup closed
+    };
+
     void fireHold(const char* why, long now);
     void holdViaMenu(const char* why, long now);
     void closeOwnPopup();
@@ -339,6 +353,13 @@ private:
     bool winBackRadioPage(long now);
     void flushGear(const char* why);
     void leaveParkAssist(const char* why);
+    bool steppingAside(bool overlay) const;
+    void callScreenTakesOver();
+    bool callUp() const {
+        return in_call_ || screen_ == kIncomingCallScreen || call_step_ != kCallIdle;
+    }
+    bool ringStaysInCarPlay() const;
+    void stepCall(bool covered, long now);
     void updatePopupPeek(bool covered, bool overlay, long now);
     void letPictureBack();
     void beginWait(long now);
@@ -366,6 +387,7 @@ private:
     int menu_route_tries_;
     bool popup_tried_;
     int unfocused_polls_;
+    int empty_polls_;
     long left_seen_;
     long menu_hold_ms_;
 
@@ -379,6 +401,13 @@ private:
 
     bool in_call_;
     long call_end_;
+    CallStep call_step_;
+    long call_step_at_;
+    int call_tries_;
+    int ring_tries_;
+    bool ring_attempt_;   // the attempt in progress began while it rang
+    bool ring_refused_;   // iDrive keeps its answer / decline popup: let the driver see it
+    long now_;  // of the latest call that carried a time
     int gear_;
     bool reverse_held_;
     bool gear_pending_;

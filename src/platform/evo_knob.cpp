@@ -849,6 +849,12 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                             zbe3_hw.button_mask = sent_buttons_;
                             zbe3_hw.dir_mask = ev[i].dir_mask;
                             zbe3_hw.rotary_delta = 0;
+                        } else {
+                            // Back to the middle: the iPhone sees the stick's position, so without
+                            // this the next tilt to the same side would change nothing.
+                            emit_zbe3 = true;
+                            zbe3_hw.center_pressed = sent_push_;
+                            zbe3_hw.button_mask = sent_buttons_;
                         }
                     }
                 } else if (ev[i].key == kCcsKeyCenter) {

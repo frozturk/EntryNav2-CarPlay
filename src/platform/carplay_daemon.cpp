@@ -846,7 +846,8 @@ void CarPlayDaemon::stepVisibility() {
         }
     }
 
-    if (stopping_ || reverse_gear_ || !on_screen) {
+    if (stopping_ || reverse_gear_ ||
+        !splashAllowed(on_screen, pic.shown, !config_.enable_video || video_running_)) {
         splash_.hide(true);
     } else {
         if (!splash_shown_for_session_ || !video_running_) {
@@ -1000,7 +1001,11 @@ void CarPlayDaemon::stepAudioSource() {
         std::vector<AudioRouteEvent> events;
         audio_source_->poll(events);
         for (size_t i = 0; i < events.size(); ++i) {
-            if (events[i].taken) {
+            if (events[i].kind == AudioRouteEvent::kPaused) {
+                audio_sink_.onRoutePaused(events[i].route);
+            } else if (events[i].kind == AudioRouteEvent::kResumed) {
+                audio_sink_.onRouteResumed(events[i].route);
+            } else if (events[i].kind == AudioRouteEvent::kTaken) {
                 audio_routes_->onTaken(events[i].route);
                 audio_sink_.onRouteTaken(events[i].route);
                 if (events[i].route == kAudioRouteMedia && server_ != NULL) {

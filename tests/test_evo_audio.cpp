@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <string.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -2451,6 +2452,165 @@ TEST_CASE(siriAloneGivesTheRadioBackAfterwards) {
     sink.stop();
     CHECK(routes.shutdown(2000U));
     CHECK_EQ(2U, static_cast<unsigned>(runner.count(false, plat::kAudioRouteMedia)));
+}
+
+namespace {
+
+/// "Car speakers" with a call: iDrive pauses CarPlay's main source for its own telephone screen.
+struct CallAudioRig {
+    MockRouteRunner runner;
+    plat::AudioRouteManager routes;
+    plat::EvoAudioSink sink;
+    plat::AudioStreamId call;
+    audio::AudioFormat fmt;
+
+    static plat::EvoAudioConfig config() {
+        plat::EvoAudioConfig cfg;
+        cfg.telephony_device = "entertainment";
+        cfg.telephony_channels = 2U;
+        cfg.media_fallback_devices.clear();
+        cfg.alt_route_hold_ms = 100U;
+        return cfg;
+    }
+    CallAudioRig()
+        : runner(), routes(&runner), sink(makeMockApi(), config()), call(100, "telephony"),
+          fmt(lpcmFormat(32000U, 1U)) {
+        mockState().reset();
+    }
+    bool start() {
+        if (!routes.start()) {
+            return false;
+        }
+        sink.setRouteManager(&routes, plat::kAudioRouteMedia, plat::kAudioRouteAlt);
+        sink.setTelephonyOnMediaRoute(true);
+        return sink.start();
+    }
+    /// Samples with this value on every PCM opened under that name.
+    static size_t written(const char* device, int16_t value) {
+        plat::LockGuard lock(mockState().mu);
+        size_t n = 0U;
+        for (size_t i = 0; i < mockState().handles.size(); ++i) {
+            if (mockState().handles[i]->name == device) {
+                const std::vector<int16_t>& w = mockState().handles[i]->written_samples;
+                n += static_cast<size_t>(std::count(w.begin(), w.end(), value));
+            }
+        }
+        return n;
+    }
+    /// Feeds the stream until `device` plays it.
+    bool heardOn(const char* device, const plat::AudioStreamId& id, const audio::AudioFormat& f,
+                 int16_t value) {
+        const size_t before = written(device, value);
+        const int16_t pcm[4] = {value, value, value, value};
+        for (int i = 0; i < 400; ++i) {
+            sink.onAudioPcm(id, f, pcm, 4U, 1U, 0U);
+            if (written(device, value) > before) {
+                return true;
+            }
+            sleepMillis(5);
+        }
+        return false;
+    }
+    bool end() {
+        sink.stop();
+        return routes.shutdown(2000U) && hasActiveOpensZero(NULL);
+    }
+};
+
+}  // namespace
+
+TEST_CASE(callIsHeardWhenTheCarPausesCarPlay) {
+    CallAudioRig r;
+    REQUIRE(r.start());
+    const plat::AudioStreamId media(100, "media");
+    const audio::AudioFormat stereo = lpcmFormat(44100U, 2U);
+    r.sink.onAudioStarted(media, stereo, 0U);
+    REQUIRE(r.heardOn("entertainment", media, stereo, 11));
+    r.sink.onAudioStarted(r.call, r.fmt, 0U);
+    REQUIRE(r.heardOn("entertainment", r.call, r.fmt, 21));
+
+    // 100 ms into the call the car pauses the main source: the call goes on over the other one.
+    r.sink.onRoutePaused(plat::kAudioRouteMedia);
+    CHECK(r.heardOn("carplay_alt", r.call, r.fmt, 22));
+    CHECK_EQ(1U, static_cast<unsigned>(r.runner.count(true, plat::kAudioRouteAlt)));
+    CHECK_EQ(0U, static_cast<unsigned>(r.runner.count(false, plat::kAudioRouteMedia)));
+
+    // A navigation prompt does not cut the caller off.
+    const plat::AudioStreamId prompt(101, "alt");
+    r.sink.onAudioStarted(prompt, r.fmt, 0U);
+    const int16_t pcm[4] = {33, 33, 33, 33};
+    r.sink.onAudioPcm(prompt, r.fmt, pcm, 4U, 1U, 0U);
+    CHECK(r.heardOn("carplay_alt", r.call, r.fmt, 23));
+    r.sink.onAudioStopped(prompt);
+
+    // The car resumes the source before the call has ended: no jump in the middle of it.
+    r.sink.onRouteResumed(plat::kAudioRouteMedia);
+    CHECK(r.heardOn("carplay_alt", r.call, r.fmt, 24));
+    r.sink.onAudioStopped(r.call);
+    RouteCountCtx gone = {&r.runner, false, plat::kAudioRouteAlt, 1U};
+    CHECK(waitForCondition(&hasRouteCalls, &gone, 4000));
+
+    // Music is back where it was.
+    CHECK(r.heardOn("entertainment", media, stereo, 12));
+    CHECK(r.end());
+}
+
+TEST_CASE(callStartingWhilePausedAndTheNextOne) {
+    CallAudioRig r;
+    REQUIRE(r.start());
+    const plat::AudioStreamId media(100, "media");
+    const audio::AudioFormat stereo = lpcmFormat(44100U, 2U);
+    r.sink.onAudioStarted(media, stereo, 0U);
+    REQUIRE(r.heardOn("entertainment", media, stereo, 11));
+    r.sink.onRoutePaused(plat::kAudioRouteMedia);
+    r.sink.onAudioStarted(r.call, r.fmt, 0U);
+    CHECK(r.heardOn("carplay_alt", r.call, r.fmt, 21));
+    r.sink.onAudioStopped(r.call);
+    r.sink.onRouteResumed(plat::kAudioRouteMedia);
+    // Not paused (Siri, or a call the car does not know about): the main source as before.
+    r.sink.onAudioStarted(r.call, r.fmt, 0U);
+    CHECK(r.heardOn("entertainment", r.call, r.fmt, 22));
+    CHECK(r.end());
+}
+
+TEST_CASE(callReturnsToTheMainSourceWhenTheOtherIsRefused) {
+    CallAudioRig r;
+    REQUIRE(r.start());
+    r.sink.onAudioStarted(r.call, r.fmt, 0U);
+    REQUIRE(r.heardOn("entertainment", r.call, r.fmt, 21));
+    REQUIRE(r.routes.waitIdle(2000U));
+    {
+        plat::LockGuard lock(r.runner.mu);
+        r.runner.build_result = plat::kAudioRouteRefused;
+    }
+    r.sink.onRoutePaused(plat::kAudioRouteMedia);
+    CHECK(r.heardOn("entertainment", r.call, r.fmt, 22));
+    // Once is enough for this call.
+    r.sink.onRoutePaused(plat::kAudioRouteMedia);
+    CHECK(r.heardOn("entertainment", r.call, r.fmt, 23));
+    CHECK_EQ(1U, static_cast<unsigned>(r.runner.count(true, plat::kAudioRouteAlt)));
+    CHECK(r.end());
+}
+
+TEST_CASE(callReturnsToTheMainSourceWhenTheOtherPcmFails) {
+    CallAudioRig r;
+    REQUIRE(r.start());
+    r.sink.onAudioStarted(r.call, r.fmt, 0U);
+    REQUIRE(r.heardOn("entertainment", r.call, r.fmt, 21));
+    REQUIRE(r.routes.waitIdle(2000U));
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().fail_open_err = -ENOENT;
+        mockState().fail_open_device = "carplay_alt";
+        mockState().fail_open_limit = 1000;
+    }
+    r.sink.onRoutePaused(plat::kAudioRouteMedia);
+    bool back = false;
+    for (int i = 0; i < 4 && !back; ++i) {
+        back = r.heardOn("entertainment", r.call, r.fmt, 22);
+    }
+    CHECK(back);
+    CHECK(r.end());
 }
 
 TEST_CASE(noRouteManagerKeepsVisit10Behaviour) {

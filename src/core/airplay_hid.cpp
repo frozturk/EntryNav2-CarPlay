@@ -349,10 +349,11 @@ void mapZbe3ToCarPlay(const Zbe3Event& hw,
     // turns drive the wheel axis.
     int32_t x = 0;
     int32_t y = 0;
-    if ((hw.dir_mask & zbe3::kDirLeft) != 0) --x;
-    if ((hw.dir_mask & zbe3::kDirRight) != 0) ++x;
-    if ((hw.dir_mask & zbe3::kDirUp) != 0) --y;
-    if ((hw.dir_mask & zbe3::kDirDown) != 0) ++y;
+    // The axes are a stick position (-127..127): a tilt is a full deflection, +-1 is next to none.
+    if ((hw.dir_mask & zbe3::kDirLeft) != 0) x -= kKnobAxisMax;
+    if ((hw.dir_mask & zbe3::kDirRight) != 0) x += kKnobAxisMax;
+    if ((hw.dir_mask & zbe3::kDirUp) != 0) y -= kKnobAxisMax;
+    if ((hw.dir_mask & zbe3::kDirDown) != 0) y += kKnobAxisMax;
     knob_out.x = x;
     knob_out.y = y;
     // Rotation: clockwise = forward = +1, like the wheel's NEXT (WheelKeyService.kt:394-395).

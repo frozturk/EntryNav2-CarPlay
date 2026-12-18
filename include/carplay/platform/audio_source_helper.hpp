@@ -35,13 +35,21 @@ static const uint8_t kMsgNoSource = 'N';  // cannot be the source; the helper en
 static const uint8_t kMsgAnswer = 'A';  // + AudioRouteResult
 static const uint8_t kMsgTaken = 'T';   // + route u16: iDrive switched to another source
 static const uint8_t kMsgBack = 'K';    // + route u16: iDrive switched back to CarPlay
+static const uint8_t kMsgPaused = 'P';  // + route u16: connected but paused, e.g. for a call
+static const uint8_t kMsgResumed = 'U';  // + route u16: plays again after a pause
 static const uint8_t kMsgLog = 'L';     // + text
 
 }  // namespace audio_source
 
 /// Event from the car about a route that was granted before.
 struct AudioRouteEvent {
-    bool taken;  // true: another source plays now; false: CarPlay plays again
+    enum Kind {
+        kTaken,   // another source plays now
+        kBack,    // CarPlay plays again
+        kPaused,  // still connected, but not heard (the car's telephone)
+        kResumed  // heard again after a pause
+    };
+    Kind kind;
     uint16_t route;
 };
 

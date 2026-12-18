@@ -25,6 +25,7 @@ HoldMachine::HoldMachine(HoldIo& io)
       menu_route_tries_(0),
       popup_tried_(false),
       unfocused_polls_(0),
+      empty_polls_(0),
       left_seen_(0),
       menu_hold_ms_(-1000),
       waiting_(false),
@@ -36,6 +37,13 @@ HoldMachine::HoldMachine(HoldIo& io)
       asks_(0),
       in_call_(false),
       call_end_(0),
+      call_step_(kCallIdle),
+      call_step_at_(0),
+      call_tries_(0),
+      ring_tries_(0),
+      ring_attempt_(false),
+      ring_refused_(false),
+      now_(0),
       gear_(kGearUnknown),
       reverse_held_(false),
       gear_pending_(false),
@@ -63,8 +71,13 @@ void HoldMachine::say(const char* fmt, ...) {
 void HoldMachine::callChanged(bool in_call, long now) {
     if (in_call_ && !in_call) {
         call_end_ = now;
+        call_tries_ = 0;
+        ring_tries_ = 0;
+        ring_refused_ = false;
     }
     in_call_ = in_call;
+    now_ = now;
+    callScreenTakesOver();
 }
 
 void HoldMachine::gearChanged(int gear) {
@@ -145,7 +158,12 @@ void HoldMachine::driveModeChanged(long now) {
 }
 
 void HoldMachine::screenChanged(int screen) {
+    if (screen == kIncomingCallScreen && screen_ != screen && call_step_ == kCallIdle) {
+        ring_tries_ = 0;  // another call
+        ring_refused_ = false;
+    }
     screen_ = screen;
+    callScreenTakesOver();
 }
 
 void HoldMachine::fireHold(const char* why, long now) {
@@ -255,7 +273,7 @@ bool HoldMachine::winBackRadioPage(long now) {
 }
 
 bool HoldMachine::keepForAppKey(const char* why, long now) {
-    if (!appKeyRecent() || in_call_ || cameraWins()) {
+    if (!appKeyRecent() || screen_ == kIncomingCallScreen || cameraWins()) {
         return false;
     }
     const ServiceState d = io_.readService();
@@ -299,6 +317,10 @@ void HoldMachine::carPlayFocus(bool focused) {
         }
     }
     say("hold: state %u focus -> %d", rhmi::kCarPlayState, static_cast<int>(focused));
+    if (focused && in_call_ && popup_.active()) {
+        updatePopupPeek(false, prev_overlay_, now_);
+    }
+    callScreenTakesOver();
 }
 
 void HoldMachine::carPlayVisible(bool visible, long now) {
@@ -382,7 +404,7 @@ void HoldMachine::tellService(const ServiceState& service) {
 }
 
 void HoldMachine::updatePopupPeek(bool covered, bool overlay, long now) {
-    const PopupPeek::Action a = popup_.step(covered, now, drive_mode_at_);
+    const PopupPeek::Action a = popup_.step(covered, now, in_call_ ? 0 : drive_mode_at_);
     if (a == PopupPeek::kStart) {
         popup_since_ = now;
         popup_lapsed_ = false;
@@ -396,12 +418,111 @@ void HoldMachine::updatePopupPeek(bool covered, bool overlay, long now) {
         }
         io_.send("popup 0");
         say("popup: focus given back: CarPlay picture back");
+    } else if (popup_.active() && in_call_) {
+        // The service shows CarPlay again after 120 s, but a call can take longer.
+        if (popup_lapsed_ || now - popup_since_ >= kPopupAsideS - 15) {
+            popup_since_ = now;
+            popup_lapsed_ = false;
+            io_.send("popup 1");
+        }
     } else if (popup_.active() && !popup_lapsed_ && now - popup_since_ >= kPopupAsideS) {
         popup_lapsed_ = true;
         letPictureBack();
         say("popup: still open after %ld s: CarPlay picture returning soon",
             now - popup_since_);
     }
+}
+
+/// CarPlay is on screen, but the controller drives an iDrive screen: the picture has to go.
+bool HoldMachine::steppingAside(bool overlay) const {
+    if (!overlay || !holding_ || cp_focused_ || menu_focused_ || cameraWins()) {
+        return false;
+    }
+    return callUp() || (cp_visible_ && !under_popup_ && !popup_open_);
+}
+
+/// While it rings CarPlay shows the iPhone's own answer / decline, so the picture stays while iDrive
+/// is asked for the controller. Only when iDrive refuses does its popup have to be seen.
+bool HoldMachine::ringStaysInCarPlay() const {
+    return screen_ != kActiveCallsScreen && !ring_refused_ && !popup_.active() &&
+           (screen_ == kIncomingCallScreen || (ring_attempt_ && call_step_ != kCallIdle));
+}
+
+/// Does not wait for the next poll: until our blank state has the controller again (or the picture
+/// is gone), a press meant for CarPlay also reaches iDrive's call screen.
+void HoldMachine::callScreenTakesOver() {
+    if ((screen_ == kIncomingCallScreen || screen_ == kActiveCallsScreen) &&
+        steppingAside(prev_overlay_)) {
+        if (!ringStaysInCarPlay()) {
+            updatePopupPeek(true, true, now_);
+        }
+        if (call_step_ == kCallIdle) {
+            stepCall(true, now_);
+        }
+    }
+}
+
+/// A call screen has the focus: ask iDrive for our blank state again, first directly, then under our
+/// own popup (which iDrive allows over its screens).
+void HoldMachine::stepCall(bool covered, long now) {
+    if (!callUp() || !covered) {
+        if (call_step_ == kCallOwnPopup) {
+            closeOwnPopup();
+        }
+        call_step_ = kCallIdle;
+        return;
+    }
+    const long waited = now - call_step_at_;
+    const bool ringing = screen_ == kIncomingCallScreen;
+    int& tries = ringing ? ring_tries_ : call_tries_;
+    switch (call_step_) {
+        case kCallIdle:
+            // Any other popup over our blank state is the car's business.
+            if (tries >= kCallReclaims || (ringing && ring_refused_) ||
+                (!ringing && screen_ != kActiveCallsScreen && cp_visible_)) {
+                ring_refused_ = ring_refused_ || ringing;
+                return;
+            }
+            ++tries;
+            ring_attempt_ = ringing;
+            io_.triggerEvent(rhmi::kEvHoldCarPlay);
+            say("call: iDrive screen %d has the controller: event %u -> state %u (try %d of %d)",
+                screen_, rhmi::kEvHoldCarPlay, rhmi::kCarPlayState, tries, kCallReclaims);
+            call_step_ = kCallAsked;
+            break;
+        case kCallAsked:
+            if (waited < 1) {
+                return;
+            }
+            popup_open_ = true;
+            io_.ownPopup(true);
+            say("call: refused: our own popup opened (event %u) to ask under it", rhmi::kEvOwnPopup);
+            call_step_ = kCallOwnPopup;
+            break;
+        case kCallOwnPopup:
+            if (waited < 1) {
+                return;
+            }
+            io_.triggerEvent(rhmi::kEvHoldCarPlay);
+            closeOwnPopup();
+            say("call: event %u -> state %u asked under our popup (screen %d), popup closed",
+                rhmi::kEvHoldCarPlay, rhmi::kCarPlayState, screen_);
+            call_step_ = kCallAskedUnder;
+            break;
+        case kCallAskedUnder:
+            if (waited < 2) {
+                return;
+            }
+            if (ring_attempt_) {
+                ring_refused_ = true;  // do not disturb the answer / decline popup any more
+                say("call: iDrive keeps its call popup: shown instead of CarPlay");
+            } else if (call_tries_ >= kCallReclaims) {
+                say("call: iDrive keeps its call screen: CarPlay picture aside until the call ends");
+            }
+            call_step_ = kCallIdle;
+            break;
+    }
+    call_step_at_ = now;
 }
 
 void HoldMachine::letPictureBack() {
@@ -483,10 +604,11 @@ void HoldMachine::askWithoutHold(long now) {
 }
 
 void HoldMachine::poll(const ServiceState& service, long now) {
+    now_ = now;
     if (gear_pending_ && now - gear_pending_since_ >= kCameraWaitS) {
         flushGear("camera focus wait timed out");
     }
-    if (in_call_ || cameraWins()) {
+    if ((in_call_ && call_step_ != kCallOwnPopup) || cameraWins()) {
         dropOwnPopup();
     }
     const bool overlay = service.onScreen();
@@ -498,14 +620,11 @@ void HoldMachine::poll(const ServiceState& service, long now) {
         // iDrive is back on our blank state: an earlier departure was transient, not a hard key.
         left_seen_ = 0;
     }
-    // During a native Bluetooth call CarPlay stays on screen (matching EntryNav2-Android-Auto);
-    // `call 1` sets phone_to_idrive=true in the daemon so controller/touch presses aren't
-    // forwarded to the iPhone while answering/ending the call.
-    updatePopupPeek(!rose && !fell && overlay && holding_ && blank &&
-                        !cp_focused_ && !in_call_ &&
-                        !cameraWins() && !under_popup_ && !popup_open_,
-                    overlay,
-                    now);
+    // During a call the picture only stays while our blank state has the controller: otherwise a
+    // press meant for CarPlay would end the call.
+    const bool covered = !rose && !fell && steppingAside(overlay);
+    stepCall(covered, now);
+    updatePopupPeek(covered && !ringStaysInCarPlay(), overlay, now);
     if (rose) {
         waiting_ = false;
         if (unheld_) {
@@ -532,6 +651,11 @@ void HoldMachine::poll(const ServiceState& service, long now) {
         if (blank && !cp_focused_ && !cameraWins()) {
             io_.triggerEvent(rhmi::kEvOpenMenu);
             say("hold: OPTION: event %u -> CarPlay menu", rhmi::kEvOpenMenu);
+        } else if (blank && !cameraWins() && !service.is("connected")) {
+            // The phone's session dropped, the driver did not leave: wait in our menu.
+            io_.triggerEvent(rhmi::kEvOpenMenu);
+            say("hold: CarPlay session lost (%s): event %u -> CarPlay menu", service.state,
+                rhmi::kEvOpenMenu);
         } else if (blank && !hide_sent_ && !cameraWins()) {
             io_.triggerEvent(rhmi::kEvGoHome);
             say("hold: CarPlay stepped aside: event %u -> iDrive main menu", rhmi::kEvGoHome);
@@ -565,8 +689,20 @@ void HoldMachine::poll(const ServiceState& service, long now) {
         bringIdrive(service, now);
         return;
     }
-    if (blank) {
+    if (covered && callUp()) {
+        return;
+    }
+    if (blank && call_end_ != 0) {
+        const bool unfocused = overlay && holding_ && !cp_focused_ && !cameraWins() && !in_call_ &&
+                               screen_ != kIncomingCallScreen && now - call_end_ < kCallEndS;
+        if (unfocused && now - call_end_ < 2) {
+            return;
+        }
         call_end_ = 0;
+        if (unfocused) {
+            fireHold("call ended, blank state without the focus", now);
+            return;
+        }
     }
     if (overlay && holding_ && blank && !cp_focused_ && !in_call_) {
         if (under_popup_) {
@@ -596,6 +732,17 @@ void HoldMachine::poll(const ServiceState& service, long now) {
     }
     if (overlay) {
         hold_shown_at_ = 0;
+    }
+    // iDrive can bring our blank state back from its history when there is no CarPlay to show.
+    const bool empty = !overlay && !holding_ && blank && !in_call_ && !cameraWins() &&
+                       (screen_ == kScreenUnknown || screen_ >= kOurScreensFrom);
+    if (!empty) {
+        empty_polls_ = 0;
+    } else if (++empty_polls_ >= 3) {
+        empty_polls_ = 0;
+        io_.triggerEvent(rhmi::kEvOpenMenu);
+        say("hold: blank state without CarPlay: event %u -> menu", rhmi::kEvOpenMenu);
+        return;
     }
     if (!overlay || !holding_ || blank) {
         return;

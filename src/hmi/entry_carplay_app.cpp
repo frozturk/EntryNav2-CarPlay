@@ -389,6 +389,7 @@ void narrowU16(const BmwBasicStringU16& value, char* text, size_t cap) {
     }
 }
 
+/// Reading moves on in the parcel: call this once per parcel, a second read gives false.
 bool parcelBool(const BmwParcelStorage& parcel) {
     bool b = false;
     if (g_fw.parcel_read_bool != NULL) {
@@ -2222,10 +2223,11 @@ bool onMenuFocus(void*, const BmwParcelStorage& p) {
 
 bool onHelpFocus(void*, const BmwParcelStorage& p) {
     try {
+        const bool focused = parcelBool(p);
 #if CARPLAY_START_ON_OPEN
-        notePageFocus(parcelBool(p));
+        notePageFocus(focused);
 #endif
-        g_hold.menuFocus(rhmi::kHelpState, parcelBool(p), monoSeconds(),
+        g_hold.menuFocus(rhmi::kHelpState, focused, monoSeconds(),
                          static_cast<long>(monotonicMillis()));
         return true;
     } catch (...) {
@@ -2236,10 +2238,11 @@ bool onHelpFocus(void*, const BmwParcelStorage& p) {
 
 bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
     try {
+        const bool focused = parcelBool(p);
 #if CARPLAY_START_ON_OPEN
-        notePageFocus(parcelBool(p));
+        notePageFocus(focused);
 #endif
-        g_hold.carPlayFocus(parcelBool(p));
+        g_hold.carPlayFocus(focused);
         return true;
     } catch (...) {
         appLog("onCarPlayFocus: caught unexpected exception");

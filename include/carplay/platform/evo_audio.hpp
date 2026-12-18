@@ -238,6 +238,12 @@ public:
     /// sound starts again after a pause, or on onRouteBack().
     void onRouteTaken(uint16_t route);
     void onRouteBack(uint16_t route);
+    /// The car paused `route` without taking it away: for a call it opens its own telephone
+    /// connection and everything on the main source is silent, also when the iPhone sends the call
+    /// to CarPlay. The call then goes over the alt route (prompts) until it ends; when the car
+    /// refuses that one, it stays on the main route as before.
+    void onRoutePaused(uint16_t route);
+    void onRouteResumed(uint16_t route);
 
     /// Starts the playback worker thread. If no AlsaApi was injected, loads libasound.so.2.
     /// Returns false if libasound symbols are unavailable or thread creation fails.

@@ -50,6 +50,7 @@ enum StreamRole {
 
 const int64_t kTakenPauseMs = 1500;
 const uint32_t kTelephonyRouteHoldMs = 1500U;
+const int64_t kCallAltOpenMs = 3000;  // then the call goes back to the main source
 
 StreamRole classifyStreamRole(const AudioStreamId& id) {
     if (id.type == audio::kStreamTypeAltAudio) {
@@ -509,6 +510,8 @@ struct EvoAudioSink::Impl {
         unsigned route_retries;
         bool taken;                 // kTaken, or parked while taken
         int64_t last_loud_ms;       // kTaken: when the phone last sent sound
+        bool on_alt;                // telephony moved to the alt route, the main one is paused
+        bool alt_refused;           // telephony: the alt route did not work, not tried again
 
         // Per-stream ducking ramp state (accessed only by the worker thread after creation).
         int32_t duck_gain_cur_q15;
@@ -546,6 +549,8 @@ struct EvoAudioSink::Impl {
               route_retries(0U),
               taken(false),
               last_loud_ms(0),
+              on_alt(false),
+              alt_refused(false),
               duck_gain_cur_q15(initial_gain_q15),
               ramp_start_q15(initial_gain_q15),
               ramp_target_q15(initial_gain_q15),
@@ -587,6 +592,7 @@ struct EvoAudioSink::Impl {
     uint16_t media_route;
     uint16_t alt_route;
     bool telephony_on_media_route;
+    bool media_route_paused;         // connected but silent: the car's telephone is in front
     bool media_used_route;           // since the media route was asked for, music played on it
     int64_t route_release_at_ms[2];  // per kRoleMedia / kRoleAlt, 0 = none scheduled
     bool release_all_routes;         // stopAll(): give back every route after the closes
@@ -603,6 +609,7 @@ struct EvoAudioSink::Impl {
           media_route(0U),
           alt_route(0U),
           telephony_on_media_route(false),
+          media_route_paused(false),
           media_used_route(false),
           release_all_routes(false) {
         route_release_at_ms[0] = 0;
@@ -622,10 +629,52 @@ struct EvoAudioSink::Impl {
         return 0U;
     }
 
+    /// The role whose route and PCM the stream uses now.
+    static StreamRole outputRole(const StreamEntry* e) { return e->on_alt ? kRoleAlt : e->role; }
+
+    bool telephonyCanUseAltLocked() const {
+        return routes != NULL && telephony_on_media_route && alt_route != 0U &&
+               config.alt_device != config.telephony_device;
+    }
+
+    /// A call on the alt PCM: a prompt must not cut it off.
+    bool callOnAltLocked() const {
+        for (size_t i = 0; i < active_streams.size(); ++i) {
+            const StreamEntry* e = active_streams[i];
+            if (!e->closing && e->on_alt && e->state != kFailed && e->state != kParked) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void moveTelephonyLocked(StreamEntry* e, bool to_alt) {
+        const std::string old_dev = e->device_name;
+        if (e->pcm != NULL) {
+            pending_close_pcms.push_back(e->pcm);
+            e->pcm = NULL;
+        }
+        e->on_alt = to_alt;
+        e->alt_refused = e->alt_refused || !to_alt;
+        e->device_name = to_alt ? config.alt_device : config.telephony_device;
+        const unsigned int ch = to_alt ? config.alt_channels : config.telephony_channels;
+        e->target_channels = ch > 0U ? ch : e->src_channels;
+        e->state = kParked;  // not an owner while the others are sorted out
+        parkDeviceOwnersLocked(e->device_name);
+        reopenTakenLocked(e);
+        if (to_alt) {
+            e->route_deadline_ms = monotonicMillis() + kCallAltOpenMs;
+        }
+        promoteParkedOwnerLocked(old_dev);
+        CARPLAY_LOG_INFO(kTag, "audio route: call sound now on ALSA %s (%s)", e->device_name.c_str(),
+                         to_alt ? "the car paused the main source" : "the other source did not work");
+    }
+
     bool roleLiveLocked(StreamRole role) const {
         for (size_t i = 0; i < active_streams.size(); ++i) {
             const StreamEntry* e = active_streams[i];
-            if (!e->closing && e->role == role && e->state != kFailed && !e->taken) {
+            if (!e->closing && (e->role == role || outputRole(e) == role) &&
+                e->state != kFailed && !e->taken) {
                 return true;
             }
         }
@@ -678,6 +727,9 @@ struct EvoAudioSink::Impl {
                              static_cast<unsigned>(list[i]), why);
             routes->release(list[i]);
             ScopedSyncLock lock(sync);
+            if (list[i] == media_route) {
+                media_route_paused = false;
+            }
             stats.route_releases += 1U;
         }
     }
@@ -871,9 +923,16 @@ struct EvoAudioSink::Impl {
             }
         }
         const StreamRole role = classifyStreamRole(id);
-        const std::string dev = selectAlsaDevice(id, config);
-        parkDeviceOwnersLocked(dev);
-        const unsigned int dst_ch = selectAlsaChannels(id, format, config);
+        const bool on_alt =
+            role == kRoleTelephony && media_route_paused && telephonyCanUseAltLocked();
+        const bool behind_call = role == kRoleAlt && callOnAltLocked();
+        const std::string dev = on_alt ? config.alt_device : selectAlsaDevice(id, config);
+        if (!behind_call) {
+            parkDeviceOwnersLocked(dev);
+        }
+        const unsigned int dst_ch = on_alt && config.alt_channels > 0U
+                                        ? config.alt_channels
+                                        : selectAlsaChannels(id, format, config);
         uint64_t cap_frames =
             (static_cast<uint64_t>(format.sample_rate) * config.max_queue_ms) / 1000ULL;
         if (cap_frames == 0) {
@@ -895,6 +954,14 @@ struct EvoAudioSink::Impl {
         StreamEntry* entry = new StreamEntry(id, format, role, dev, format.channels, dst_ch,
                                              format.sample_rate, ring_samples, prebuf_samples,
                                              next_start_seq, init_gain);
+        if (on_alt) {
+            entry->on_alt = true;
+            entry->route_deadline_ms = monotonicMillis() + kCallAltOpenMs;
+            CARPLAY_LOG_INFO(kTag, "audio route: call sound on ALSA %s (the car paused the main "
+                             "source)", dev.c_str());
+        } else if (behind_call) {
+            entry->state = kParked;
+        }
         active_streams.push_back(entry);
         return entry;
     }
@@ -1099,11 +1166,11 @@ struct EvoAudioSink::Impl {
                             (e->retry_at_ms == 0 || e->retry_at_ms <= now)) {
                             e->state = kOpening;
                             to_open = e;
-                            open_role = e->role;
+                            open_role = outputRole(e);
                             open_dev = e->device_name;
                             open_ch = e->target_channels;
                             open_rate = e->target_rate;
-                            if (routeForRole(e->role) != 0U && e->route_deadline_ms == 0) {
+                            if (routeForRole(open_role) != 0U && e->route_deadline_ms == 0) {
                                 e->route_deadline_ms =
                                     now + static_cast<int64_t>(config.route_open_retry_ms);
                             }
@@ -1283,6 +1350,9 @@ struct EvoAudioSink::Impl {
                                          static_cast<unsigned>(route),
                                          audioRouteStateName(route_state));
                     }
+                } else if ((err < 0 || pcm == NULL) && to_open->on_alt) {
+                    stats.open_failures += 1;
+                    moveTelephonyLocked(to_open, false);
                 } else if (err < 0 || pcm == NULL) {
                     CARPLAY_LOG_ERROR(kTag, "cannot open ALSA playback %s (%u Hz, %u ch): %s",
                                       open_dev.c_str(), open_rate, open_ch, api.snd_strerror(err));
@@ -1417,10 +1487,17 @@ void EvoAudioSink::setTelephonyOnMediaRoute(bool on) {
 
 void EvoAudioSink::onRouteTaken(uint16_t route) {
     ScopedSyncLock lock(impl_->sync);
+    if (route != 0U && route == impl_->media_route) {
+        impl_->media_route_paused = false;
+    }
     for (size_t i = 0; i < impl_->active_streams.size(); ++i) {
         Impl::StreamEntry* e = impl_->active_streams[i];
         if (route == 0U || e->closing || e->state == Impl::kFailed ||
-            impl_->routeForRole(e->role) != route) {
+            impl_->routeForRole(Impl::outputRole(e)) != route) {
+            continue;
+        }
+        if (e->on_alt) {
+            impl_->moveTelephonyLocked(e, false);
             continue;
         }
         e->taken = true;
@@ -1442,7 +1519,8 @@ void EvoAudioSink::onRouteBack(uint16_t route) {
     ScopedSyncLock lock(impl_->sync);
     for (size_t i = 0; i < impl_->active_streams.size(); ++i) {
         Impl::StreamEntry* e = impl_->active_streams[i];
-        if (e->closing || !e->taken || impl_->routeForRole(e->role) != route) {
+        if (e->closing || !e->taken ||
+            impl_->routeForRole(Impl::outputRole(e)) != route) {
             continue;
         }
         if (e->state == Impl::kTaken) {
@@ -1451,6 +1529,37 @@ void EvoAudioSink::onRouteBack(uint16_t route) {
         e->taken = false;
     }
     impl_->sync.signal();
+}
+
+void EvoAudioSink::onRoutePaused(uint16_t route) {
+    ScopedSyncLock lock(impl_->sync);
+    CARPLAY_LOG_INFO(kTag, "audio route: the car paused vMOST route 0x%x",
+                     static_cast<unsigned>(route));
+    if (route == 0U || route != impl_->media_route) {
+        return;
+    }
+    impl_->media_route_paused = true;
+    if (!impl_->telephonyCanUseAltLocked()) {
+        return;
+    }
+    for (size_t i = 0; i < impl_->active_streams.size(); ++i) {
+        Impl::StreamEntry* e = impl_->active_streams[i];
+        if (!e->closing && e->role == kRoleTelephony && !e->on_alt && !e->alt_refused &&
+            e->state != Impl::kFailed && e->state != Impl::kParked) {
+            impl_->moveTelephonyLocked(e, true);
+            impl_->sync.signal();
+            break;  // one stream at a time owns the main PCM
+        }
+    }
+}
+
+void EvoAudioSink::onRouteResumed(uint16_t route) {
+    ScopedSyncLock lock(impl_->sync);
+    CARPLAY_LOG_INFO(kTag, "audio route: the car resumed vMOST route 0x%x",
+                     static_cast<unsigned>(route));
+    if (route != 0U && route == impl_->media_route) {
+        impl_->media_route_paused = false;  // a call on the alt route ends there
+    }
 }
 
 void EvoAudioSink::setAlsaApi(const AlsaApi& api) {
@@ -1514,6 +1623,13 @@ void EvoAudioSink::onAudioPcm(const AudioStreamId& id,
     }
     if (e->state == Impl::kFailed) {
         return;
+    }
+    if (e->on_alt && e->state == Impl::kOpen) {
+        // The PCM opens before the car has answered; without its route nobody hears it.
+        const AudioRouteState st = impl_->routes->state(impl_->alt_route);
+        if (st == kRouteRefused || st == kRouteFailed) {
+            impl_->moveTelephonyLocked(e, false);
+        }
     }
     if (e->state == Impl::kTaken) {
         // The driver chose another source. Only sound after a pause means "play CarPlay again".

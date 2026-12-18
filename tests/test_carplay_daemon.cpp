@@ -488,6 +488,12 @@ TEST_CASE(testPeekTimingAndMediaDoublePress) {
     p = peek.turn(25000U, true);
     CHECK(p.shown);
 
+    // The splash is drawn over CarPlay's layer, so it goes when the picture steps aside.
+    CHECK(plat::splashAllowed(true, true, true));
+    CHECK(!plat::splashAllowed(true, false, true));
+    CHECK(!plat::splashAllowed(false, true, true));
+    CHECK(plat::splashAllowed(true, false, false));  // no video yet: it is what holds the screen
+
     // Hard key cancels active peek immediately
     CHECK(peek.driveMode(30000U));
     p = peek.turn(30500U, true);
@@ -717,51 +723,272 @@ TEST_CASE(testHoldMachineAndCdsParsers) {
     }
 }
 
-// Issue #12: iDrive's incoming call popup has the focus, so the controller drives it. While CarPlay's
-// During a native Bluetooth call (ringing on screen 510 or active on screen 508),
-// CarPlay stays on screen (matching EntryNav2-Android-Auto) while `call 1` keeps
-// controller/touch input from forwarding to the iPhone.
-TEST_CASE(holdMachineStaysOnScreenDuringNativeCall) {
+// A native Bluetooth call. iDrive raises its call screens (510 ringing, 508 "Active calls") over our
+// blank state and takes the controller, so a press meant for CarPlay would hang up (issue #24).
+struct CallRig {
     MockHoldIo io;
-    plat::HoldMachine hold(io);
-    io.service = plat::ServiceState("connected", 3003, 1);
-    hold.gearChanged(0, 100L);
-    hold.tellService(io.service);
-    hold.showAndHold("start", 100L);
-    hold.screenChanged(50002);
-    hold.carPlayVisible(true, 101L);
-    hold.carPlayFocus(true);
-    hold.poll(io.service, 101L);
-    io.clearOutputs();
+    plat::HoldMachine hold;
 
-    // Ringing: CarPlay stays on top instead of flickering to iDrive's popup.
-    hold.callChanged(true, 102L);
-    hold.screenChanged(plat::kIncomingCallScreen);
-    hold.carPlayFocus(false);
-    hold.poll(io.service, 102L);
-    CHECK(io.sent.empty());
-    CHECK(hold.pictureOnTop(io.service));
-    hold.poll(io.service, 103L);
-    CHECK(io.sent.empty());
-    CHECK(io.events.empty());
+    CallRig() : io(), hold(io) {
+        io.service = plat::ServiceState("connected", 3003, 1);
+        hold.gearChanged(0, 100L);
+        hold.tellService(io.service);
+        hold.showAndHold("start", 100L);
+        hold.carPlayVisible(true, 101L);
+        hold.carPlayFocus(true);
+        hold.screenChanged(50004);
+        hold.poll(io.service, 101L);
+        io.clearOutputs();
+    }
+    void poll(long now) { hold.poll(io.service, now); }
+    void callScreen(int screen) {
+        hold.screenChanged(screen);
+        hold.carPlayFocus(false);
+    }
+    size_t count(const char* msg) const {
+        size_t n = 0U;
+        for (size_t i = 0; i < io.sent.size(); ++i) {
+            n += io.sent[i] == msg ? 1U : 0U;
+        }
+        return n;
+    }
+    size_t holdsAsked() const {
+        size_t n = 0U;
+        for (size_t i = 0; i < io.events.size(); ++i) {
+            n += io.events[i] == plat::rhmi::kEvHoldCarPlay ? 1U : 0U;
+        }
+        return n;
+    }
+};
 
-    // Answered: iDrive moves to "Active calls" (508), CarPlay still stays on top.
-    hold.screenChanged(50002);
-    hold.screenChanged(508);
-    hold.poll(io.service, 104L);
-    CHECK(io.sent.empty());
-    CHECK(hold.pictureOnTop(io.service));
-    hold.poll(io.service, 105L);
-    CHECK(io.sent.empty());
-    CHECK(io.events.empty());
+TEST_CASE(ringingStaysInCarPlay) {
+    for (int order = 0; order < 2; ++order) {  // iDrive's popup can come before the call status
+        CallRig r;
+        if (order == 0) {
+            r.hold.callChanged(true, 102L);
+        }
+        r.callScreen(plat::kIncomingCallScreen);
+        r.hold.callChanged(true, 102L);
+        // The controller is asked back at once and iDrive's answer / decline is never shown.
+        CHECK_EQ(1U, r.holdsAsked());
+        CHECK(r.hold.pictureOnTop(r.io.service));
+        r.hold.carPlayFocus(true);
+        for (long t = 102L; t < 110L; ++t) {
+            r.poll(t);
+        }
+        CHECK_EQ(0U, r.count("popup 1"));
+        CHECK_EQ(1U, r.holdsAsked());
+        CHECK(r.hold.pictureOnTop(r.io.service));
+    }
+}
 
-    // Call ends and focus returns: no popup 1/0 churn happened.
-    hold.callChanged(false, 107L);
-    hold.screenChanged(50002);
-    hold.carPlayFocus(true);
-    hold.poll(io.service, 107L);
-    CHECK(io.sent.empty());
-    CHECK(hold.pictureOnTop(io.service));
+TEST_CASE(ringingShowsTheCarsPopupOnlyWhenRefused) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.callScreen(plat::kIncomingCallScreen);
+    for (long t = 102L; t < 125L; ++t) {
+        r.poll(t);
+        const bool own = !r.io.popups.empty() && r.io.popups.back();
+        r.hold.screenChanged(own ? 50006 : plat::kIncomingCallScreen);
+    }
+    CHECK_EQ(1U, r.count("popup 1"));
+    CHECK(!r.hold.pictureOnTop(r.io.service));
+    // Asked directly and once under our popup, then the answer / decline buttons are left alone.
+    CHECK_EQ(2U, r.holdsAsked());
+    REQUIRE(r.io.popups.size() == 2U);
+    CHECK(!r.io.popups[1]);
+    r.hold.callChanged(false, 125L);
+    r.hold.carPlayFocus(true);
+    r.poll(125L);
+    CHECK_EQ(1U, r.count("popup 0"));
+    CHECK(r.hold.pictureOnTop(r.io.service));
+    // The next call is tried again.
+    r.io.clearOutputs();
+    r.hold.callChanged(true, 200L);
+    r.callScreen(plat::kIncomingCallScreen);
+    CHECK_EQ(1U, r.holdsAsked());
+    CHECK(r.hold.pictureOnTop(r.io.service));
+}
+
+TEST_CASE(activeCallTakesTheControllerBack) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.callScreen(plat::kActiveCallsScreen);
+    // At once, not at the next poll: the driver may press the controller right away.
+    CHECK_EQ(1U, r.holdsAsked());
+    CHECK(!r.hold.pictureOnTop(r.io.service));
+    // iDrive gives the focus to our blank state: only now does the picture return.
+    r.hold.carPlayFocus(true);
+    CHECK_EQ(1U, r.count("popup 0"));
+    CHECK(r.hold.pictureOnTop(r.io.service));
+    CHECK(r.io.popups.empty());
+}
+
+TEST_CASE(activeCallFocusAndScreenInEitherOrder) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.hold.carPlayFocus(false);
+    r.hold.screenChanged(plat::kActiveCallsScreen);
+    CHECK_EQ(1U, r.count("popup 1"));
+    CHECK(!r.hold.pictureOnTop(r.io.service));
+}
+
+TEST_CASE(activeCallAsksUnderOurPopupThenStaysAside) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.callScreen(plat::kActiveCallsScreen);
+    bool under_popup = false;
+    for (long t = 102L; t < 400L; ++t) {
+        r.poll(t);
+        CHECK(!r.hold.pictureOnTop(r.io.service));  // never over a call screen with the focus
+        if (!r.io.popups.empty() && r.io.popups.back()) {
+            r.hold.screenChanged(50006);  // our own popup
+        } else {
+            r.hold.screenChanged(plat::kActiveCallsScreen);
+        }
+        under_popup = under_popup || (!r.io.popups.empty() && r.io.popups.back());
+    }
+    CHECK(under_popup);
+    REQUIRE(!r.io.popups.empty());
+    CHECK(!r.io.popups.back());
+    // Bounded: iDrive is not pestered for the whole call.
+    CHECK_EQ(static_cast<size_t>(2 * plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    // The service shows CarPlay again after 120 s unless it is told again.
+    CHECK(r.count("popup 1") >= 3U);
+    CHECK_EQ(0U, r.count("popup 0"));
+    // The next call starts afresh.
+    r.hold.callChanged(false, 400L);
+    r.hold.carPlayFocus(true);
+    r.poll(400L);
+    CHECK(r.hold.pictureOnTop(r.io.service));
+    r.io.clearOutputs();
+    r.hold.callChanged(true, 500L);
+    r.callScreen(plat::kActiveCallsScreen);
+    r.poll(500L);
+    CHECK_EQ(1U, r.holdsAsked());
+}
+
+TEST_CASE(answeredOnTheWheelDuringTheAttempt) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.callScreen(plat::kIncomingCallScreen);
+    CHECK(r.hold.pictureOnTop(r.io.service));
+    r.hold.screenChanged(plat::kActiveCallsScreen);  // now a press would end the call
+    CHECK(!r.hold.pictureOnTop(r.io.service));
+    r.hold.carPlayFocus(true);
+    CHECK(r.hold.pictureOnTop(r.io.service));
+}
+
+TEST_CASE(cameraWinsOverTheCallAttempt) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.callScreen(plat::kActiveCallsScreen);
+    r.poll(102L);
+    r.poll(103L);
+    REQUIRE(!r.io.popups.empty());
+    CHECK(r.hold.gearChanged(plat::kReverseGear, 103L));
+    r.poll(104L);
+    CHECK(!r.io.popups.back());
+    const size_t asked = r.holdsAsked();
+    r.poll(105L);
+    r.poll(106L);
+    CHECK_EQ(asked, r.holdsAsked());
+}
+
+TEST_CASE(otherPopupDuringACallIsLeftAlone) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.poll(102L);
+    r.hold.screenChanged(777);  // e.g. a Check Control message
+    r.hold.carPlayFocus(false);
+    for (long t = 103L; t < 110L; ++t) {
+        r.poll(t);
+    }
+    CHECK(!r.hold.pictureOnTop(r.io.service));
+    CHECK(r.io.events.empty());
+    CHECK(r.io.popups.empty());
+}
+
+TEST_CASE(popupPastItsLimitIsNotShownOverInACall) {
+    CallRig r;
+    r.hold.screenChanged(777);
+    r.hold.carPlayFocus(false);
+    for (long t = 102L; t < 240L; ++t) {
+        r.poll(t);
+    }
+    CHECK(r.hold.pictureOnTop(r.io.service));  // outside a call the picture returns
+    r.hold.callChanged(true, 240L);
+    r.hold.screenChanged(plat::kActiveCallsScreen);
+    r.poll(240L);
+    CHECK(!r.hold.pictureOnTop(r.io.service));
+}
+
+TEST_CASE(blankStateUnfocusedAfterTheCallIsTakenBack) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.callScreen(plat::kIncomingCallScreen);
+    r.poll(102L);
+    r.hold.callChanged(false, 110L);
+    r.hold.screenChanged(50004);
+    r.io.clearOutputs();
+    r.poll(110L);
+    r.poll(112L);
+    r.poll(113L);
+    CHECK_EQ(1U, r.holdsAsked());
+}
+
+TEST_CASE(lostSessionGoesToOurMenuNotHome) {
+    CallRig r;
+    r.io.service = plat::ServiceState("connecting", 3003, 0);
+    r.poll(102L);
+    REQUIRE(r.io.events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvOpenMenu, r.io.events[0]);
+    // The phone is back: CarPlay returns from our menu.
+    r.hold.carPlayFocus(false);
+    r.hold.carPlayVisible(false, 102L);
+    r.hold.menuFocus(plat::rhmi::kMenuState, true, 102L, 102000L);
+    r.io.service = plat::ServiceState("connected", 3003, 1);
+    r.poll(104L);
+    CHECK_EQ(1U, r.holdsAsked());
+
+    // Leaving on purpose (CarPlay's own BMW icon) still ends on the iDrive main menu.
+    CallRig q;
+    q.io.service.overlay = 0;
+    q.poll(102L);
+    REQUIRE(q.io.events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvGoHome, q.io.events[0]);
+}
+
+TEST_CASE(emptyPageWithoutCarPlayIsLeft) {
+    CallRig r;
+    r.io.service = plat::ServiceState("connecting", 3003, 0);
+    r.poll(102L);
+    r.hold.carPlayVisible(false, 102L);
+    r.poll(103L);
+    r.io.clearOutputs();
+    // iDrive's history brings the empty state back while the phone is away.
+    r.hold.carPlayVisible(true, 110L);
+    r.hold.carPlayFocus(true);
+    r.poll(110L);
+    CHECK(r.io.events.empty());
+    r.poll(111L);
+    r.poll(112L);
+    REQUIRE(r.io.events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvOpenMenu, r.io.events[0]);
+
+    // An iDrive screen over it, a call or the camera is never interrupted.
+    for (int i = 0; i < 3; ++i) {
+        r.hold.carPlayVisible(true, 120L);
+        r.io.clearOutputs();
+        if (i == 0) r.hold.screenChanged(3);
+        if (i == 1) r.hold.callChanged(true, 120L);
+        if (i == 2) r.hold.gearChanged(2);
+        for (long t = 120L; t < 130L; ++t) {
+            r.poll(t);
+        }
+        CHECK(r.io.events.empty());
+        if (i == 1) r.hold.callChanged(false, 130L);
+    }
 }
 
 TEST_CASE(evoSplashIntegrityAndRender) {
@@ -868,8 +1095,10 @@ void mockParcelCtorBool(plat::BmwParcelStorage* self, bool value) {
     self->storage[0] = value ? 1U : 0U;
 }
 void mockParcelDtor(plat::BmwParcelStorage*) {}
+/// Like the car's: reading moves on, a second read of the same parcel gives false.
 void mockParcelReadBool(const plat::BmwParcelStorage* self, bool& out) {
     out = (self->storage[0] != 0U);
+    const_cast<plat::BmwParcelStorage*>(self)->storage[0] = 0U;
 }
 void mockBstrCtor(plat::BmwBasicStringChar* self, const char* s) {
     self->data = const_cast<char*>(s);
@@ -2849,6 +3078,16 @@ TEST_CASE(startWhenOpeningMenu) {
     void* status_run = mock_env.posted_runnables[1];
     const unsigned menu = plat::rhmi::kMenuState;
     const unsigned help = plat::rhmi::kHelpState;
+
+    // A focus parcel can be read once only; with START_ON_OPEN=1 both readers must see the value.
+    const unsigned own_pages[2] = {help, plat::rhmi::kCarPlayState};
+    const char* const focus_lines[2] = {"menu state 12 focus -> 1", "hold: state 13 focus -> 1"};
+    for (int i = 0; i < 2; ++i) {
+        setFocus(mock_env, own_pages[i], true);
+        CHECK(readTextFile(app_log).find(focus_lines[i]) != std::string::npos);
+        setFocus(mock_env, own_pages[i], false);
+    }
+    sleepMs(1100);  // past "back from our own page"
 
 #if CARPLAY_START_ON_OPEN
     // Opening the menu starts CarPlay, once.

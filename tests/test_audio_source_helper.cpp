@@ -146,6 +146,11 @@ struct Car {
         queueLocked(0x24U, 0x70U, 0x101U, 2U, "02");
         queueLocked(0x24U, 0x70U, 0x103U, 2U, "0202");
     }
+    /// A call: CarPlay stays connected but is not heard.
+    void pauseCarPlay(bool on) {
+        plat::LockGuard lock(mu);
+        queueLocked(0x24U, 0x70U, 0x103U, 2U, on ? "0201" : "0202");
+    }
     std::string askedText() {
         plat::LockGuard lock(mu);
         std::string s;
@@ -274,13 +279,13 @@ struct Rig {
         finish();
         g_car = NULL;
     }
-    bool waitEvent(bool taken, int timeout_ms) {
+    bool waitEvent(plat::AudioRouteEvent::Kind kind, int timeout_ms) {
         const int64_t end = plat::monotonicMillis() + timeout_ms;
         while (plat::monotonicMillis() < end) {
             std::vector<plat::AudioRouteEvent> ev;
             runner->poll(ev);
             for (size_t i = 0; i < ev.size(); ++i) {
-                if (ev[i].taken == taken && ev[i].route == 0x315U) {
+                if (ev[i].kind == kind && ev[i].route == 0x315U) {
                     return true;
                 }
             }
@@ -352,15 +357,29 @@ TEST_CASE(driverPicksRadioAndCarPlayAgain) {
     std::string detail;
     REQUIRE(rig.runner->run(true, 0x315U, detail) == plat::kAudioRouteGranted);
     rig.car.pickRadio();
-    CHECK(rig.waitEvent(true, 4000));
+    CHECK(rig.waitEvent(plat::AudioRouteEvent::kTaken, 4000));
     rig.car.pickCarPlay();
-    CHECK(rig.waitEvent(false, 4000));
+    CHECK(rig.waitEvent(plat::AudioRouteEvent::kBack, 4000));
     rig.car.pickRadio();
-    CHECK(rig.waitEvent(true, 4000));
+    CHECK(rig.waitEvent(plat::AudioRouteEvent::kTaken, 4000));
     // The end leaves the radio alone.
     rig.finish();
     CHECK(rig.car.plays(0x001U));
     CHECK_EQ(std::string("+315"), rig.car.askedText());
+}
+
+TEST_CASE(pauseDuringACallIsReported) {
+    Rig rig;
+    REQUIRE(rig.start());
+    std::string detail;
+    REQUIRE(rig.runner->run(true, 0x315U, detail) == plat::kAudioRouteGranted);
+    // Every call, although the car's lines are the same each time.
+    for (int i = 0; i < 2; ++i) {
+        rig.car.pauseCarPlay(true);
+        CHECK(rig.waitEvent(plat::AudioRouteEvent::kPaused, 4000));
+        rig.car.pauseCarPlay(false);
+        CHECK(rig.waitEvent(plat::AudioRouteEvent::kResumed, 4000));
+    }
 }
 
 TEST_CASE(helperGivesTheSoundBackWhenCarplaydDies) {

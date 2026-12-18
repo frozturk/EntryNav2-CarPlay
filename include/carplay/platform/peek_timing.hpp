@@ -79,6 +79,12 @@ private:
     bool visible_now_;
 };
 
+/// The splash covers CarPlay's whole layer, so it must go when the picture steps aside for an iDrive
+/// screen. Without video it is the splash that keeps CarPlay on screen, so then it stays.
+inline bool splashAllowed(bool on_screen, bool picture_shown, bool video_running) {
+    return on_screen && (picture_shown || !video_running);
+}
+
 /// True when CarPlay is connected in the background and eligible to be recalled by double-MEDIA.
 inline bool mediaRecallAllowed(bool connected,
                                bool on_screen,

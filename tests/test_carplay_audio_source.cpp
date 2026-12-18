@@ -95,6 +95,26 @@ TEST_CASE(allocatesAndGivesBack) {
     CHECK(!src.allocated(2));
 }
 
+TEST_CASE(pausedSourceStaysConnected) {
+    Port p;
+    plat::CarPlayAudioSource src(p);
+    feed(src, 0x24, 0x70, 0x103, 2, "0202");
+    CHECK(src.active(2));
+    CHECK(!src.paused(2));
+    feed(src, 0x24, 0x70, 0x103, 2, "0201");  // as seen in the car when a call starts
+    CHECK(src.active(2));
+    CHECK(src.paused(2));
+    CHECK(!src.paused(4));
+    feed(src, 0x24, 0x70, 0x103, 2, "0202");
+    CHECK(!src.paused(2));
+    feed(src, 0x24, 0x70, 0x103, 2, "0201");
+    feed(src, 0x24, 0x70, 0x103, 2, "0200");
+    CHECK(!src.active(2));
+    CHECK(!src.paused(2));
+    CHECK(!src.paused(0));
+    CHECK(!src.paused(10));
+}
+
 TEST_CASE(promptSourceIsMono) {
     Port p;
     plat::CarPlayAudioSource src(p);

@@ -3111,14 +3111,15 @@ TEST_CASE(evoKnobTiltLeftHeldRepeatAppKeyAndAudioButton) {
     knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, tilt_hold, 7U));
     knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, tilt_rel, 7U));
 
-    // Press + held repeat both fire AppKey(keep=true), while ZBE3 gets exactly ONE tilt-left event.
+    // Press + held repeat both fire AppKey(keep=true); ZBE3 gets one tilt-left and its release.
     REQUIRE(rec.app_keys.size() == 2U);
     CHECK_EQ(static_cast<int>(plat::kCcsKeyLeft), static_cast<int>(rec.app_keys[0]));
     CHECK(rec.app_keeps[0]);
     CHECK_EQ(static_cast<int>(plat::kCcsKeyLeft), static_cast<int>(rec.app_keys[1]));
     CHECK(rec.app_keeps[1]);
-    REQUIRE(rec.zbe3_dirs.size() == 1U);
+    REQUIRE(rec.zbe3_dirs.size() == 2U);
     CHECK_EQ(hid::zbe3::kDirLeft, rec.zbe3_dirs[0]);
+    CHECK_EQ(0, static_cast<int>(rec.zbe3_dirs[1]));
 
     // MENU press fires AppKey(keep=false) to unlink stale appkey synchronously.
     const uint8_t menu_press[7] = {0U, 0U, 4U, 1U, 0U, 0x00U, plat::kCcsBtnMenu};

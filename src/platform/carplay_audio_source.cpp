@@ -65,6 +65,10 @@ bool CarPlayAudioSource::active(unsigned source) const {
     return source >= 1U && source <= kSources && sources_[source - 1U].active;
 }
 
+bool CarPlayAudioSource::paused(unsigned source) const {
+    return source >= 1U && source <= kSources && sources_[source - 1U].paused;
+}
+
 void CarPlayAudioSource::reply(uint16_t to, uint16_t fkt, uint32_t op, const uint8_t* data,
                                size_t len) {
     const bool ok = port_.send(to, kAuxInFblock, kCarPlayAuxInInst, fkt, op, data, len);
@@ -110,6 +114,7 @@ void CarPlayAudioSource::allocate(uint16_t from, uint8_t nr, int64_t now_ms) {
 void CarPlayAudioSource::deallocate(uint16_t from, uint8_t nr, int64_t now_ms) {
     Source& s = sources_[nr - 1U];
     s.active = false;
+    s.paused = false;
     if (s.state != kAllocated) {
         s.state = kFree;
         reply(from, kFktDeAllocate, kOpResult, &nr, 1U);
@@ -151,7 +156,8 @@ void CarPlayAudioSource::onRequest(const VmostMsgView& v, int64_t now_ms) {
         } else if (v.fkt == kFktDeAllocate) {
             deallocate(v.addr, nr, now_ms);
         } else {
-            sources_[nr - 1U].active = v.data[1] != 0U;
+            sources_[nr - 1U].active = v.data[1] != 0U;  // 0 off, 1 pause, 2 on
+            sources_[nr - 1U].paused = v.data[1] == 1U;
             reply(v.addr, v.fkt, kOpResult, v.data, 2U);
         }
         return;

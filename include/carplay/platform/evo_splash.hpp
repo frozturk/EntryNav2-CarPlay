@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Oguz Karcan - EntryNav2-CarPlay
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Embedded startup splash animation over Wayland wl_shm + ivi_application
+// Embedded startup splash screen over Wayland wl_shm + ivi_application
 // (surface 0x7ec00003 on LayerManager layer 0x80000000).
 //
-// All animation graphics, bitmap glyphs, and attribution watermark are compiled
+// All graphics, bitmap glyphs, and attribution watermark are compiled
 // directly into the binary (no external image or archive files) and verified at
 // startup with a keyed BLAKE2b-256 digest.
 
@@ -61,19 +61,18 @@ public:
                                    size_t glyph_len,
                                    uint8_t out_digest[32]);
 
-    /// Renders a single ARGB8888 splash frame (frame_index = 0, 1, ...) into
+    /// Renders the ARGB8888 splash picture into
     /// `pixels` (must hold width * height uint32_t values).
     static void renderFrame(uint32_t* pixels,
                             uint32_t width,
-                            uint32_t height,
-                            uint32_t frame_index);
+                            uint32_t height);
 
     /// Starts the Wayland/ILM splash worker thread. Refuses to start if
     /// verifyIntegrity() fails or geometry is invalid.
     bool start(const EvoSplashConfig& cfg);
     void stop();
 
-    /// Shows the animated splash screen.
+    /// Shows the splash screen.
     void show();
 
     /// Requests hiding the splash screen once `min_show_ms` has elapsed since show().
@@ -106,7 +105,6 @@ private:
     bool want_visible_;
     bool video_ready_;
     uint64_t show_started_ms_;
-    uint32_t frame_index_;
     EvoSplashConfig cfg_;
     int wake_read_fd_;
     int wake_write_fd_;

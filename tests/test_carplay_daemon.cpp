@@ -1003,12 +1003,18 @@ TEST_CASE(evoSplashIntegrityAndRender) {
                                         "notice", glyph, sizeof(glyph), d2);
     CHECK(memcmp(d1, d2, sizeof(d1)) != 0);
 
-    std::vector<uint32_t> frame0(800U * 480U, 0U);
-    std::vector<uint32_t> frame12(800U * 480U, 0U);
-    plat::EvoSplash::renderFrame(&frame0[0], 800U, 480U, 0U);
-    plat::EvoSplash::renderFrame(&frame12[0], 800U, 480U, 12U);
-    CHECK(frame0[0] != 0U);
-    CHECK(memcmp(&frame0[0], &frame12[0], frame0.size() * sizeof(uint32_t)) != 0);
+    std::vector<uint32_t> frame(800U * 480U, 0U);
+    plat::EvoSplash::renderFrame(&frame[0], 800U, 480U);
+    const uint32_t black = 0xff000000U;
+    size_t title = 0U;
+    size_t below = 0U;  // between the subtitle and the credit: no loading bar
+    for (size_t i = 0U; i < frame.size(); ++i) {
+        const size_t y = i / 800U;
+        title += (y < 244U && frame[i] != black) ? 1U : 0U;
+        below += (y >= 280U && y < 420U && frame[i] != black) ? 1U : 0U;
+    }
+    CHECK(title > 0U);
+    CHECK_EQ(0U, below);
 }
 
 // =================================================================================================

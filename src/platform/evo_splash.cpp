@@ -163,43 +163,6 @@ void drawText(uint32_t* pixels,
     }
 }
 
-void fillRoundedRect(uint32_t* pixels,
-                     uint32_t width,
-                     uint32_t height,
-                     int32_t x,
-                     int32_t y,
-                     int32_t w,
-                     int32_t h,
-                     int32_t radius,
-                     uint32_t color) {
-    const int32_t r2 = radius * radius;
-    for (int32_t py = y; py < y + h; ++py) {
-        if (py < 0 || py >= static_cast<int32_t>(height)) {
-            continue;
-        }
-        for (int32_t px = x; px < x + w; ++px) {
-            if (px < 0 || px >= static_cast<int32_t>(width)) {
-                continue;
-            }
-            int32_t dx = 0;
-            int32_t dy = 0;
-            if (px < x + radius) {
-                dx = (x + radius) - px;
-            } else if (px >= x + w - radius) {
-                dx = px - (x + w - radius - 1);
-            }
-            if (py < y + radius) {
-                dy = (y + radius) - py;
-            } else if (py >= y + h - radius) {
-                dy = py - (y + h - radius - 1);
-            }
-            if (dx * dx + dy * dy <= r2) {
-                pixels[static_cast<uint32_t>(py) * width + static_cast<uint32_t>(px)] = color;
-            }
-        }
-    }
-}
-
 }  // namespace
 
 void EvoSplash::computeAssetDigest(const char* title,
@@ -237,8 +200,7 @@ bool EvoSplash::verifyIntegrity() {
 
 void EvoSplash::renderFrame(uint32_t* pixels,
                             uint32_t width,
-                            uint32_t height,
-                            uint32_t frame_index) {
+                            uint32_t height) {
     if (pixels == NULL || width == 0U || height == 0U) {
         return;
     }
@@ -257,21 +219,6 @@ void EvoSplash::renderFrame(uint32_t* pixels,
     drawText(pixels, width, height, kSplashTitle, cx, cy - 52, 8, argb(255U, 245U, 245U, 247U));
     drawText(pixels, width, height, kSplashSubtitle, cx, cy + 16, 3,
              argb(255U, 142U, 142U, 147U));
-
-    // Thin, subtle sweeping loading line below the subtitle.
-    const int32_t bar_w = 180;
-    const int32_t bar_h = 3;
-    const int32_t bar_x = cx - bar_w / 2;
-    const int32_t bar_y = cy + 50;
-    fillRoundedRect(pixels, width, height, bar_x, bar_y, bar_w, bar_h, 1,
-                    argb(255U, 36U, 36U, 38U));
-    const int32_t seg_w = 54;
-    const int32_t travel = bar_w - seg_w;
-    const int32_t pos = static_cast<int32_t>((frame_index * 6U) %
-                                             static_cast<uint32_t>(travel * 2));
-    const int32_t offset = pos <= travel ? pos : (travel * 2 - pos);
-    fillRoundedRect(pixels, width, height, bar_x + offset, bar_y, seg_w, bar_h, 1,
-                    argb(255U, 174U, 174U, 178U));
 
     // Bottom attribution.
     const int32_t h = static_cast<int32_t>(height);
@@ -292,7 +239,6 @@ EvoSplash::EvoSplash()
       want_visible_(false),
       video_ready_(false),
       show_started_ms_(0U),
-      frame_index_(0U),
       wake_read_fd_(-1),
       wake_write_fd_(-1) {}
 EvoSplash::~EvoSplash() {}
@@ -607,7 +553,7 @@ struct EvoSplash::Wayland {
         return true;
     }
 
-    bool present(uint32_t frame_index, bool transparent) {
+    bool present(bool transparent) {
         if (display == NULL || surface == NULL || map == NULL) {
             return false;
         }
@@ -621,7 +567,7 @@ struct EvoSplash::Wayland {
         if (transparent) {
             memset(dst, 0, count * sizeof(uint32_t));
         } else {
-            EvoSplash::renderFrame(dst, w, h, frame_index);
+            EvoSplash::renderFrame(dst, w, h);
         }
         busy[idx] = true;
         marshal(surface, kSurfaceAttach, buffers[idx], 0, 0);
@@ -692,7 +638,6 @@ EvoSplash::EvoSplash()
       want_visible_(false),
       video_ready_(false),
       show_started_ms_(0U),
-      frame_index_(0U),
       wake_read_fd_(-1),
       wake_write_fd_(-1) {}
 
@@ -731,7 +676,6 @@ bool EvoSplash::start(const EvoSplashConfig& cfg) {
     want_visible_ = false;
     video_ready_ = false;
     show_started_ms_ = 0U;
-    frame_index_ = 0U;
     if (!thread_.start(&EvoSplash::threadEntry, this)) {
         ::close(wake_read_fd_);
         ::close(wake_write_fd_);
@@ -845,7 +789,7 @@ void EvoSplash::run() {
     if (!ilm.surfaceAbsent(cfg_.surface_id)) {
         CARPLAY_LOG_WARN("splash", "surface 0x%x already taken: splash disabled", cfg_.surface_id);
     } else if (w.load() && w.open(cfg_.surface_id, cfg_.screen_w, cfg_.screen_h) &&
-               w.present(0U, true)) {
+               w.present(true)) {
         for (int i = 0; i < 20; ++i) {
             {
                 LockGuard lock(mu_);
@@ -882,7 +826,6 @@ void EvoSplash::run() {
 
     while (placed) {
         bool want = false;
-        uint32_t frame = 0U;
         {
             LockGuard lock(mu_);
             if (!running_) {
@@ -895,14 +838,10 @@ void EvoSplash::run() {
                 }
             }
             want = want_visible_;
-            frame = frame_index_;
-            if (want) {
-                ++frame_index_;
-            }
         }
 
         if (want) {
-            if (w.present(frame, false) && !cur_visible) {
+            if (w.present(false) && !cur_visible) {
                 ilm.raiseSurface(cfg_.surface_id, cfg_.layer_id);
                 if (ilm.setSurfaceVisibility(cfg_.surface_id, true)) {
                     cur_visible = true;
@@ -910,7 +849,7 @@ void EvoSplash::run() {
             }
         } else if (cur_visible) {
             ilm.setSurfaceVisibility(cfg_.surface_id, false);
-            w.present(0U, true);
+            w.present(true);
             cur_visible = false;
         }
 

@@ -16,6 +16,7 @@
       <raAction id="29"/>
       <raAction id="33"/>
       <raAction id="49"/>
+      <raAction id="54"/>
       <hmiAction id="25" target="12"/>
     </actions>
     <models>
@@ -40,6 +41,7 @@
       <raBoolModel id="41"/>
       <raBoolModel id="45"/>
       <raBoolModel id="47"/>
+      <raBoolModel id="55"/>
       <textIdModel id="39" textId="17">
         <synonyms/>
       </textIdModel>
@@ -59,6 +61,9 @@
         <synonyms/>
       </textIdModel>
       <textIdModel id="35" textId="15">
+        <synonyms/>
+      </textIdModel>
+      <textIdModel id="56" textId="67">
         <synonyms/>
       </textIdModel>
       <textIdModel id="36" textId="16">
@@ -103,6 +108,7 @@
           <button action="22" id="62" model="32" text="Stop Apple CarPlay"/>
           <separator id="66"/>
           <checkbox action="24" id="64" model="34" text="Start automatically" textModel="35"/>
+          <checkbox action="54" id="76" model="55" text="Start when opening menu" textModel="56"/>
           <checkbox action="26" id="68" model="38" text="USB cable instead of wireless" textModel="39"/>
           <checkbox action="33" id="74" model="45" text="Wireless dongle (experimental)" textModel="46"/>
           <checkbox action="49" id="75" model="47" text="Car speakers (experimental)" textModel="48"/>

@@ -147,6 +147,14 @@ bool g_stable_marked = false;
 bool g_load_lived = false;
 bool g_autostart_lived = false;
 bool g_autostart_done = false;
+
+// "Start when opening menu": see startOnMenuEntry().
+static const int64_t kOwnPageBackMs = 1000;
+bool g_menu_focused = false;
+bool g_menu_stopped = false;   // Stop was pressed and the menu has not been opened anew since
+bool g_menu_covered = false;   // a call or the camera took the focus, not the driver
+bool g_own_page_focused = false;  // Help or the CarPlay page
+int64_t g_own_page_left_ms = -1;
 #ifndef _WIN32
 pthread_mutex_t g_touch_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
@@ -303,6 +311,11 @@ void resetSessionRuntimeState() {
     g_load_lived = false;
     g_autostart_lived = false;
     g_autostart_done = false;
+    g_menu_focused = false;
+    g_menu_stopped = false;
+    g_menu_covered = false;
+    g_own_page_focused = false;
+    g_own_page_left_ms = -1;
     {
         TouchLock lock;
         g_touch.release();
@@ -1060,6 +1073,8 @@ void syncSettingsModels(void* app) {
     }
     g_fw.update_model_bool(app, rhmi::kAutostartModel,
                            pathExists(std::string(g_data_dir) + "/autostart"));
+    g_fw.update_model_bool(app, rhmi::kStartOnOpenModel,
+                           pathExists(dataPath(contract::kStartOnOpenFlagName)));
     g_fw.update_model_bool(app, rhmi::kUsbCableModel,
                            pathExists(std::string(g_data_dir) + "/usb"));
     g_fw.update_model_bool(app, rhmi::kKeepLogsModel,
@@ -1914,6 +1929,7 @@ bool onStopRow(void*, const BmwParcelStorage&) {
             return true;
         }
         g_restart_after_stop = false;
+        g_menu_stopped = true;
         beginDaemonStop("stop");
         return true;
     } catch (...) {
@@ -1955,6 +1971,26 @@ bool onAutostartToggle(void*, const BmwParcelStorage&) {
         return true;
     } catch (...) {
         appLog("onAutostartToggle: caught unexpected exception");
+        return true;
+    }
+}
+
+/// Only stores the choice; it applies the next time the menu is opened.
+bool onStartOnOpenToggle(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) {
+            return true;
+        }
+        const std::string path = dataPath(contract::kStartOnOpenFlagName);
+        if (pathExists(path)) {
+            removeFile(path);
+        } else {
+            writeFileAtomic(path, NULL, 0U);
+        }
+        syncSettingsModels(g_run_app);
+        return true;
+    } catch (...) {
+        appLog("onStartOnOpenToggle: caught unexpected exception");
         return true;
     }
 }
@@ -2122,11 +2158,68 @@ bool onUpdateRow(void*, const BmwParcelStorage&) {
     }
 }
 
+bool menuCoveredByCar() {
+    return callActive() || g_last_gear == kReverseGear || g_last_pdc == kParkAssistOn ||
+           g_last_screen == kIncomingCallScreen;
+}
+
+/// Setting "Start when opening menu". The menu also regains the focus when the driver comes back
+/// from Help or the CarPlay page, or when a call or camera screen closes: after Stop, those must
+/// not start CarPlay again.
+void startOnMenuEntry() {
+    const int64_t now_ms = monotonicMillis();
+    const bool back = g_own_page_focused ||
+                      (g_own_page_left_ms >= 0 && now_ms - g_own_page_left_ms < kOwnPageBackMs);
+    g_own_page_focused = false;
+    g_own_page_left_ms = -1;
+    const bool covered = g_menu_covered || menuCoveredByCar();
+    g_menu_covered = false;
+    if (back || (g_menu_stopped && covered)) {
+        return;
+    }
+    g_menu_stopped = false;
+    if (g_data_dir == NULL || g_data_dir[0] == '\0' ||
+        !pathExists(dataPath(contract::kStartOnOpenFlagName)) ||
+        g_update_flow.blocksCarPlayStart()) {
+        return;
+    }
+    if (g_stop_pending) {
+        g_restart_after_stop = true;  // statusRun() starts it once the old one is gone
+        return;
+    }
+    if (readCurrentServiceState().pid != 0) {
+        return;
+    }
+    // iDrive can reopen the last menu by itself after a reset, so the boot guard applies here too.
+    if (!bootGuardAllowsInDir(g_data_dir, static_cast<long>(time(NULL)))) {
+        appLog("start on open: blocked by the boot guard; use Start Apple CarPlay");
+        return;
+    }
+    g_autostart_at = monoSeconds();
+    g_autostart_lived = false;
+    appLog("start on open: menu opened");
+    launchDaemonProcess();
+}
+
+void notePageFocus(bool focused) {
+    g_own_page_focused = focused;
+    if (!focused) {
+        g_own_page_left_ms = monotonicMillis();
+    }
+}
+
 bool onMenuFocus(void*, const BmwParcelStorage& p) {
     try {
         const bool focused = parcelBool(p);
         if (focused) {
             syncSettingsModels(g_run_app);
+        }
+        const bool was_focused = g_menu_focused;
+        g_menu_focused = focused;
+        if (focused && !was_focused) {
+            startOnMenuEntry();
+        } else if (!focused) {
+            g_menu_covered = menuCoveredByCar();
         }
         g_hold.menuFocus(rhmi::kMenuState, focused, monoSeconds(),
                          static_cast<long>(monotonicMillis()));
@@ -2139,6 +2232,7 @@ bool onMenuFocus(void*, const BmwParcelStorage& p) {
 
 bool onHelpFocus(void*, const BmwParcelStorage& p) {
     try {
+        notePageFocus(parcelBool(p));
         g_hold.menuFocus(rhmi::kHelpState, parcelBool(p), monoSeconds(),
                          static_cast<long>(monotonicMillis()));
         return true;
@@ -2150,6 +2244,7 @@ bool onHelpFocus(void*, const BmwParcelStorage& p) {
 
 bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
     try {
+        notePageFocus(parcelBool(p));
         g_hold.carPlayFocus(parcelBool(p));
         return true;
     } catch (...) {
@@ -2602,6 +2697,9 @@ void statusRun(void*) {
         resetGuardsWhenStableInDir(g_data_dir, g_init_time, up_sec, g_stable_marked);
 
         driveDaemonStop();
+        if (!g_menu_focused && menuCoveredByCar()) {
+            g_menu_covered = true;
+        }
 
         if (g_restart_after_stop && !g_stop_pending && !g_update_flow.blocksCarPlayStart()) {
             const ServiceState d_restart = readCurrentServiceState();
@@ -2723,6 +2821,8 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActEntry, d);
             d.stub = &onAutostartToggle;
             g_fw.add_action_handler(self, rhmi::kActAutostart, d);
+            d.stub = &onStartOnOpenToggle;
+            g_fw.add_action_handler(self, rhmi::kActStartOnOpen, d);
             d.stub = &onUsbCableToggle;
             g_fw.add_action_handler(self, rhmi::kActUsbCable, d);
             d.stub = &onKeepLogsToggle;

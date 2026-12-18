@@ -665,11 +665,36 @@ void I2cMfiAuthProvider::handleIoFailure(const std::string& reason) {
     finishOp(false, std::vector<uint8_t>());
 }
 
+bool I2cMfiAuthProvider::retryBogusProbeRead(uint8_t value) {
+    if ((value != 0x00U && value != 0xffU) || reactor_.now() >= io_deadline_ns_) {
+        return false;
+    }
+    ++stats_.contention_retries;
+    stats_.last_retry_errno = 0;
+    if (op_retries_ == 0U) {
+        CARPLAY_LOG_INFO("mfi-i2c",
+                         "read %s at register %s: no valid answer; retrying every %lld ms for up "
+                         "to %lld ms (/dev/i2c-0 may be in use by DDPServer)",
+                         formatHexByte(value).c_str(), formatHexByte(io_reg_).c_str(),
+                         static_cast<long long>(config_.nack_retry_delay_ms),
+                         static_cast<long long>(config_.io_retry_timeout_ms));
+    }
+    ++op_retries_;
+    op_last_errno_ = 0;
+    op_last_reg_ = io_reg_;
+    reg_sub_ = kSubSelect;  // same phase, so io_deadline_ns_ keeps running
+    scheduleTimer(config_.nack_retry_delay_ms);
+    return true;
+}
+
 void I2cMfiAuthProvider::handlePhaseCompleted(const std::vector<uint8_t>& rx) {
     switch (phase_) {
     case kPhaseProbeDevVer: {
         const uint8_t dev_ver = rx[0];
         if (dev_ver == 0x00U || dev_ver == 0xffU) {
+            if (retryBogusProbeRead(dev_ver)) {
+                return;
+            }
             handleIoFailure("invalid device version " + formatHexByte(dev_ver));
             return;
         }
@@ -686,6 +711,9 @@ void I2cMfiAuthProvider::handlePhaseCompleted(const std::vector<uint8_t>& rx) {
     case kPhaseProbeProtoMajor: {
         const uint8_t major = rx[0];
         if (config_.require_known_protocol_major && major != 2U && major != 3U) {
+            if (retryBogusProbeRead(major)) {
+                return;
+            }
             handleIoFailure("unsupported protocol major version " + formatHexByte(major));
             return;
         }
@@ -882,14 +910,14 @@ void I2cMfiAuthProvider::finishOp(bool ok, const std::vector<uint8_t>& payload) 
                                                                          : "challenge signing";
         if (ok) {
             CARPLAY_LOG_INFO("mfi-i2c",
-                             "%s succeeded after %u NACK/busy retries (last errno %d %s at "
+                             "%s succeeded after %u retries (last errno %d %s at "
                              "register %s) in %lld ms",
                              what, op_retries_, op_last_errno_,
                              op_last_errno_ != 0 ? strerror(op_last_errno_) : "-",
                              formatHexByte(op_last_reg_).c_str(), ms);
         } else {
             CARPLAY_LOG_WARN("mfi-i2c",
-                             "%s failed after %u NACK/busy retries (last errno %d %s at register "
+                             "%s failed after %u retries (last errno %d %s at register "
                              "%s) in %lld ms; with ddp_handoff=0 DDPServer shares /dev/i2c-0",
                              what, op_retries_, op_last_errno_,
                              op_last_errno_ != 0 ? strerror(op_last_errno_) : "-",

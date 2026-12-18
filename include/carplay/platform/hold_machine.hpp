@@ -53,6 +53,7 @@ static const unsigned kActCopyLogs = 28U;
 static const unsigned kActUpdate = 29U;
 static const unsigned kActDongle = 33U;
 static const unsigned kActSpeakers = 49U;
+static const unsigned kActStartOnOpen = 54U;
 
 static const unsigned kEntryTextModel = 3U;
 static const unsigned kEntryImageModel = 4U;
@@ -79,6 +80,7 @@ static const unsigned kCopyLogsModel = 43U;
 static const unsigned kUpdateModel = 44U;
 static const unsigned kDongleModel = 45U;
 static const unsigned kSpeakersModel = 47U;
+static const unsigned kStartOnOpenModel = 55U;
 static const unsigned kStartButton = 61U;
 static const unsigned kStopButton = 62U;
 

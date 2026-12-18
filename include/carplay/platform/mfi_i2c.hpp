@@ -294,6 +294,9 @@ private:
     void startProbeCandidate(size_t index);
     void enterPhase(Phase phase, RegSub sub, uint8_t reg, const uint8_t* tx, size_t tx_len, size_t rx_len);
     void stepAsync();
+    /// A busy bus can answer a probe read with 0x00 or 0xff instead of a NACK. Schedules another
+    /// select + read and returns true while the retry window of this register is open.
+    bool retryBogusProbeRead(uint8_t value);
     void handlePhaseCompleted(const std::vector<uint8_t>& rx);
     void handleIoFailure(const std::string& reason);
     void finishOp(bool ok, const std::vector<uint8_t>& payload);

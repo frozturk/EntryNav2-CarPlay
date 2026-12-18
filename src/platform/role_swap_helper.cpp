@@ -508,8 +508,8 @@ bool findDongle(std::string& node, std::string& sysfs) {
 /// only); with one, it ignored or undid the request.
 void noteControllerState() {
     const std::string mode = readText(DWC3_DEBUG "mode");
-    note("controller state: mode reads '%s', /sys/class/udc/48890000.usb %s", mode.c_str(),
-         access("/sys/class/udc/48890000.usb", F_OK) == 0 ? "exists" : "is missing");
+    note("controller state: mode reads '%s', %s %s", mode.c_str(), kUdcNode,
+         access(kUdcNode, F_OK) == 0 ? "exists" : "is missing");
 }
 
 bool setControllerMode(const char* want) {

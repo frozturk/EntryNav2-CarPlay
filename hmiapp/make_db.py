@@ -107,6 +107,7 @@ TEXTS = {
     64: "Not during a call or in reverse",
     65: "Wireless dongle (experimental)",
     66: "Car speakers (experimental)",
+    67: "Start when opening menu",
 }
 
 # Keep all iDrive language packs consistently in English (every language file in

@@ -58,6 +58,9 @@ public:
     bool open_called;
     uint8_t chip_addr;
     uint8_t dev_ver;
+    int bogus_version_reads;  // this many device version reads return bogus_value instead
+    int bogus_major_reads;
+    uint8_t bogus_value;
     uint8_t fw_ver;
     uint8_t proto_major;
     uint8_t proto_minor;
@@ -98,6 +101,9 @@ public:
           open_called(false),
           chip_addr(plat::mfi_reg::kCandidateAddrPrimary),
           dev_ver(0x03U),
+          bogus_version_reads(0),
+          bogus_major_reads(0),
+          bogus_value(0xffU),
           fw_ver(0x01U),
           proto_major(3U),
           proto_minor(0U),
@@ -249,6 +255,11 @@ public:
         }
 
         if (selected_reg == plat::mfi_reg::kDeviceVersion && rx_len == 1U) {
+            if (bogus_version_reads > 0) {
+                --bogus_version_reads;
+                rx_data[0] = bogus_value;
+                return plat::kI2cOk;
+            }
             rx_data[0] = dev_ver;
             return plat::kI2cOk;
         }
@@ -257,6 +268,11 @@ public:
             return plat::kI2cOk;
         }
         if (selected_reg == plat::mfi_reg::kProtocolMajor && rx_len == 1U) {
+            if (bogus_major_reads > 0) {
+                --bogus_major_reads;
+                rx_data[0] = bogus_value;
+                return plat::kI2cOk;
+            }
             rx_data[0] = proto_major;
             return plat::kI2cOk;
         }
@@ -970,6 +986,53 @@ TEST_CASE(sharedBusEremoteioRetriesAreCountedAndLogged) {
     CHECK(auth_cb2.sign_ok);
     CHECK_EQ(2ULL, provider.stats().contended_ops);
     CHECK_EQ(5ULL, provider.stats().contention_retries);
+}
+
+TEST_CASE(bogusProbeReadsAreRetriedWithinTheWindow) {
+    // Issue #17: with DDPServer on the same bus a probe read returned 0xff and carplayd gave up.
+    const uint8_t values[2] = {0xffU, 0x00U};
+    for (int i = 0; i < 2; ++i) {
+        resetFakeClock();
+        plat::Reactor reactor(&fakeClockNs);
+        REQUIRE(reactor.init());
+        FakeMfiChipBackend chip;
+        chip.bogus_value = values[i];
+        chip.bogus_version_reads = 3;
+        chip.bogus_major_reads = 2;
+        plat::MfiI2cConfig cfg;
+        cfg.enabled = true;
+        cfg.device_path = "/dev/fake-i2c-0";
+        cfg.address7 = 0x10U;
+        cfg.cache_certificate = false;
+        plat::I2cMfiAuthProvider provider(reactor, cfg, &chip);
+        RecordingProbeCallback probe_cb;
+        REQUIRE(provider.start(&probe_cb));
+        driveReactor(reactor, 80, 20);
+        CHECK_EQ(1, probe_cb.calls);
+        CHECK(probe_cb.ok);
+        CHECK_EQ(0x03U, static_cast<unsigned>(probe_cb.info.device_version));
+        CHECK_EQ(5ULL, provider.stats().contention_retries);
+    }
+
+    // A chip that never answers properly still fails, but only after the 2000 ms window.
+    resetFakeClock();
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    FakeMfiChipBackend chip;
+    chip.dev_ver = 0xffU;
+    plat::MfiI2cConfig cfg;
+    cfg.enabled = true;
+    cfg.device_path = "/dev/fake-i2c-0";
+    cfg.address7 = 0x10U;
+    CHECK_EQ(2000LL, static_cast<long long>(cfg.io_retry_timeout_ms));
+    plat::I2cMfiAuthProvider provider(reactor, cfg, &chip);
+    RecordingProbeCallback probe_cb;
+    REQUIRE(provider.start(&probe_cb));
+    driveReactor(reactor, 90, 20);
+    CHECK_EQ(0, probe_cb.calls);
+    driveReactor(reactor, 30, 20);
+    CHECK_EQ(1, probe_cb.calls);
+    CHECK(!probe_cb.ok);
 }
 
 TEST_CASE(iap2AsyncMfiHandshakeAndCancel) {

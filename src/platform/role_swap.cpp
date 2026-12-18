@@ -227,6 +227,8 @@ bool ProcessRoleSwapLauncher::busy() { return false; }
 
 #endif
 
+bool ProcessRoleSwapLauncher::supported() { return pathExists(udc_node_); }
+
 // ------------------------------------------------------------------------------------------------
 // RoleSwapUsbHost
 // ------------------------------------------------------------------------------------------------
@@ -242,6 +244,7 @@ RoleSwapUsbHost::RoleSwapUsbHost(UsbHostInterface& real, RoleSwapLauncher& launc
       session_(0U),
       failed_swaps_(0U),
       gave_up_logged_(false),
+      unsupported_logged_(false),
       dongle_ntb_max_(static_cast<uint32_t>(role_swap::kMaxTransfer)),
       traced_(0U) {
     control_.owner = this;
@@ -335,6 +338,17 @@ bool RoleSwapUsbHost::requestCarPlayModeSwitch(const AppleCarPlaySwitchRequest& 
     if (!real_->controlTransfer(kUsbVendorDeviceIn, kReqGetRoleSwap, 0U, 0U, cap, 1000U, &actual) ||
         actual < 1 || cap.empty() || (cap[0] & 1U) == 0U) {
         CARPLAY_LOG_INFO(kTag, "device offers no USB role swap");
+        return false;
+    }
+    // Asked of the kernel each time instead of counted: the answer is the same for the whole boot,
+    // so a restarted carplayd does not start disconnecting the dongle again.
+    if (!launcher_->supported()) {
+        if (!unsupported_logged_) {
+            unsupported_logged_ = true;
+            CARPLAY_LOG_WARN(kTag, "%s is missing: this firmware's USB port is host only, so "
+                                   "wireless dongles that need a USB role swap cannot work",
+                             role_swap::kUdcNode);
+        }
         return false;
     }
     if (failed_swaps_ >= kMaxFailedSwaps) {

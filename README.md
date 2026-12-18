@@ -45,6 +45,15 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 | Steering wheel voice button, short press | Siri |
 | Steering wheel voice button, long press | The car's own voice control |
 
+## Starting CarPlay
+
+Two settings in the CarPlay menu, both off by default. You can use either one or both.
+
+| Setting | What it does |
+|---|---|
+| **Start automatically** | Starts CarPlay shortly after the head unit |
+| **Start when opening menu** | Starts CarPlay when you open **Media → Apple CarPlay**. Save that entry on one of the `1`–`8` buttons for one-button start. After **Stop Apple CarPlay** it stays off until you leave the menu and open it again |
+
 ## Experimental settings
 
 Both are in the CarPlay menu and off by default. If CarPlay is running, it restarts by itself when you change one. During a call or in reverse it waits until that is over.

@@ -35,6 +35,9 @@ static const char* const kTrialFile = "role_swap.trial";
 static const char* const kDisabledFile = "role_swap.disabled";
 static const char* const kLockFile = "/run/entry-carplayd-rswap.lock";
 static const char* const kBootIdFile = "/proc/sys/kernel/random/boot_id";
+// The kernel's device-mode side of the OTG port. Present in host mode too; missing on firmware
+// that configures the port as host only (201708081739), where a role swap can never work.
+static const char* const kUdcNode = "/sys/class/udc/48890000.usb";
 static const char* const kHelperFlag = "--role-swap-helper";
 
 // Control socket, helper -> carplayd: first byte of each message.
@@ -82,16 +85,22 @@ public:
     virtual bool launch(int fds_out[3]) = 0;
     /// True while a helper (also one of an earlier carplayd) may still own the controller.
     virtual bool busy() = 0;
+    /// False if the head unit's USB port has no device mode: a swap would only disconnect the dongle.
+    virtual bool supported() = 0;
 };
 
 class ProcessRoleSwapLauncher : public RoleSwapLauncher {
 public:
-    explicit ProcessRoleSwapLauncher(const std::string& data_dir) : data_dir_(data_dir), pid_(-1) {}
+    explicit ProcessRoleSwapLauncher(const std::string& data_dir,
+                                     const std::string& udc_node = role_swap::kUdcNode)
+        : data_dir_(data_dir), udc_node_(udc_node), pid_(-1) {}
     virtual bool launch(int fds_out[3]);
     virtual bool busy();
+    virtual bool supported();
 
 private:
     std::string data_dir_;
+    std::string udc_node_;
     int pid_;
 };
 
@@ -201,6 +210,7 @@ private:
     uint64_t session_;
     unsigned failed_swaps_;  // in a row without a byte from the dongle's network side
     bool gave_up_logged_;
+    bool unsupported_logged_;
     uint32_t dongle_ntb_max_;
     unsigned traced_;  // iAP2 chunks logged in this session
     Control control_;

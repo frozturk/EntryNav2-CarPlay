@@ -126,7 +126,7 @@ public:
 /// Keeps the helper ends of the three socketpairs.
 class FakeLauncher : public RoleSwapLauncher {
 public:
-    FakeLauncher() : launches(0), is_busy(false), fail(false) {
+    FakeLauncher() : launches(0), is_busy(false), fail(false), has_udc(true) {
         for (int i = 0; i < 3; ++i) {
             helper[i] = -1;
         }
@@ -136,6 +136,7 @@ public:
     int launches;
     bool is_busy;
     bool fail;
+    bool has_udc;
     int helper[3];  // control, iAP2, NCM
 
     virtual bool launch(int fds_out[3]) {
@@ -157,6 +158,7 @@ public:
         return true;
     }
     virtual bool busy() { return is_busy; }
+    virtual bool supported() { return has_udc; }
 
     void closeHelper() {
         for (int i = 0; i < 3; ++i) {
@@ -601,6 +603,39 @@ TEST_CASE(givesUpAfterRepeatedSwapsWithoutNetworkData) {
     rig.real.open = true;
     CHECK(!rig.host.requestCarPlayModeSwitch(req));
     CHECK_EQ(4, rig.launcher.launches);
+}
+
+TEST_CASE(hostOnlyPortNeverSwapsAlsoAfterRestart) {
+    // Issue #17, firmware 201708081739: no UDC. Each Rig is a fresh carplayd.
+    for (int run = 0; run < 2; ++run) {
+        Rig rig;
+        rig.launcher.has_udc = false;
+        REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+        AppleCarPlaySwitchRequest req;
+        for (int i = 0; i < 6; ++i) {
+            CHECK(!rig.host.requestCarPlayModeSwitch(req));
+            pump(rig.reactor, 1);
+        }
+        CHECK(!rig.host.swapped());
+        CHECK_EQ(0, rig.launcher.launches);
+        CHECK_EQ(0, rig.real.stops);  // the dongle stays connected
+        // An iPhone on the same port still works.
+        rig.real.accept_carplay_switch = true;
+        CHECK(rig.host.requestCarPlayModeSwitch(req));
+        CHECK(!rig.host.swapped());
+    }
+}
+
+TEST_CASE(launcherSupportFollowsTheUdcNode) {
+    const std::string dir = makeTempDir();
+    REQUIRE(!dir.empty());
+    const std::string udc = joinPath(dir, "48890000.usb");
+    ProcessRoleSwapLauncher launcher(dir, udc);
+    CHECK(!launcher.supported());
+    REQUIRE(writeFileAtomic(udc, NULL, 0U));
+    CHECK(launcher.supported());
+    removeFile(udc);
+    ::rmdir(dir.c_str());
 }
 
 TEST_CASE(networkDataResetsTheFailureCount) {

@@ -1086,7 +1086,7 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
     REQUIRE(on_init_hook != NULL);
     CHECK(on_init_hook(app));
     CHECK(mock_env.base_on_init_called);
-    CHECK_EQ(static_cast<size_t>(10U), mock_env.action_count);
+    CHECK_EQ(static_cast<size_t>(11U), mock_env.action_count);
     CHECK_EQ(static_cast<size_t>(4U), mock_env.state_count);
     CHECK(mock_env.findAction(plat::rhmi::kActStart) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActStop) != NULL);
@@ -1095,6 +1095,7 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
     CHECK(mock_env.findAction(plat::rhmi::kActUpdate) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActDongle) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActSpeakers) != NULL);
+    CHECK(mock_env.findAction(plat::rhmi::kActStartOnOpen) != NULL);
     CHECK(mock_env.findState(plat::rhmi::kMenuState, plat::rhmi::kHandlerFocus) != NULL);
     CHECK(mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerVisible) != NULL);
     REQUIRE(mock_env.posted_runnables.size() == 2U);
@@ -2781,6 +2782,152 @@ TEST_CASE(experimentalSettingsRestartCarPlay) {
         kill(pid3, SIGKILL);
         CHECK(waitForPidReaped(pid3, app_log, 2000));
     }
+
+    void (*on_fin_hook)(void*) = NULL;
+    memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
+    on_fin_hook(app);
+    info->destroy(app);
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_bmw = NULL;
+    dlclose(handle);
+    removeTempDir(dir);
+#endif
+}
+
+#if !defined(_WIN32) && defined(__linux__)
+static void setFocus(const MockBmwEnv& env, unsigned state, bool focused) {
+    const plat::BmwActionDelegate* d = env.findState(state, plat::rhmi::kHandlerFocus);
+    REQUIRE(d != NULL);
+    plat::BmwParcelStorage p;
+    memset(&p, 0, sizeof(p));
+    mockParcelCtorBool(&p, focused);
+    d->stub(d->object, p);
+}
+#endif
+
+TEST_CASE(startWhenOpeningMenu) {
+#if !defined(_WIN32) && defined(__linux__)
+    const std::string dir = makeTempDir("carplay-start-on-open");
+    const std::string state_file = dir + "/state";
+    const std::string stop_file = dir + "/STOP";
+    const std::string service_log = dir + "/service.log";
+    const std::string app_log = dir + "/app.log";
+    const std::string flag = dir + "/start_on_open";
+    char ctrl_name[64];
+    snprintf(ctrl_name, sizeof(ctrl_name), "cp-test-open-%d", static_cast<int>(getpid()));
+
+    void* handle = dlopen(siblingBinaryPath("libEntryCarPlay.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+    SetApiFn set_api = NULL;
+    void* set_api_sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(set_api_sym != NULL);
+    memcpy(&set_api, &set_api_sym, sizeof(set_api));
+
+    MockBmwEnv mock_env;
+    g_mock_bmw = &mock_env;
+    plat::BmwFrameworkApi api;
+    initMockFrameworkApi(api, mock_env);
+    plat::EntryCarPlayTestOptions opts;
+    opts.stop_file = stop_file.c_str();
+    opts.service_bin = g_argv0_exe.c_str();
+    opts.service_log = service_log.c_str();
+    opts.stop_term_ms = 40L;
+    opts.stop_kill_ms = 120L;
+    opts.stop_giveup_ms = 500L;
+    opts.launch_debounce_ms = 0L;
+    set_api(&api, dir.c_str(), ctrl_name, state_file.c_str(), &opts);
+    int dummy = 0;
+    void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app != NULL);
+    void** vtbl = *reinterpret_cast<void***>(app);
+    bool (*on_init_hook)(void*) = NULL;
+    memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+    REQUIRE(on_init_hook(app));
+    REQUIRE(mock_env.posted_runnables.size() == 2U);
+    invokeRunnableObj(mock_env.posted_runnables[0]);
+    void* status_run = mock_env.posted_runnables[1];
+    const unsigned menu = plat::rhmi::kMenuState;
+    const unsigned help = plat::rhmi::kHelpState;
+
+    // Off by default. Ticking it inside the menu only stores the choice.
+    setFocus(mock_env, menu, true);
+    CHECK(mock_env.invokeAction(plat::rhmi::kActStartOnOpen));
+    CHECK(plat::pathExists(flag));
+    invokeRunnableObj(status_run);
+    sleepMs(100);
+    CHECK_EQ(0, static_cast<int>(waitForMockPidInLog(service_log, 0, 100)));
+
+    // Opening the menu starts CarPlay, once.
+    setFocus(mock_env, menu, false);
+    setFocus(mock_env, menu, true);
+    const pid_t pid1 = waitForMockPidInLog(service_log, 0, 2000);
+    REQUIRE(pid1 > 1);
+    char state[64];
+    snprintf(state, sizeof(state), "connected %d 0\n", static_cast<int>(pid1));
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(state), strlen(state)));
+    setFocus(mock_env, menu, false);
+    setFocus(mock_env, menu, true);
+    CHECK(!plat::pathExists(stop_file));
+
+    // Stop keeps it stopped: in the menu, with another setting, back from Help, after a call.
+    CHECK(mock_env.invokeAction(plat::rhmi::kActStop));
+    kill(pid1, SIGKILL);
+    CHECK(waitForPidReaped(pid1, app_log, 2000));
+    plat::removeFile(state_file);
+    invokeRunnableObj(status_run);
+    CHECK(mock_env.invokeAction(plat::rhmi::kActKeepLogs));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActKeepLogs));  // off again: it moves the service log
+    setFocus(mock_env, menu, true);
+    setFocus(mock_env, menu, false);
+    setFocus(mock_env, help, true);
+    setFocus(mock_env, help, false);
+    setFocus(mock_env, menu, true);
+    const uint16_t reverse[] = {'{', '"', 'g', 'e', 'a', 'r', '"', ':',
+                                static_cast<uint16_t>('0' + plat::kReverseGear), '}', 0U};
+    const uint16_t drive[] = {'{', '"', 'g', 'e', 'a', 'r', '"', ':', '0', '}', 0U};
+    plat::BmwBasicStringU16 gear;
+    setFocus(mock_env, menu, false);
+    gear.data = reverse;
+    mock_env.cds[0].stub(mock_env.cds[0].object, gear);
+    invokeRunnableObj(status_run);
+    gear.data = drive;
+    mock_env.cds[0].stub(mock_env.cds[0].object, gear);
+    setFocus(mock_env, menu, true);
+    invokeRunnableObj(status_run);
+    CHECK_EQ(0, static_cast<int>(waitForMockPidInLog(service_log, pid1, 300)));
+
+    // Leaving and opening the menu again is a new visit.
+    setFocus(mock_env, menu, false);
+    setFocus(mock_env, menu, true);
+    const pid_t pid2 = waitForMockPidInLog(service_log, pid1, 2000);
+    REQUIRE(pid2 > 1);
+
+    // Opened again while the old one is still stopping: starts when it is gone.
+    snprintf(state, sizeof(state), "connected %d 0\n", static_cast<int>(pid2));
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(state), strlen(state)));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActStop));
+    setFocus(mock_env, menu, false);
+    setFocus(mock_env, menu, true);
+    kill(pid2, SIGKILL);
+    CHECK(waitForPidReaped(pid2, app_log, 2000));
+    plat::removeFile(state_file);
+    invokeRunnableObj(status_run);
+    const pid_t pid3 = waitForMockPidInLog(service_log, pid2, 2000);
+    CHECK(pid3 > 1);
+    if (pid3 > 1) {
+        kill(pid3, SIGKILL);
+        CHECK(waitForPidReaped(pid3, app_log, 2000));
+    }
+
+    // Unticked: opening the menu does nothing.
+    CHECK(mock_env.invokeAction(plat::rhmi::kActStartOnOpen));
+    CHECK(!plat::pathExists(flag));
+    setFocus(mock_env, menu, false);
+    setFocus(mock_env, menu, true);
+    CHECK_EQ(0, static_cast<int>(waitForMockPidInLog(service_log, pid3, 300)));
 
     void (*on_fin_hook)(void*) = NULL;
     memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));

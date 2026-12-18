@@ -61,11 +61,17 @@ public:
                                    size_t glyph_len,
                                    uint8_t out_digest[32]);
 
-    /// Renders the ARGB8888 splash picture into
-    /// `pixels` (must hold width * height uint32_t values).
+    /// Brightness of the title (0..256) `ms` after the splash came up: it fades in, then slowly
+    /// dims and brightens, so a frozen screen can be told from a waiting one.
+    static uint32_t titleLevel(uint64_t ms);
+
+    /// Renders the premultiplied ARGB8888 splash picture into `pixels` (width * height values).
+    /// `title_level` and `alpha` (the whole picture) go from 0 to 256.
     static void renderFrame(uint32_t* pixels,
                             uint32_t width,
-                            uint32_t height);
+                            uint32_t height,
+                            uint32_t title_level,
+                            uint32_t alpha);
 
     /// Starts the Wayland/ILM splash worker thread. Refuses to start if
     /// verifyIntegrity() fails or geometry is invalid.

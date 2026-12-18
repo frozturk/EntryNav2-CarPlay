@@ -31,7 +31,6 @@ namespace {
 
 const char kSplashTitle[] = "CarPlay";
 const char kSplashSubtitle[] = "for EntryNav2";
-const char kSplashCredit[] = "Developed by Oguz Karcan";
 const char kSplashWatermark[] = "github.com/oguzkarcan";
 const char kSplashNotice[] = "Copyright (c) 2026 Oguz Karcan - EntryNav2-CarPlay";
 
@@ -45,10 +44,10 @@ const uint8_t kIntegrityKey[32] = {
 
 // Expected keyed BLAKE2b-256 digest of (kSplashTitle, kSplashWatermark, kSplashNotice, letters).
 const uint8_t kExpectedDigest[32] = {
-    0x44, 0x7c, 0xa1, 0xd0, 0xb3, 0xbf, 0xd0, 0xf2,
-    0x3d, 0x22, 0xfc, 0xe2, 0xdc, 0xb6, 0x36, 0xb1,
-    0x12, 0x67, 0x80, 0x81, 0xb1, 0x98, 0xaf, 0xf1,
-    0xdb, 0xd5, 0x2b, 0xfd, 0xbb, 0x29, 0x51, 0x32
+    0x0a, 0xd6, 0xc0, 0xe9, 0x2a, 0x0c, 0x91, 0x84,
+    0x10, 0xcd, 0xd1, 0x44, 0xdd, 0x69, 0x89, 0x2b,
+    0x34, 0xa1, 0x0f, 0xb6, 0x48, 0xf5, 0x0c, 0xdc,
+    0x3c, 0x7e, 0x85, 0xf8, 0xe7, 0x40, 0xbb, 0x63
 };
 
 struct SplashGlyph {
@@ -92,6 +91,11 @@ const SplashGlyph* findGlyph(const SplashFont& font, char c) {
         }
     }
     return NULL;
+}
+
+/// Smooth 0..256 -> 0..256 curve.
+uint32_t ease(uint32_t t) {
+    return t * t * (768U - 2U * t) / 65536U;
 }
 
 /// Draws `text` centred on `cx` in one grey level over the black background.
@@ -168,9 +172,23 @@ bool EvoSplash::verifyIntegrity() {
     return crypto_verify32(digest, kExpectedDigest) == 0;
 }
 
+uint32_t EvoSplash::titleLevel(uint64_t ms) {
+    const uint32_t kFadeInMs = 500U;
+    const uint32_t kHalfBreathMs = 1200U;
+    const uint32_t kDim = 150U;
+    if (ms < kFadeInMs) {
+        return ease(static_cast<uint32_t>(ms) * 256U / kFadeInMs);
+    }
+    const uint32_t phase = static_cast<uint32_t>((ms - kFadeInMs) % (2U * kHalfBreathMs));
+    const uint32_t up = phase < kHalfBreathMs ? phase : 2U * kHalfBreathMs - phase;
+    return 256U - ease(up * 256U / kHalfBreathMs) * kDim / 256U;
+}
+
 void EvoSplash::renderFrame(uint32_t* pixels,
                             uint32_t width,
-                            uint32_t height) {
+                            uint32_t height,
+                            uint32_t title_level,
+                            uint32_t alpha) {
     if (pixels == NULL || width == 0U || height == 0U) {
         return;
     }
@@ -183,12 +201,20 @@ void EvoSplash::renderFrame(uint32_t* pixels,
         pixels[i] = 0xff000000U;
     }
 
-    drawText(pixels, width, height, kTitleFont, kSplashTitle, cx, cy + 4, 245U);
-    drawText(pixels, width, height, kSubtitleFont, kSplashSubtitle, cx, cy + 48, 150U);
+    drawText(pixels, width, height, kTitleFont, kSplashTitle, cx, cy + 4,
+             245U * title_level / 256U);
+    drawText(pixels, width, height, kSubtitleFont, kSplashSubtitle, cx, cy + 48,
+             150U * title_level / 256U);
 
     const int32_t h = static_cast<int32_t>(height);
-    drawText(pixels, width, height, kSmallFont, kSplashCredit, cx, h - 44, 160U);
-    drawText(pixels, width, height, kSmallFont, kSplashWatermark, cx, h - 20, 115U);
+    drawText(pixels, width, height, kSmallFont, kSplashWatermark, cx, h - 20, 130U);
+
+    if (alpha < 256U) {
+        for (uint32_t i = 0; i < total; ++i) {
+            const uint32_t v = (pixels[i] & 0xffU) * alpha / 256U;  // the picture is grey
+            pixels[i] = ((255U * alpha / 256U) << 24) | (v << 16) | (v << 8) | v;
+        }
+    }
 }
 
 #if defined(_WIN32)
@@ -517,7 +543,7 @@ struct EvoSplash::Wayland {
         return true;
     }
 
-    bool present(bool transparent) {
+    bool present(uint32_t title_level, uint32_t alpha) {
         if (display == NULL || surface == NULL || map == NULL) {
             return false;
         }
@@ -528,10 +554,10 @@ struct EvoSplash::Wayland {
         next_buf = 1 - idx;
         const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
         uint32_t* dst = map + static_cast<size_t>(idx) * count;
-        if (transparent) {
+        if (alpha == 0U) {
             memset(dst, 0, count * sizeof(uint32_t));
         } else {
-            EvoSplash::renderFrame(dst, w, h);
+            EvoSplash::renderFrame(dst, w, h, title_level, alpha);
         }
         busy[idx] = true;
         marshal(surface, kSurfaceAttach, buffers[idx], 0, 0);
@@ -755,7 +781,7 @@ void EvoSplash::run() {
     if (!ilm.surfaceAbsent(cfg_.surface_id)) {
         CARPLAY_LOG_WARN("splash", "surface 0x%x already taken: splash disabled", cfg_.surface_id);
     } else if (w.load() && w.open(cfg_.surface_id, cfg_.screen_w, cfg_.screen_h) &&
-               w.present(true)) {
+               w.present(0U, 0U)) {
         for (int i = 0; i < 20; ++i) {
             {
                 LockGuard lock(mu_);
@@ -789,6 +815,7 @@ void EvoSplash::run() {
 
     const int wl_fd = (w.display != NULL) ? w.getFd(w.display) : -1;
     bool cur_visible = false;
+    uint64_t visible_since = 0U;
 
     while (placed) {
         bool want = false;
@@ -805,7 +832,8 @@ void EvoSplash::run() {
         }
 
         if (want) {
-            if (w.present(false) && !cur_visible) {
+            const uint64_t ms = cur_visible ? monotonicMs() - visible_since : 0U;
+            if (w.present(titleLevel(ms), 256U) && !cur_visible) {
                 ilm.raiseSurface(cfg_.surface_id, cfg_.layer_id);
                 bool late = false;  // raising takes a while: the picture can be up by now
                 {
@@ -814,11 +842,26 @@ void EvoSplash::run() {
                 }
                 if (!late && ilm.setSurfaceVisibility(cfg_.surface_id, true)) {
                     cur_visible = true;
+                    visible_since = monotonicMs();
                 }
             }
         } else if (cur_visible) {
+            // The picture is there: melt into it. Stepping aside for iDrive clears video_ready_
+            // and hides at once.
+            const uint32_t level = titleLevel(monotonicMs() - visible_since);
+            for (uint32_t alpha = 208U; alpha > 0U; alpha -= 52U) {
+                bool melt = false;
+                {
+                    LockGuard lock(mu_);
+                    melt = running_ && video_ready_ && !want_visible_;
+                }
+                if (!melt || !w.present(level, alpha)) {
+                    break;
+                }
+                usleep(40000);
+            }
             ilm.setSurfaceVisibility(cfg_.surface_id, false);
-            w.present(true);
+            w.present(0U, 0U);
             cur_visible = false;
         }
 

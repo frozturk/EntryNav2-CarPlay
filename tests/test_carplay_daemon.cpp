@@ -1004,7 +1004,7 @@ TEST_CASE(evoSplashIntegrityAndRender) {
     CHECK(memcmp(d1, d2, sizeof(d1)) != 0);
 
     std::vector<uint32_t> frame(800U * 480U, 0U);
-    plat::EvoSplash::renderFrame(&frame[0], 800U, 480U);
+    plat::EvoSplash::renderFrame(&frame[0], 800U, 480U, 256U, 256U);
     const uint32_t black = 0xff000000U;
     size_t title = 0U;
     size_t below = 0U;  // between the subtitle and the credit: no loading bar
@@ -1015,6 +1015,26 @@ TEST_CASE(evoSplashIntegrityAndRender) {
     }
     CHECK(title > 0U);
     CHECK_EQ(0U, below);
+
+    // It fades in, then keeps dimming and brightening without ever going dark.
+    CHECK_EQ(0U, plat::EvoSplash::titleLevel(0U));
+    CHECK_EQ(256U, plat::EvoSplash::titleLevel(500U));
+    CHECK_EQ(106U, plat::EvoSplash::titleLevel(1700U));
+    CHECK_EQ(256U, plat::EvoSplash::titleLevel(2900U));
+    for (uint64_t ms = 500U; ms < 10000U; ms += 50U) {
+        const uint32_t a = plat::EvoSplash::titleLevel(ms);
+        const uint32_t b = plat::EvoSplash::titleLevel(ms + 50U);
+        CHECK(a >= 106U && a <= 256U);
+        CHECK(a > b ? a - b < 12U : b - a < 12U);
+    }
+    // Half transparent: every pixel lets CarPlay through, none is brighter than its alpha.
+    plat::EvoSplash::renderFrame(&frame[0], 800U, 480U, 256U, 128U);
+    for (size_t i = 0U; i < frame.size(); ++i) {
+        if ((frame[i] >> 24) != 127U || (frame[i] & 0xffU) > 127U) {
+            CHECK(false);
+            break;
+        }
+    }
 
     // It waits for the picture, keeps its minimum time, and never comes up over a ready picture.
     CHECK(plat::EvoSplash::staysUp(true, false, 60000U, 3000U));

@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 SIZES = (
     ("Title", 76, 400, "CarPlay"),
     ("Subtitle", 28, 400, "for EntryNav2"),
-    ("Small", 19, 400, "Developed by Oguz Karcan" + "github.com/oguzkarcan"),
+    ("Small", 19, 400, "github.com/oguzkarcan"),
 )
 
 

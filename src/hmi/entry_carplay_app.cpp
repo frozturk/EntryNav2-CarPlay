@@ -2173,6 +2173,31 @@ struct VoiceListenerState {
 
 VoiceListenerState g_voice = {false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL};
 
+bool isFirmwareAfter2018() {
+    FILE* f = fopen("/etc/version", "r");
+    if (f == NULL) {
+        appLog("voice_key: /etc/version unreadable; keeping iDrive voice listener");
+        return false;
+    }
+    char buf[32];
+    const size_t n = fread(buf, 1U, sizeof(buf) - 1U, f);
+    fclose(f);
+    buf[n] = '\0';
+    size_t digits = 0U;
+    while (digits < n && buf[digits] >= '0' && buf[digits] <= '9') {
+        ++digits;
+    }
+    if (digits < 8U) {
+        appLog("voice_key: /etc/version invalid; keeping iDrive voice listener");
+        return false;
+    }
+    if (strncmp(buf, "20181115", 8U) <= 0) {
+        appLog("voice_key: pre-2019 firmware (%.8s); keeping iDrive voice listener", buf);
+        return false;
+    }
+    return true;
+}
+
 void initVoiceListenerApi() {
     if (g_voice.probed) {
         return;
@@ -2180,6 +2205,9 @@ void initVoiceListenerApi() {
     g_voice.probed = true;
 #ifndef _WIN32
     if (g_fw_injected) {
+        return;
+    }
+    if (!isFirmwareAfter2018()) {
         return;
     }
     void* s_pu = dlsym(RTLD_DEFAULT, "_Z14getHmiProcUnitv");

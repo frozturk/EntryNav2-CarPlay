@@ -371,6 +371,7 @@ EvoAudioConfig::EvoAudioConfig()
       latency_us(100000U),
       soft_resample(1),
       max_queue_ms(500U),
+      media_prebuffer_ms(0U),
       duck_gain_q15(8192),
       duck_on_alt_stream(false),
       duck_ramp_ms(15U),
@@ -515,6 +516,8 @@ struct EvoAudioSink::Impl {
         int32_t ramp_target_q15;
         size_t ramp_step;
         size_t ramp_total_frames;
+        size_t prebuffer_samples;
+        bool prebuffering;
 
         StreamEntry(const AudioStreamId& sid,
                     const audio::AudioFormat& fmt,
@@ -524,6 +527,7 @@ struct EvoAudioSink::Impl {
                     unsigned int dst_ch,
                     unsigned int rate,
                     size_t ring_samples,
+                    size_t prebuf_samples,
                     uint64_t seq,
                     int32_t initial_gain_q15)
             : id(sid),
@@ -546,7 +550,9 @@ struct EvoAudioSink::Impl {
               ramp_start_q15(initial_gain_q15),
               ramp_target_q15(initial_gain_q15),
               ramp_step(0U),
-              ramp_total_frames(0U) {
+              ramp_total_frames(0U),
+              prebuffer_samples(prebuf_samples),
+              prebuffering(prebuf_samples > 0U) {
             ring.reset(ring_samples);
         }
 
@@ -874,12 +880,21 @@ struct EvoAudioSink::Impl {
             cap_frames = 1ULL;
         }
         const size_t ring_samples = static_cast<size_t>(cap_frames) * format.channels;
+        size_t prebuf_samples = 0U;
+        if (role == kRoleMedia && config.media_prebuffer_ms > 0U) {
+            uint64_t pre_frames =
+                (static_cast<uint64_t>(format.sample_rate) * config.media_prebuffer_ms) / 1000ULL;
+            if (pre_frames > cap_frames) {
+                pre_frames = cap_frames;
+            }
+            prebuf_samples = static_cast<size_t>(pre_frames) * format.channels;
+        }
         const int32_t init_gain =
             (role == kRoleMedia && isMediaDuckedLocked()) ? config.duck_gain_q15 : kUnityGainQ15;
         next_start_seq += 1ULL;
         StreamEntry* entry = new StreamEntry(id, format, role, dev, format.channels, dst_ch,
-                                             format.sample_rate, ring_samples, next_start_seq,
-                                             init_gain);
+                                             format.sample_rate, ring_samples, prebuf_samples,
+                                             next_start_seq, init_gain);
         active_streams.push_back(entry);
         return entry;
     }
@@ -1107,8 +1122,12 @@ struct EvoAudioSink::Impl {
                         for (size_t off = 0; off < n; ++off) {
                             const size_t idx = (rr_cursor + off) % n;
                             StreamEntry* e = active_streams[idx];
+                            if (e->prebuffering &&
+                                (e->ring.count >= e->prebuffer_samples || e->closing)) {
+                                e->prebuffering = false;
+                            }
                             if (!e->closing && e->state == kOpen && e->pcm != NULL &&
-                                !e->ring.empty()) {
+                                !e->prebuffering && !e->ring.empty()) {
                                 size_t chunk_frames = e->target_rate / 50U;
                                 if (chunk_frames < 64U) {
                                     chunk_frames = 64U;

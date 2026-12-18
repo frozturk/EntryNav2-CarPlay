@@ -135,6 +135,7 @@ struct EvoAudioConfig {
     unsigned int latency_us;          // default 100000 (100 ms)
     int soft_resample;                // default 1
     uint32_t max_queue_ms;            // default 500 ms bounded queue per stream
+    uint32_t media_prebuffer_ms;      // default 0 ms (500 ms in Car speakers mode to absorb jitter)
     int32_t duck_gain_q15;            // default 8192 (~0.25, -12 dB; 32768 = unity)
     bool duck_on_alt_stream;          // default false: auto-duck media when alt stream is active owner
     uint32_t duck_ramp_ms;            // default 15 ms linear per-frame Q15 ramp on duck change (0 = instant)

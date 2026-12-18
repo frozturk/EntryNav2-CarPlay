@@ -109,6 +109,7 @@ void HoldMachine::pdcChanged(int status) {
     if (parkAssistOwns() != owned) {
         if (owned) {
             letPictureBack();
+            flushGear("park assist ended");
         }
         io_.send(owned ? "pdc 0" : "pdc 1");
         say("park assist %s: CarPlay picture %s",

@@ -688,6 +688,20 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ ! -e "$HOLD_RULE" ]
 [ "$(sha256sum "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules" | awk '{print $1}')" = "$ORIG_IPOD_HASH" ]
 
+# 4e2. No install record left (#25): the uninstaller still removes everything, the service too.
+BARE_ROOT="$TMP_BASE/bare_root"
+mkdir -p "$BARE_ROOT/etc/systemd/system/multi-user.target.wants" "$BARE_ROOT/opt/hmi/data/ro/Plugins"
+sh scripts/deploy/install.sh --root "$BARE_ROOT" --stage "$STAGE_DIR" --with-systemd >/dev/null
+ln -s ../entry-carplay.service "$BARE_ROOT/etc/systemd/system/multi-user.target.wants/entry-carplay.service"
+printf 'OTHER\n' > "$BARE_ROOT/etc/systemd/system/other.service"
+rm -rf "$BARE_ROOT/var/local/data/CarPlay/.install-backup"
+sh scripts/deploy/uninstall.sh --root "$BARE_ROOT" >/dev/null
+[ ! -e "$BARE_ROOT/opt/carplay" ]
+[ ! -e "$BARE_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay" ]
+[ ! -e "$BARE_ROOT/etc/systemd/system/entry-carplay.service" ]
+[ ! -L "$BARE_ROOT/etc/systemd/system/multi-user.target.wants/entry-carplay.service" ]
+[ -e "$BARE_ROOT/etc/systemd/system/other.service" ]
+
 # 4f. --no-udev-rule skips the rule (and records nothing for it); a pre-existing file with the
 #     rule's name is backed up and restored byte-for-byte.
 sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" --no-udev-rule >/dev/null

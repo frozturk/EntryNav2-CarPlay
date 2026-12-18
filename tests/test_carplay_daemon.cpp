@@ -1011,10 +1011,17 @@ TEST_CASE(evoSplashIntegrityAndRender) {
     for (size_t i = 0U; i < frame.size(); ++i) {
         const size_t y = i / 800U;
         title += (y < 244U && frame[i] != black) ? 1U : 0U;
-        below += (y >= 280U && y < 420U && frame[i] != black) ? 1U : 0U;
+        below += (y >= 300U && y < 410U && frame[i] != black) ? 1U : 0U;
     }
     CHECK(title > 0U);
     CHECK_EQ(0U, below);
+
+    // It waits for the picture, keeps its minimum time, and never comes up over a ready picture.
+    CHECK(plat::EvoSplash::staysUp(true, false, 60000U, 3000U));
+    CHECK(plat::EvoSplash::staysUp(true, true, 2999U, 3000U));
+    CHECK(!plat::EvoSplash::staysUp(true, true, 3000U, 3000U));
+    CHECK(!plat::EvoSplash::staysUp(false, true, 100U, 3000U));
+    CHECK(!plat::EvoSplash::staysUp(true, true, 0U, 0U));
 }
 
 // =================================================================================================
@@ -1742,6 +1749,7 @@ TEST_CASE(testHmiPluginStopEscalationAndPidGuard) {
 struct DaemonMockHal {
     plat::Mutex mu;
     bool xsv_opened;
+    unsigned xsv_opens;
     bool xsv_started;
     uint32_t decoded_frames;
     uint32_t alsa_opens;
@@ -1753,6 +1761,7 @@ struct DaemonMockHal {
 
     DaemonMockHal()
         : xsv_opened(false),
+          xsv_opens(0U),
           xsv_started(false),
           decoded_frames(0U),
           alsa_opens(0U),
@@ -1817,6 +1826,7 @@ plat::xsv_handle mockXsvOpen(int, uint32_t, const char*) {
     if (g_hal) {
         plat::LockGuard lock(g_hal->mu);
         g_hal->xsv_opened = true;
+        g_hal->xsv_opens += 1U;
     }
     return reinterpret_cast<plat::xsv_handle>(d);
 }
@@ -2604,6 +2614,41 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     }
     CHECK(phone.event_commands.size() > cmds_before_touch);
     CHECK(daemon.inputBridge()->touchReportsSent() >= 1ULL);
+
+    // A dongle or iOS closes and reopens the screen stream shortly after connecting: the decoder
+    // and the last picture stay, CarPlay does not leave the screen.
+    {
+        unsigned opens_before = 0U;
+        {
+            plat::LockGuard lock(hal.mu);
+            opens_before = hal.xsv_opens;
+        }
+        bplist::Value gone = bplist::Value::makeDict();
+        gone.set("type", bplist::Value::makeInt(110));
+        bplist::Value::Array gone_vec(1U, gone);
+        bplist::Value teardown = bplist::Value::makeDict();
+        teardown.set("streams", bplist::Value::makeArray(gone_vec));
+        rtsp::Request td_resp;
+        REQUIRE(phone.request("TEARDOWN", "rtsp://127.0.0.1/streams", rtsp::kContentTypeBinaryPlist,
+                              encodeBplist(teardown), status, td_resp));
+        CHECK_EQ(200, status);
+        CHECK(daemon.video().isStarted());
+        CHECK(daemon.video().isVisible());
+        CHECK(daemon.video().hasPicture());
+        CHECK(daemon.isPictureShown());
+        CHECK_EQ(1, plat::readServiceStateFile(state_file.c_str(), ctrl_name).overlay);
+
+        bplist::Value again = bplist::Value::makeDict();
+        bplist::Value::Array again_vec(1U, s110);
+        again.set("streams", bplist::Value::makeArray(again_vec));
+        rtsp::Request again_resp;
+        REQUIRE(phone.request("SETUP", "rtsp://127.0.0.1/streams", rtsp::kContentTypeBinaryPlist,
+                              encodeBplist(again), status, again_resp));
+        CHECK_EQ(200, status);
+        CHECK(daemon.video().isVisible());
+        plat::LockGuard lock(hal.mu);
+        CHECK_EQ(opens_before, hal.xsv_opens);
+    }
 
     // Send "daynight 2" over EvoControl -> phone receives setNightMode(true)
     const size_t cmds_before_dn = phone.event_commands.size();

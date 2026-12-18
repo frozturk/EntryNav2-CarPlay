@@ -207,6 +207,8 @@ public:
     static bool isIdr(const uint8_t* data, size_t len);
 
     uint64_t framesReceived() const;
+    /// A frame reached the decoder since start(): there is a picture to show.
+    bool hasPicture() const;
     uint64_t framesDropped() const;
     uint64_t idrCount() const;
 

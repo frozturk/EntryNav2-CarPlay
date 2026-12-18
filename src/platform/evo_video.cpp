@@ -583,6 +583,18 @@ uint64_t EvoVideo::framesReceived() const {
 #endif
 }
 
+bool EvoVideo::hasPicture() const {
+#ifdef _WIN32
+    LockGuard lock(mu_);
+    return started_ && frames_in_ > frames_at_start_;
+#else
+    pthread_mutex_lock(&mu_);
+    const bool has = started_ && frames_in_ > frames_at_start_;
+    pthread_mutex_unlock(&mu_);
+    return has;
+#endif
+}
+
 uint64_t EvoVideo::framesDropped() const {
 #ifdef _WIN32
     LockGuard lock(mu_);

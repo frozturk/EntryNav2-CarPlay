@@ -12,6 +12,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <vector>
+
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
@@ -41,57 +43,38 @@ const uint8_t kIntegrityKey[32] = {
     0x2d, 0x32, 0x30, 0x32, 0x36, 0x2d, 0x4f, 0x4b
 };
 
-// Expected keyed BLAKE2b-256 digest of (kSplashTitle, kSplashWatermark, kSplashNotice, kGlyphs).
+// Expected keyed BLAKE2b-256 digest of (kSplashTitle, kSplashWatermark, kSplashNotice, letters).
 const uint8_t kExpectedDigest[32] = {
-    0x99, 0x89, 0x91, 0x75, 0x54, 0x2a, 0x6e, 0xa3,
-    0xba, 0xd6, 0x32, 0xc4, 0x20, 0x8b, 0x43, 0x0d,
-    0x2b, 0x90, 0xe7, 0xa0, 0x99, 0x2b, 0xb1, 0x2e,
-    0x57, 0x0a, 0xa2, 0x07, 0xf9, 0xa3, 0x5b, 0x15
+    0x44, 0x7c, 0xa1, 0xd0, 0xb3, 0xbf, 0xd0, 0xf2,
+    0x3d, 0x22, 0xfc, 0xe2, 0xdc, 0xb6, 0x36, 0xb1,
+    0x12, 0x67, 0x80, 0x81, 0xb1, 0x98, 0xaf, 0xf1,
+    0xdb, 0xd5, 0x2b, 0xfd, 0xbb, 0x29, 0x51, 0x32
 };
 
-struct Glyph5x7 {
+struct SplashGlyph {
     char ch;
-    uint8_t rows[7];  // 5-bit rows (bit 4 = leftmost pixel, bit 0 = rightmost)
+    uint8_t w;
+    uint8_t h;
+    int8_t left;         // from the pen position
+    int8_t top;          // from the baseline (negative = above it)
+    uint16_t advance16;  // 1/16 pixel
+    uint16_t offset;     // into the alpha table: 4 bits per pixel, high nibble first
 };
 
-// Embedded 5x7 bitmap font for splash title and attribution watermark.
-const Glyph5x7 kGlyphs[] = {
-    {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
-    {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c}},
-    {'/', {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10}},
-    {'-', {0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00}},
-    {'2', {0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f}},
-    {'A', {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11}},
-    {'C', {0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e}},
-    {'D', {0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e}},
-    {'E', {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f}},
-    {'K', {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}},
-    {'N', {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}},
-    {'O', {0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e}},
-    {'P', {0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10}},
-    {'a', {0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f}},
-    {'b', {0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x1e}},
-    {'c', {0x00, 0x00, 0x0e, 0x10, 0x10, 0x10, 0x0e}},
-    {'d', {0x01, 0x01, 0x0f, 0x11, 0x11, 0x11, 0x0f}},
-    {'e', {0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e}},
-    {'f', {0x06, 0x09, 0x08, 0x1e, 0x08, 0x08, 0x08}},
-    {'g', {0x00, 0x00, 0x0f, 0x11, 0x0f, 0x01, 0x0e}},
-    {'h', {0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x11}},
-    {'i', {0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e}},
-    {'k', {0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12}},
-    {'l', {0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e}},
-    {'m', {0x00, 0x00, 0x1a, 0x15, 0x15, 0x15, 0x15}},
-    {'n', {0x00, 0x00, 0x1e, 0x11, 0x11, 0x11, 0x11}},
-    {'o', {0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e}},
-    {'p', {0x00, 0x00, 0x1e, 0x11, 0x1e, 0x10, 0x10}},
-    {'r', {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10}},
-    {'s', {0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e}},
-    {'t', {0x08, 0x08, 0x1e, 0x08, 0x08, 0x09, 0x06}},
-    {'u', {0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0f}},
-    {'v', {0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04}},
-    {'y', {0x00, 0x00, 0x11, 0x11, 0x0f, 0x01, 0x0e}},
-    {'z', {0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f}},
+#include "splash_font.inc"
+
+struct SplashFont {
+    const SplashGlyph* glyphs;
+    size_t count;
+    const uint8_t* alpha;
 };
+
+#define SPLASH_FONT(name) \
+    {k##name##Glyphs, sizeof(k##name##Glyphs) / sizeof(k##name##Glyphs[0]), k##name##Alpha}
+const SplashFont kTitleFont = SPLASH_FONT(Title);
+const SplashFont kSubtitleFont = SPLASH_FONT(Subtitle);
+const SplashFont kSmallFont = SPLASH_FONT(Small);
+#undef SPLASH_FONT
 
 uint64_t monotonicMs() {
     struct timespec ts;
@@ -102,64 +85,52 @@ uint64_t monotonicMs() {
            static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
 }
 
-const uint8_t* findGlyph(char c) {
-    const size_t count = sizeof(kGlyphs) / sizeof(kGlyphs[0]);
-    for (size_t i = 0; i < count; ++i) {
-        if (kGlyphs[i].ch == c) {
-            return kGlyphs[i].rows;
+const SplashGlyph* findGlyph(const SplashFont& font, char c) {
+    for (size_t i = 0; i < font.count; ++i) {
+        if (font.glyphs[i].ch == c) {
+            return &font.glyphs[i];
         }
     }
-    return kGlyphs[0].rows;
+    return NULL;
 }
 
-inline uint32_t argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
-    return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
-           (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
-}
-
+/// Draws `text` centred on `cx` in one grey level over the black background.
 void drawText(uint32_t* pixels,
               uint32_t width,
               uint32_t height,
+              const SplashFont& font,
               const char* text,
               int32_t cx,
-              int32_t top_y,
-              int32_t scale,
-              uint32_t color) {
-    if (text == NULL || scale <= 0) {
-        return;
+              int32_t baseline,
+              uint32_t grey) {
+    int32_t total16 = 0;
+    for (const char* c = text; *c != '\0'; ++c) {
+        const SplashGlyph* g = findGlyph(font, *c);
+        total16 += g != NULL ? g->advance16 : 0;
     }
-    const int32_t len = static_cast<int32_t>(strlen(text));
-    if (len <= 0) {
-        return;
-    }
-    const int32_t advance = 6 * scale;
-    const int32_t total_w = len * advance - scale;
-    int32_t x0 = cx - total_w / 2;
-
-    for (int32_t i = 0; i < len; ++i) {
-        const uint8_t* rows = findGlyph(text[i]);
-        for (int32_t ry = 0; ry < 7; ++ry) {
-            const uint8_t bits = rows[ry];
-            for (int32_t rx = 0; rx < 5; ++rx) {
-                if ((bits & (1U << (4 - rx))) == 0U) {
-                    continue;
-                }
-                for (int32_t sy = 0; sy < scale; ++sy) {
-                    const int32_t py = top_y + ry * scale + sy;
-                    if (py < 0 || py >= static_cast<int32_t>(height)) {
-                        continue;
-                    }
-                    for (int32_t sx = 0; sx < scale; ++sx) {
-                        const int32_t px = x0 + rx * scale + sx;
-                        if (px >= 0 && px < static_cast<int32_t>(width)) {
-                            pixels[static_cast<uint32_t>(py) * width +
-                                   static_cast<uint32_t>(px)] = color;
-                        }
-                    }
+    int32_t pen16 = cx * 16 - total16 / 2;
+    for (const char* c = text; *c != '\0'; ++c) {
+        const SplashGlyph* g = findGlyph(font, *c);
+        if (g == NULL) {
+            continue;
+        }
+        const int32_t x0 = (pen16 + 8) / 16 + g->left;
+        const int32_t y0 = baseline + g->top;
+        for (int32_t i = 0; i < static_cast<int32_t>(g->w) * g->h; ++i) {
+            const uint8_t two = font.alpha[g->offset + i / 2];
+            const uint32_t a = (i % 2 == 0) ? (two >> 4) : (two & 0x0fU);
+            const int32_t x = x0 + i % g->w;
+            const int32_t y = y0 + i / g->w;
+            if (a != 0U && x >= 0 && x < static_cast<int32_t>(width) && y >= 0 &&
+                y < static_cast<int32_t>(height)) {
+                const uint32_t v = grey * a / 15U;
+                uint32_t& px = pixels[static_cast<uint32_t>(y) * width + static_cast<uint32_t>(x)];
+                if (v > (px & 0xffU)) {
+                    px = 0xff000000U | (v << 16) | (v << 8) | v;
                 }
             }
         }
-        x0 += advance;
+        pen16 += g->advance16;
     }
 }
 
@@ -188,12 +159,11 @@ void EvoSplash::computeAssetDigest(const char* title,
 }
 
 bool EvoSplash::verifyIntegrity() {
+    std::vector<uint8_t> letters(kTitleAlpha, kTitleAlpha + sizeof(kTitleAlpha));
+    letters.insert(letters.end(), kSubtitleAlpha, kSubtitleAlpha + sizeof(kSubtitleAlpha));
+    letters.insert(letters.end(), kSmallAlpha, kSmallAlpha + sizeof(kSmallAlpha));
     uint8_t digest[32];
-    computeAssetDigest(kSplashTitle,
-                       kSplashWatermark,
-                       kSplashNotice,
-                       reinterpret_cast<const uint8_t*>(kGlyphs),
-                       sizeof(kGlyphs),
+    computeAssetDigest(kSplashTitle, kSplashWatermark, kSplashNotice, &letters[0], letters.size(),
                        digest);
     return crypto_verify32(digest, kExpectedDigest) == 0;
 }
@@ -208,24 +178,17 @@ void EvoSplash::renderFrame(uint32_t* pixels,
     const int32_t cx = static_cast<int32_t>(width / 2U);
     const int32_t cy = static_cast<int32_t>(height / 2U);
 
-    // Pure black OEM-style background.
-    const uint32_t bg = argb(255U, 0U, 0U, 0U);
     const uint32_t total = width * height;
     for (uint32_t i = 0; i < total; ++i) {
-        pixels[i] = bg;
+        pixels[i] = 0xff000000U;
     }
 
-    // Center title + subtitle (minimalist OEM aesthetic).
-    drawText(pixels, width, height, kSplashTitle, cx, cy - 52, 8, argb(255U, 245U, 245U, 247U));
-    drawText(pixels, width, height, kSplashSubtitle, cx, cy + 16, 3,
-             argb(255U, 142U, 142U, 147U));
+    drawText(pixels, width, height, kTitleFont, kSplashTitle, cx, cy + 4, 245U);
+    drawText(pixels, width, height, kSubtitleFont, kSplashSubtitle, cx, cy + 48, 150U);
 
-    // Bottom attribution.
     const int32_t h = static_cast<int32_t>(height);
-    drawText(pixels, width, height, kSplashCredit, cx, h - 56, 2,
-             argb(255U, 160U, 160U, 166U));
-    drawText(pixels, width, height, kSplashWatermark, cx, h - 30, 2,
-             argb(255U, 110U, 110U, 116U));
+    drawText(pixels, width, height, kSmallFont, kSplashCredit, cx, h - 44, 160U);
+    drawText(pixels, width, height, kSmallFont, kSplashWatermark, cx, h - 20, 115U);
 }
 
 #if defined(_WIN32)
@@ -239,12 +202,13 @@ EvoSplash::EvoSplash()
       want_visible_(false),
       video_ready_(false),
       show_started_ms_(0U),
+      min_show_ms_(0U),
       wake_read_fd_(-1),
       wake_write_fd_(-1) {}
 EvoSplash::~EvoSplash() {}
 bool EvoSplash::start(const EvoSplashConfig&) { return false; }
 void EvoSplash::stop() {}
-void EvoSplash::show() {}
+void EvoSplash::show(uint32_t /*min_show_ms*/) {}
 void EvoSplash::hide(bool) {}
 void EvoSplash::onVideoReady() {}
 void EvoSplash::setVideoReady(bool) {}
@@ -638,6 +602,7 @@ EvoSplash::EvoSplash()
       want_visible_(false),
       video_ready_(false),
       show_started_ms_(0U),
+      min_show_ms_(0U),
       wake_read_fd_(-1),
       wake_write_fd_(-1) {}
 
@@ -712,7 +677,7 @@ void EvoSplash::stop() {
     shown_ = false;
 }
 
-void EvoSplash::show() {
+void EvoSplash::show(uint32_t min_show_ms) {
     {
         LockGuard lock(mu_);
         if (!started_) {
@@ -722,6 +687,7 @@ void EvoSplash::show() {
             want_visible_ = true;
             video_ready_ = false;
             show_started_ms_ = monotonicMs();
+            min_show_ms_ = min_show_ms;
         }
     }
     wake();
@@ -831,11 +797,9 @@ void EvoSplash::run() {
             if (!running_) {
                 break;
             }
-            if (want_visible_ && video_ready_ && show_started_ms_ != 0U) {
-                const uint64_t elapsed = monotonicMs() - show_started_ms_;
-                if (elapsed >= cfg_.min_show_ms) {
-                    want_visible_ = false;
-                }
+            if (want_visible_ &&
+                !staysUp(cur_visible, video_ready_, monotonicMs() - show_started_ms_, min_show_ms_)) {
+                want_visible_ = false;
             }
             want = want_visible_;
         }
@@ -843,7 +807,12 @@ void EvoSplash::run() {
         if (want) {
             if (w.present(false) && !cur_visible) {
                 ilm.raiseSurface(cfg_.surface_id, cfg_.layer_id);
-                if (ilm.setSurfaceVisibility(cfg_.surface_id, true)) {
+                bool late = false;  // raising takes a while: the picture can be up by now
+                {
+                    LockGuard lock(mu_);
+                    late = !want_visible_ || video_ready_;
+                }
+                if (!late && ilm.setSurfaceVisibility(cfg_.surface_id, true)) {
                     cur_visible = true;
                 }
             }

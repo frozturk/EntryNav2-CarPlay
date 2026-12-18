@@ -22,12 +22,13 @@
 namespace carplay {
 namespace platform {
 
+static const uint32_t kSplashMinShowMs = 3000U;
+
 struct EvoSplashConfig {
     uint32_t surface_id;
     uint32_t layer_id;
     uint32_t screen_w;
     uint32_t screen_h;
-    uint32_t min_show_ms;
     std::string ilm_ctl_path;
     std::string compositor_conf_path;
 
@@ -36,7 +37,6 @@ struct EvoSplashConfig {
           layer_id(kDefaultCarPlayLayerId),
           screen_w(800U),
           screen_h(480U),
-          min_show_ms(3000U),
           ilm_ctl_path(),
           compositor_conf_path() {}
 };
@@ -72,10 +72,16 @@ public:
     bool start(const EvoSplashConfig& cfg);
     void stop();
 
-    /// Shows the splash screen.
-    void show();
+    /// Shows the splash screen until the picture is ready, and for at least `min_show_ms` once it
+    /// is on screen. Never covers a picture that is ready before the splash got on screen.
+    void show(uint32_t min_show_ms);
 
-    /// Requests hiding the splash screen once `min_show_ms` has elapsed since show().
+    /// Whether a wanted splash stays up.
+    static bool staysUp(bool on_screen, bool video_ready, uint64_t elapsed_ms, uint32_t min_show_ms) {
+        return !video_ready || (on_screen && elapsed_ms < min_show_ms);
+    }
+
+    /// Requests hiding the splash screen once the minimum time has elapsed since show().
     /// If `immediate` is true (e.g. CarPlay stepping aside), hides right away.
     void hide(bool immediate = false);
 
@@ -105,6 +111,7 @@ private:
     bool want_visible_;
     bool video_ready_;
     uint64_t show_started_ms_;
+    uint32_t min_show_ms_;
     EvoSplashConfig cfg_;
     int wake_read_fd_;
     int wake_write_fd_;

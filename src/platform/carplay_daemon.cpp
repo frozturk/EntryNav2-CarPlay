@@ -22,6 +22,9 @@ namespace platform {
 
 namespace {
 
+/// How long the phone may take to open its screen stream again before CarPlay counts as gone.
+const int64_t kStreamRestartMs = 4000;
+
 int daemonPid() {
 #ifndef _WIN32
     return static_cast<int>(getpid());
@@ -94,7 +97,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       volume_state_(),
       pill_(),
       splash_(),
-      splash_shown_for_session_(false),
+      splash_shown_once_(false),
       media_press_(),
       cmd_mu_(),
       cmd_queue_(),
@@ -815,7 +818,13 @@ void CarPlayDaemon::stepVisibility() {
     const bool active = hasActiveSession();
     const bool peer_busy = peerProjectionOnScreen(now_mono_ms);
     const bool video_grace =
-        (video_stopped_at_ms_ > 0 && now_mono_ms - video_stopped_at_ms_ < 4000);
+        (video_stopped_at_ms_ > 0 && now_mono_ms - video_stopped_at_ms_ < kStreamRestartMs);
+    if (video_running_ && video_stopped_at_ms_ > 0 && !video_grace) {
+        // The phone closed the screen stream and did not open it again: the splash takes over.
+        video_sink_.onScreenStreamActive(110, false);
+        video_running_ = false;
+        video_stopped_at_ms_ = now_mono_ms;
+    }
     const bool video_ok =
         !config_.enable_video || video_running_ || splash_.visible() || video_grace;
     const bool on_screen = active && focus_ && !reverse_gear_ && !pdc_active_ && !peer_busy && video_ok;
@@ -827,6 +836,7 @@ void CarPlayDaemon::stepVisibility() {
 
     bool picture_up = pic.shown;
     bool picture_started = active;
+    const bool has_picture = !config_.enable_video || (video_running_ && video_.hasPicture());
 
     if (config_.enable_video && video_running_) {
         video_.setVisible(pic.shown);
@@ -850,12 +860,11 @@ void CarPlayDaemon::stepVisibility() {
         !splashAllowed(on_screen, pic.shown, !config_.enable_video || video_running_)) {
         splash_.hide(true);
     } else {
-        if (!splash_shown_for_session_ || !video_running_) {
-            splash_.show();
-            splash_shown_for_session_ = true;
+        if (!has_picture) {
+            splash_.show(splash_shown_once_ ? 0U : kSplashMinShowMs);
+            splash_shown_once_ = true;
         }
-        splash_.setVideoReady(
-            (!config_.enable_video || video_running_) && pic.shown && picture_up && picture_started);
+        splash_.setVideoReady(has_picture && pic.shown && picture_up);
     }
 
     if (!pic.shown) {
@@ -1357,11 +1366,19 @@ void CarPlayDaemon::onScreenStreamActive(int32_t type, bool active) {
     } else if (type == 110) {
         stream_started_ms_ = 0;
         last_keyframe_req_ms_ = 0;
+        video_stopped_at_ms_ = monotonicMillis();
+        if (video_running_ && hasActiveSession()) {
+            // Dongles and iOS close and reopen the screen stream shortly after connecting. The
+            // decoder takes 2-3 s to set up again, so it stays with the last picture on screen;
+            // stepVisibility() stops it when the stream does not return.
+            CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: screen stream closed by the phone; keeping the picture");
+            stepVisibility();
+            return;
+        }
     }
     video_sink_.onScreenStreamActive(type, active);
     if (type == 110 && !active) {
         video_running_ = false;
-        video_stopped_at_ms_ = monotonicMillis();
     }
     stepVisibility();
 }
@@ -1438,7 +1455,7 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
     const uint32_t now_ms = static_cast<uint32_t>(now_mono_ms);
     const bool active = hasActiveSession();
     const bool video_grace =
-        (video_stopped_at_ms_ > 0 && now_mono_ms - video_stopped_at_ms_ < 4000);
+        (video_stopped_at_ms_ > 0 && now_mono_ms - video_stopped_at_ms_ < kStreamRestartMs);
     const bool video_ok =
         !config_.enable_video || video_running_ || splash_.visible() || video_grace;
     const bool peer_busy = peerProjectionOnScreen(now_mono_ms);

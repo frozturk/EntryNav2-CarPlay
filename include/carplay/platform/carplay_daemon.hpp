@@ -403,7 +403,7 @@ private:
     VolumeState volume_state_;
     EvoPill pill_;
     EvoSplash splash_;
-    bool splash_shown_for_session_;
+    bool splash_shown_once_;
     MediaDoublePress media_press_;
 
     Mutex cmd_mu_;
@@ -417,7 +417,7 @@ private:
     bool ddp_was_stopped_;
     bool ddp_needs_reboot_;
     bool video_running_;
-    int64_t video_stopped_at_ms_;
+    int64_t video_stopped_at_ms_;  ///< the phone closed the screen stream; 0 = open
     bool session_focus_initialized_;
     bool focus_;
     bool await_show_;

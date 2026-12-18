@@ -165,6 +165,12 @@ if [ ! -f "$MANIFEST" ]; then
         [ "$DRY_RUN" -eq 1 ] || rm -f "$R/$UDEV_RULE_REL"
         UDEV_RULE_REMOVED=1
     fi
+    for p in "$R/etc/systemd/system/entry-carplay.service" "$R"/etc/systemd/system/*.wants/entry-carplay.service; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            log_act "rm -f $p"
+            [ "$DRY_RUN" -eq 1 ] || rm -f "$p"
+        fi
+    done
     if [ "$KEEP_DATA" -eq 0 ] && [ -e "$R/var/local/data/CarPlay" ]; then
         log_act "rm -rf $R/var/local/data/CarPlay"
         [ "$DRY_RUN" -eq 1 ] || rm -rf "$R/var/local/data/CarPlay"

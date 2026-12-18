@@ -51,6 +51,12 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY 
 - **Copyright:** Copyright (c) 2017-2023 Loup Vaillant, Michael Savage, Fabio Scotoni
 - Redistribution and use in source and binary forms, with or without modification, are permitted provided that the above copyright notice and disclaimer are retained.
 
+### Roboto Condensed
+- **Source:** <https://github.com/googlefonts/roboto-classic>
+- **License:** SIL Open Font License 1.1 (<https://openfontlicense.org>)
+- **Copyright:** Copyright 2011 The Roboto Project Authors
+- **Scope:** the letters of the startup screen are pictures drawn from this font (`src/platform/splash_font.inc`). The font file itself is not included.
+
 ---
 
 ## Trademark & Independence Notice

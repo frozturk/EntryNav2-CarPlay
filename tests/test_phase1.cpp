@@ -575,16 +575,16 @@ bool testAirPlayHidAndZbe3Mapping() {
     int32_t media = MEDIA_NONE;
     int32_t tel = TELEPHONY_NONE;
     mapZbe3ToCarPlay(hw, knob, media, tel);
-    // Up tilt adds -1 to the rotary -2 (reference D-pad -> wheel convention).
-    CHECK(knob.select && knob.home && knob.back && knob.wheel == -3 && knob.x == 0 && knob.y == 0);
+    // Up tilt drives Y = -1 while rotary_delta -2 drives wheel = -2.
+    CHECK(knob.select && knob.home && knob.back && knob.wheel == -2 && knob.x == 0 && knob.y == -1);
     CHECK(media == MEDIA_PLAY_PAUSE);
     CHECK(tel == TELEPHONY_HOOK_SWITCH);
 
     const std::vector<uint8_t> krep = knobReport(knob);
     CHECK(krep.size() == 4U);
     CHECK(krep[0] == 0x07U);  // Select | Home<<1 | Back<<2
-    CHECK(krep[1] == 0U && krep[2] == 0U);
-    CHECK(static_cast<int8_t>(krep[3]) == -3);
+    CHECK(krep[1] == 0U && static_cast<int8_t>(krep[2]) == -1);
+    CHECK(static_cast<int8_t>(krep[3]) == -2);
 
     const std::vector<uint8_t> mrep = mediaReport(MEDIA_NEXT);
     CHECK(mrep.size() == 1U && mrep[0] == 4U);

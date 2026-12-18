@@ -1616,12 +1616,13 @@ struct PairedRig {
 // channel followed by everything written to the event channel. The byte-at-a-time run must match too.
 // Re-pinned in Phase 3 F3-P1: the F20 profile now advertises 44.1 kHz LPCM-only audioFormats in /info
 // (plaintext and encrypted phase) and the golden path negotiates 44.1 kHz LPCM (feedback sampleRate).
+// Re-pinned after 6.5" screen physical height update (85 -> 80 mm) in /info.
 const char* const kPinPlainPhase =
-    "e9271490b78b0c0c5d01e448ba38d9df9efe36815bf982793f4ddd6970bfe79b"
-    "23fbb7ed2323233bfbe7dd532560e53765f8c96d9fd09295716d2169502cc3bc";
+    "7b2c2eeef5160045f9251d834132377da1165e347f21f7af157d79f4d023c140"
+    "c4799d66f1d9d55b68425bed68df514163ef20cfcc1183e3940b40a216a3637e";
 const char* const kPinEncryptedTranscript =
-    "e47d033286eda92cd64470040efa344c00d626c1b9ac03ebaf7657973bad73de"
-    "f068c36f8958f5d10d9f811df6ae6a93329fadf9ef21a6f5a46957a9f08f4f06";
+    "4c965d8dba76dbdfbe50f9e5bad6127d613f958a8b18943c7a270bcd19562fdc"
+    "714d2444b0ecf2634358fdb42d1f88807ec22e59aa2e099cd6510fbaa2b4eacb";
 
 }  // namespace
 

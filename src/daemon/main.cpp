@@ -7,6 +7,7 @@
 #include <string.h>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -19,6 +20,7 @@
 #include "carplay/platform/compat_check.hpp"
 #include "carplay/platform/evo_wlan.hpp"
 #include "carplay/platform/file_util.hpp"
+#include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/log_copy.hpp"
 #include "carplay/platform/net_compat.hpp"
@@ -120,6 +122,7 @@ struct CliOverrides {
     bool install_update;
     bool compat_mode;
     bool compat_mfi_read;
+    bool service_mode;
     bool has_port;
     uint16_t port;
     bool has_data_dir;
@@ -164,6 +167,7 @@ struct CliOverrides {
           install_update(false),
           compat_mode(false),
           compat_mfi_read(false),
+          service_mode(false),
           has_port(false),
           port(7000U),
           has_data_dir(false),
@@ -248,6 +252,7 @@ int main(int argc, char** argv) {
             cli.compat_mfi_read = true;
         } else if (strcmp(arg, "--service") == 0) {
             // Accepted for supervisor invocation (`carplayd --service`).
+            cli.service_mode = true;
         } else if (strcmp(arg, "--port") == 0 && val != NULL) {
             unsigned long p = 0;
             if (!parseUint(val, 65535UL, p)) {
@@ -438,6 +443,37 @@ int main(int argc, char** argv) {
         fflush(stdout);
         return report.exitCode();
     }
+
+#ifndef _WIN32
+    // Redirect stdout/stderr to carplayd.log (when keep_logs/maintenance is present)
+    // or /tmp/entry-carplay-service.log when launched by systemd (--service) without
+    // an already-redirected file descriptor.
+    if (cli.service_mode && !isatty(STDERR_FILENO)) {
+        struct stat st;
+        const bool already_file_or_pipe =
+            (fstat(STDERR_FILENO, &st) == 0) && (S_ISREG(st.st_mode) || S_ISFIFO(st.st_mode));
+        if (!already_file_or_pipe) {
+            const std::string keep_marker = carplay::platform::joinPath(cli.data_dir, "keep_logs");
+            const std::string maint_marker = carplay::platform::joinPath(cli.data_dir, "maintenance");
+            const std::string kept_log = carplay::platform::joinPath(cli.data_dir, "carplayd.log");
+            const std::string kept_old = carplay::platform::joinPath(cli.data_dir, "carplayd.old.log");
+            const std::string ram_log = cli.has_runtime_dir
+                ? carplay::platform::joinPath(cli.runtime_dir, "entry-carplay-service.log")
+                : std::string("/tmp/entry-carplay-service.log");
+            const char* chosen_log = NULL;
+            const int log_fd = carplay::platform::openServiceLogFd(
+                keep_marker.c_str(), maint_marker.c_str(), kept_log.c_str(), kept_old.c_str(),
+                ram_log.c_str(), &chosen_log);
+            if (log_fd >= 0) {
+                dup2(log_fd, STDOUT_FILENO);
+                dup2(log_fd, STDERR_FILENO);
+                if (log_fd > STDERR_FILENO) {
+                    close(log_fd);
+                }
+            }
+        }
+    }
+#endif
 
     // 0. Never run real-time: drop an RT policy inherited from the spawning HMI thread before any
     //    worker thread exists (visit 5 RT throttling; carplayd is poll()/reactor driven).

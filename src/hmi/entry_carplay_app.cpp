@@ -1450,8 +1450,11 @@ void writeVehicleCodingFiles() {
     void* const srv = usage_get(&usage);
     void** const vtbl = srv ? *reinterpret_cast<void***>(srv) : NULL;
     if (vtbl == NULL || vtbl[3] == NULL) {
+        appLog("coding: IHmiVariantServer unavailable (srv=%p)", srv);
         return;
     }
+    appLog("coding: reading IHmiVariantServer (srv=%p, vtbl3=%p, vtbl21=%p)",
+           srv, vtbl[3], vtbl[21]);
     IsVariantSetFn is_set = NULL;
     memcpy(&is_set, &vtbl[3], sizeof(is_set));
 
@@ -2155,6 +2158,132 @@ bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
     }
 }
 
+struct VoiceListenerState {
+    bool probed;
+    bool available;
+    bool speech_detached;
+    bool a4a_detached;
+    void* (*get_proc_unit)();
+    const uint16_t* event_group;
+    void* speech_fn;
+    void** speech_inst_ptr;
+    void* a4a_fn;
+    void* (*by_name)(const char*);
+};
+
+VoiceListenerState g_voice = {false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL};
+
+void initVoiceListenerApi() {
+    if (g_voice.probed) {
+        return;
+    }
+    g_voice.probed = true;
+#ifndef _WIN32
+    if (g_fw_injected) {
+        return;
+    }
+    void* s_pu = dlsym(RTLD_DEFAULT, "_Z14getHmiProcUnitv");
+    void* s_eg = dlsym(RTLD_DEFAULT, "_ZN22CHmiMFLControllerEvent10EVENTGROUPE");
+    void* s_sp_fn = dlsym(RTLD_DEFAULT, "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent");
+    void* s_sp_in = dlsym(RTLD_DEFAULT, "_ZN16TDeviceSingletonIN6Speech25CDevControllerInteractionEE11s_pInstanceE");
+    void* s_a4_fn = dlsym(RTLD_DEFAULT, "_ZN19CDevA4AVoiceSession10onMFLEventEPK9CHmiEvent");
+    void* s_bn = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
+    if (!s_pu || !s_eg || !s_sp_fn || !s_sp_in) {
+        return;
+    }
+    memcpy(&g_voice.get_proc_unit, &s_pu, sizeof(g_voice.get_proc_unit));
+    g_voice.event_group = static_cast<const uint16_t*>(s_eg);
+    g_voice.speech_fn = s_sp_fn;
+    g_voice.speech_inst_ptr = static_cast<void**>(s_sp_in);
+    g_voice.a4a_fn = s_a4_fn;
+    if (s_bn != NULL) {
+        memcpy(&g_voice.by_name, &s_bn, sizeof(g_voice.by_name));
+    }
+    g_voice.available = true;
+#endif
+}
+
+bool callProcUnitEvent(bool attach, void* target, void* fn_ptr) {
+#ifdef _WIN32
+    (void)attach;
+    (void)target;
+    (void)fn_ptr;
+    return false;
+#else
+    if (!g_voice.available || !target || !fn_ptr || !g_voice.get_proc_unit || !g_voice.event_group) {
+        return false;
+    }
+    void* const unit = g_voice.get_proc_unit();
+    void** const vtbl = unit ? *reinterpret_cast<void***>(unit) : NULL;
+    const size_t slot = attach ? 9U : 10U;
+    if (vtbl == NULL || vtbl[slot] == NULL) {
+        return false;
+    }
+    struct BmwMemberFn {
+        uintptr_t ptr;
+        ptrdiff_t adj;
+    };
+    typedef void (*ProcUnitEventFn)(void* unit, void* target, BmwMemberFn fn,
+                                    uint16_t group, uint16_t subtype);
+    ProcUnitEventFn call_fn = NULL;
+    memcpy(&call_fn, &vtbl[slot], sizeof(call_fn));
+    BmwMemberFn mfn;
+    mfn.ptr = reinterpret_cast<uintptr_t>(fn_ptr);
+    mfn.adj = 0;
+    call_fn(unit, target, mfn, *g_voice.event_group, 0xFFFFU);
+    return true;
+#endif
+}
+
+void* resolveA4AVoiceSession() {
+#ifdef _WIN32
+    return NULL;
+#else
+    if (!g_voice.by_name) {
+        return NULL;
+    }
+    typedef void* (*CacheEntryFn)(void* cache);
+    void* const cache = g_voice.by_name("IDevA4AVoiceSession");
+    void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
+    if (cache_vtbl == NULL || cache_vtbl[2] == NULL) {
+        return NULL;
+    }
+    CacheEntryFn get_entry = NULL;
+    memcpy(&get_entry, &cache_vtbl[2], sizeof(get_entry));
+    void* const entry = get_entry(cache);
+    if (entry == NULL) {
+        return NULL;
+    }
+    void** const inst = reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
+    return *inst;
+#endif
+}
+
+void syncVoiceListeners(bool want_speech_detached, bool want_a4a_detached) {
+    initVoiceListenerApi();
+    if (!g_voice.available) {
+        return;
+    }
+    if (want_speech_detached != g_voice.speech_detached &&
+        g_voice.speech_inst_ptr != NULL && *g_voice.speech_inst_ptr != NULL) {
+        if (callProcUnitEvent(!want_speech_detached, *g_voice.speech_inst_ptr, g_voice.speech_fn)) {
+            g_voice.speech_detached = want_speech_detached;
+            appLog("voice_key: speech listener %s", want_speech_detached ? "detached" : "attached");
+        }
+    }
+    if (want_a4a_detached != g_voice.a4a_detached && g_voice.a4a_fn != NULL) {
+        void* const a4a_inst = resolveA4AVoiceSession();
+        if (a4a_inst != NULL) {
+            if (callProcUnitEvent(!want_a4a_detached, a4a_inst, g_voice.a4a_fn)) {
+                g_voice.a4a_detached = want_a4a_detached;
+                appLog("voice_key: a4a listener %s", want_a4a_detached ? "detached" : "attached");
+            }
+        } else if (!want_a4a_detached) {
+            g_voice.a4a_detached = false;
+        }
+    }
+}
+
 bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
     try {
         const bool visible = parcelBool(p);
@@ -2164,6 +2293,7 @@ bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
             g_page_visible = visible;
             logTouchAction(g_touch.shown(visible, g_hold.pictureKeptAside(), &touchPortKeptOnce));
         }
+        syncVoiceListeners(visible && !g_hold.pictureKeptAside(), g_voice.a4a_detached);
         return true;
     } catch (...) {
         appLog("onCarPlayVisible: caught unexpected exception");
@@ -2537,6 +2667,7 @@ void statusRun(void*) {
         }
 
         g_hold.poll(d, monoSeconds());
+        syncVoiceListeners(g_hold.pictureOnTop(d), connected);
         {
             TouchLock lock;
             logTouchAction(g_touch.poll(g_page_visible, g_hold.pictureOnTop(d), &touchPortKeptOnce));
@@ -2625,6 +2756,7 @@ void appOnError(void*, unsigned code, const BmwBasicStringChar& text) {
 
 void appOnFinalize(void* self) {
     try {
+        syncVoiceListeners(false, false);
         setHomeCarPlayBarVisible(false);
         g_run_app = NULL;
         {
@@ -2646,6 +2778,7 @@ void* createApp(void* dispatcher, const char* name, const void* params, const vo
         mkdir(g_data_dir, 0755);
 #endif
         if (isAppDisabledInDir(g_data_dir)) {
+            appLog("createApp: disabled via app.disable");
             return NULL;
         }
         // Refusals that cannot crash the host come before the crash guard, so they
@@ -2658,6 +2791,7 @@ void* createApp(void* dispatcher, const char* name, const void* params, const vo
             return NULL;
         }
         if (!crashGuardAllowsInDir(g_data_dir, static_cast<long>(time(NULL)))) {
+            appLog("createApp: blocked by crash guard");
             return NULL;
         }
 
@@ -2670,9 +2804,11 @@ void* createApp(void* dispatcher, const char* name, const void* params, const vo
 
         BmwBasicStringChar app_name;
         app_name.data = NULL;
+        appLog("createApp: constructing PluginApp (name=%s)", name ? name : "EntryCarPlay");
         g_fw.bstr_ctor_cstr(&app_name, name ? name : "EntryCarPlay");
         g_fw.plugin_app_ctor(mem, dispatcher, &app_name, 1U, 0U, 1, params, config);
         g_fw.bstr_dtor(&app_name);
+        appLog("createApp: PluginApp constructed (%p)", mem);
 
         void** base = *reinterpret_cast<void***>(mem);
         if (base != NULL) {

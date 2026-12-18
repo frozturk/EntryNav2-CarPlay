@@ -438,15 +438,24 @@ bool removeModule() {
     return false;
 }
 
-bool waitForEp0() {
+void mountFfs() {
+    mkdir(g_ffs_dir, 0755);
+    mount("carlife", g_ffs_dir, "functionfs", 0, "mode=0770");  // fails if udev was faster
+}
+
+/// `udev_mounts`: the car had g_ffs loaded, so its udev rules normally mount FunctionFS. On
+/// firmware that does not load g_ffs (201708081739) they did not: mount right away.
+bool waitForEp0(bool udev_mounts) {
     const std::string ep0 = std::string(g_ffs_dir) + "/ep0";
+    if (!udev_mounts) {
+        mountFfs();
+    }
     for (int i = 0; i < 40 && !g_stop; ++i) {
         if (access(ep0.c_str(), F_OK) == 0) {
             return true;
         }
-        if (i == 20) {  // udev did not do it
-            mkdir(g_ffs_dir, 0755);
-            mount("carlife", g_ffs_dir, "functionfs", 0, "mode=0770");
+        if (i == 20) {  // udev did not do it, or undid ours while handling the module unload
+            mountFfs();
         }
         sleepMs(100);
     }
@@ -495,9 +504,19 @@ bool findDongle(std::string& node, std::string& sysfs) {
     return found;
 }
 
+/// After a failed mode change: without a UDC the kernel has no device-mode side on this port (host
+/// only); with one, it ignored or undid the request.
+void noteControllerState() {
+    const std::string mode = readText(DWC3_DEBUG "mode");
+    note("controller state: mode reads '%s', /sys/class/udc/48890000.usb %s", mode.c_str(),
+         access("/sys/class/udc/48890000.usb", F_OK) == 0 ? "exists" : "is missing");
+}
+
 bool setControllerMode(const char* want) {
     if (!writeText(DWC3_DEBUG "mode", want)) {
-        note("controller mode write: %s", strerror(errno));
+        const int err = errno;
+        note("controller mode write '%s': %s", want, strerror(err));
+        noteControllerState();
         return false;
     }
     for (int i = 0; i < 20; ++i) {
@@ -507,6 +526,7 @@ bool setControllerMode(const char* want) {
         }
     }
     note("controller did not switch to %s", want);
+    noteControllerState();
     return false;
 }
 
@@ -540,7 +560,7 @@ bool swapRoles() {
         return false;
     }
     g_shared->module_changed = 1;
-    if (!waitForEp0()) {
+    if (!waitForEp0(was_loaded)) {
         note("FunctionFS did not mount");
         return false;
     }
@@ -1079,8 +1099,15 @@ int supervise(const std::string& data_dir, bool local) {
         sleepMs(1000);
         drainKernelLog(kmsg);
     }
-    note(restored ? "host mode and stock module restored"
-                  : "NOT restored: reboot the head unit");
+    if (!restored) {
+        note("NOT restored: reboot the head unit");
+    } else if (!g_shared->module_changed) {
+        note("nothing to restore: controller mode and stock module were not changed");
+    } else if (g_shared->stock_module_was_loaded) {
+        note("host mode and stock module restored");
+    } else {
+        note("host mode restored, patched module removed (g_ffs was not loaded before)");
+    }
     if (restored && trial_open) {
         removeFile(trial);
         syncDirectory(data_dir);

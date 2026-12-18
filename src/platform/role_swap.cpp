@@ -348,7 +348,11 @@ bool RoleSwapUsbHost::requestCarPlayModeSwitch(const AppleCarPlaySwitchRequest& 
     CARPLAY_LOG_INFO(kTag, "device rejects 0xC0/0x52 but offers a USB role swap: switching the "
                            "head unit to USB device mode (attempt %u)", failed_swaps_ + 1U);
     mode_ = kPending;
-    scheduleTimer(0);  // runs after the caller has closed the device
+    // Now, not in launchHelper(): the next hotplug poll would open the dongle again, and the bridge
+    // would take it for a device that came back without CarPlay interfaces and cancel the swap.
+    // No open handle and no polling either while the host controller goes away.
+    real_->stop();
+    scheduleTimer(0);  // runs after the caller has dropped its device state
     return true;
 }
 
@@ -379,12 +383,14 @@ void RoleSwapUsbHost::onTimer(uint32_t timer_id) {
 }
 
 void RoleSwapUsbHost::launchHelper() {
-    real_->stop();  // no open handle and no polling while the host controller goes away
     ++failed_swaps_;
     int fds[3] = {-1, -1, -1};
     if (!launcher_->launch(fds)) {
         mode_ = kRestoring;
         scheduleTimer(1000);
+        if (listener_ != NULL) {
+            listener_->onUsbDeviceRemoved();  // as in endSession()
+        }
         return;
     }
     control_.fd = fds[0];
@@ -393,7 +399,7 @@ void RoleSwapUsbHost::launchHelper() {
     mode_ = kStarting;
     if (!reactor_->add(control_.fd, &control_, kPollIn) || !reactor_->add(iap_.fd, &iap_, kPollIn) ||
         !reactor_->add(ncm_.fd, &ncm_, kPollIn)) {
-        endSession("no free reactor slot", false);
+        endSession("no free reactor slot", true);
     }
 }
 
@@ -437,13 +443,14 @@ void RoleSwapUsbHost::endSession(const char* why, bool notify) {
     if (mode_ != kStarting && mode_ != kGadget) {
         return;
     }
-    const bool announced = mode_ == kGadget;
     CARPLAY_LOG_INFO(kTag, "leaving USB device mode: %s", why);
     ++session_;
     closeSockets();  // the helper sees end of file and restores host mode
     mode_ = kRestoring;
     scheduleTimer(250);
-    if (announced && notify && listener_ != NULL) {
+    // Also without an announced device: the bridge still waits for the accepted swap and would
+    // not ask the dongle again when it is back on the host bus.
+    if (notify && listener_ != NULL) {
         listener_->onUsbDeviceRemoved();
     }
 }

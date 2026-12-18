@@ -86,6 +86,17 @@ int decodeTelephoneButton(const VmostMsgView& m) {
     return decodeMflButton(m, kMflTelephoneFkt);
 }
 
+int decodeSearchSwitch(const VmostMsgView& m) {
+    if (m.fblock != kVolumeFblock || m.inst != kVolumeMflInstance || m.fkt != kMflSearchFkt ||
+        m.op != kMostOpStatus || m.data == NULL || m.len < 1U) {
+        return -1;
+    }
+    if (m.data[0] <= 2U) {
+        return static_cast<int>(m.data[0]);
+    }
+    return -1;
+}
+
 int decodePttButton(const VmostMsgView& m) {
     return decodeMflButton(m, kMflPttFkt);
 }
@@ -162,6 +173,7 @@ EvoKnob::EvoKnob()
       tel_forwarded_(false),
       ptt_down_(false),
       ptt_forwarded_(false),
+      mfl_skip_state_(0U),
       sent_push_(false),
       sent_buttons_(0U),
       hard_key_down_(0U),
@@ -196,6 +208,11 @@ void EvoKnob::setMflTelephoneCallback(MflButtonCallback cb, void* user) {
 void EvoKnob::setMflPttCallback(MflButtonCallback cb, void* user) {
     detail::EvoStateLock lock(state_sync_);
     mfl_ptt_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
+}
+
+void EvoKnob::setMflSkipCallback(MflSkipCallback cb, void* user) {
+    detail::EvoStateLock lock(state_sync_);
+    mfl_skip_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
 }
 
 void EvoKnob::setHardKeyCallback(HardKeyCallback cb, void* user) {
@@ -604,6 +621,28 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                     mfl_ptt_slot_.exitLocked(tid, gen, state_sync_);
                 }
             }
+            return;
+        }
+
+        const int skip = decodeSearchSwitch(m);
+        if (skip >= 0 && static_cast<uint8_t>(skip) != mfl_skip_state_) {
+            mfl_skip_state_ = static_cast<uint8_t>(skip);
+            MflSkipCallback cb = NULL;
+            void* user = NULL;
+            uint64_t gen = 0U;
+            const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
+            bool entered = false;
+            {
+                detail::EvoStateLock lock(state_sync_);
+                if (mode_ == kInputForward) {
+                    entered = mfl_skip_slot_.tryEnterLocked(tid, cb, user, gen);
+                }
+            }
+            if (entered) {
+                cb(skip, user);
+                detail::EvoStateLock lock(state_sync_);
+                mfl_skip_slot_.exitLocked(tid, gen, state_sync_);
+            }
         }
         return;
     }
@@ -974,6 +1013,11 @@ void EvoKnob::run() {
                     VmostMsgOut pm;
                     buildVmostGet(pm, kVolumeFblock, kVolumeMflInstance, kMflPttFkt, dummy);
                     if (vmost_.send(&pm) == 0) {
+                        ++gets_;
+                    }
+                    VmostMsgOut sm;
+                    buildVmostGet(sm, kVolumeFblock, kVolumeMflInstance, kMflSearchFkt, dummy);
+                    if (vmost_.send(&sm) == 0) {
                         ++gets_;
                     }
                 }

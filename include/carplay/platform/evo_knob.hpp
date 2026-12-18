@@ -215,6 +215,7 @@ static const uint16_t kVolumeCsFkt = 0xC01U;
 static const uint16_t kAudioButtonFkt = 0xC04U;
 static const uint16_t kVolumeMflFkt = 0x401U;
 static const uint16_t kMflTelephoneFkt = 0x400U;
+static const uint16_t kMflSearchFkt = 0x511U;
 static const uint16_t kMflPttFkt = 0x512U;
 static const uint8_t kAudioMasterFblock = 0x20U;
 static const uint8_t kAudioMasterInstance = 0x00U;
@@ -228,6 +229,9 @@ void normalizePushButtons(const uint8_t* in, size_t n, uint8_t* prev, uint8_t* o
 
 /// Decodes MFL 0x15.02 fkt 0x400 TelephoneButton: 1=pressed, 0=released, -1=other/no-info.
 int decodeTelephoneButton(const VmostMsgView& m);
+
+/// Decodes MFL 0x15.02 fkt 0x511 SearchSwitch1 (skip): 0=released, 1=previous, 2=next, -1=other.
+int decodeSearchSwitch(const VmostMsgView& m);
 
 /// Decodes MFL 0x15.02 fkt 0x512 PTTButton1 (voice/Siri): 1=pressed, 0=released, -1=other/no-info.
 int decodePttButton(const VmostMsgView& m);
@@ -306,6 +310,7 @@ public:
     typedef void (*EventCallback)(const CcsEvent& ev, void* user);
     typedef void (*Zbe3Callback)(const hid::Zbe3Event& hw, void* user);
     typedef void (*MflButtonCallback)(bool pressed, void* user);
+    typedef void (*MflSkipCallback)(int direction, void* user);
     typedef void (*HardKeyCallback)(CcsKey key, bool pressed, const char* name, void* user);
     /// Synchronous callback invoked on the vMOST receive thread as soon as an app-keeping
     /// key (`keep_carplay == true`: BACK, TILT_LEFT, MEDIA, NAV, COM outside call, or held
@@ -324,6 +329,7 @@ public:
     void setZbe3Callback(Zbe3Callback cb, void* user);
     void setMflTelephoneCallback(MflButtonCallback cb, void* user);
     void setMflPttCallback(MflButtonCallback cb, void* user);
+    void setMflSkipCallback(MflSkipCallback cb, void* user);
     void setHardKeyCallback(HardKeyCallback cb, void* user);
     void setAppKeyCallback(AppKeyCallback cb, void* user);
     void setVolumeCallback(VolumeCallback cb, void* user);
@@ -380,6 +386,7 @@ private:
     detail::EvoCallbackSlot<Zbe3Callback> zbe3_slot_;
     detail::EvoCallbackSlot<MflButtonCallback> mfl_tel_slot_;
     detail::EvoCallbackSlot<MflButtonCallback> mfl_ptt_slot_;
+    detail::EvoCallbackSlot<MflSkipCallback> mfl_skip_slot_;
     detail::EvoCallbackSlot<HardKeyCallback> hard_key_slot_;
     detail::EvoCallbackSlot<AppKeyCallback> app_key_slot_;
     detail::EvoCallbackSlot<VolumeCallback> vol_slot_;
@@ -411,6 +418,7 @@ private:
     bool tel_forwarded_;
     bool ptt_down_;
     bool ptt_forwarded_;
+    uint8_t mfl_skip_state_;
 
     bool sent_push_;
     uint8_t sent_buttons_;

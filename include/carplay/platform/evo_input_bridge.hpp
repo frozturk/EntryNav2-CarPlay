@@ -72,6 +72,7 @@ public:
     void setOwned(bool owned);
     void setPictureStarted(bool started);
     void setPhoneToIdrive(bool phone_to_idrive);
+    void setMediaSkipEnabled(bool enabled);
     void onSessionEnded();
 
     // Thread-safe submission (worker threads -> Reactor::post()).
@@ -79,6 +80,7 @@ public:
     bool submitZbe3(const hid::Zbe3Event& hw);
     bool submitMflTelephone(bool pressed);
     bool submitMflPtt(bool pressed);
+    bool submitMflSkip(int direction);
     bool submitHardKey(CcsKey key, bool pressed, const char* name);
     bool submitVolumeStep(unsigned steps, uint8_t direction);
     bool submitVolumeLevel(const VolumeLevel& level);
@@ -89,6 +91,7 @@ public:
     void handleZbe3(const hid::Zbe3Event& hw);
     void handleMflTelephone(bool pressed);
     void handleMflPtt(bool pressed);
+    void handleMflSkip(int direction);
     void handleHardKey(CcsKey key, bool pressed, const char* name);
 
     bool owned() const { return owned_; }
@@ -104,6 +107,7 @@ public:
     // Steering wheel voice key: a short press (released before kPttLongPressMs) starts Siri on its
     // release; a longer hold is left to iDrive (BMW's own long-press use), as factory CarPlay does.
     static const uint32_t kPttLongPressMs = 750U;
+    static const uint32_t kSkipLongPressMs = 1000U;
     typedef uint64_t (*MonoMsFn)();
     void setClockForTest(MonoMsFn fn) { now_ms_ = fn; }
 
@@ -120,12 +124,14 @@ private:
             kHardKey = 4,
             kVolumeStep = 5,
             kVolumeLevel = 6,
-            kAudioButton = 7
+            kAudioButton = 7,
+            kMflSkip = 8
         };
         Type type;
         TouchEventOut touch;
         hid::Zbe3Event zbe3;
         bool pressed;
+        int skip_dir;
         CcsKey key;
         const char* name;
         unsigned vol_steps;
@@ -135,6 +141,7 @@ private:
         QueuedItem()
             : type(kTouch),
               pressed(false),
+              skip_dir(0),
               key(kCcsKeyNone),
               name(NULL),
               vol_steps(0U),
@@ -147,6 +154,7 @@ private:
     static void zbe3Thunk(const hid::Zbe3Event& hw, void* user);
     static void mflTelThunk(bool pressed, void* user);
     static void mflPttThunk(bool pressed, void* user);
+    static void mflSkipThunk(int direction, void* user);
     static void hardKeyThunk(CcsKey key, bool pressed, const char* name, void* user);
     static void volStepThunk(unsigned steps, uint8_t dir, void* user);
     static void volLevelThunk(const VolumeLevel& level, void* user);
@@ -175,6 +183,9 @@ private:
     bool mfl_tel_down_;
     bool mfl_ptt_down_;
     uint64_t mfl_ptt_down_ms_;
+    bool media_skip_enabled_;
+    int mfl_skip_dir_;
+    uint64_t mfl_skip_down_ms_;
     MonoMsFn now_ms_;
 
     uint64_t touch_reports_sent_;

@@ -1017,6 +1017,9 @@ void CarPlayDaemon::stepAudioSource() {
         }
     }
     const AudioRouteState st = audio_routes_->state(kAudioRouteMedia);
+    if (input_bridge_ != NULL) {
+        input_bridge_->setMediaSkipEnabled(st == kRouteHeld);
+    }
     if (st == kRouteHeld) {
         speakers_worked_ = true;
     } else if (!speakers_worked_ && (st == kRouteRefused || st == kRouteFailed)) {

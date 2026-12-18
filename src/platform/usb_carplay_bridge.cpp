@@ -1099,7 +1099,14 @@ void UsbCarPlayBridge::pumpNcmOut() {
 }
 
 void UsbCarPlayBridge::onUsbDeviceRemoved() {
-    if (state_ == kBridgeStopped || state_ == kBridgeWaiting) {
+    if (state_ == kBridgeStopped) {
+        return;
+    }
+    if (state_ == kBridgeWaiting) {
+        // A failed USB role swap (RoleSwapUsbHost): the device that accepted the switch is gone and
+        // the next arrival is a new one, which needs its own mode switch request.
+        awaiting_reenum_from_switch_ = false;
+        switch_sent_for_device_ = false;
         return;
     }
     teardownDevice(true, false);

@@ -24,6 +24,7 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 ## Features
 
 - **USB CarPlay:** works on the reference car, with the controller, steering wheel buttons and reversing camera.
+- **Displays:** supports `6.5"` (`800×480`), `8.8"` (`1280×480`), and `10.25"` (`1440×540`) EntryNav2 screens automatically.
 - **Wireless CarPlay:** built in, but still being tested. Needs a head unit with Wi-Fi.
 - **Wireless CarPlay dongles:** experimental support for 2-in-1 USB dongles, off by default. See [Experimental settings](#experimental-settings).
 - **Sound:** music and calls play through the car's own Bluetooth. CarPlay can also play directly on the car's speakers, which is experimental and off by default.

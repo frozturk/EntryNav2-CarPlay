@@ -27,7 +27,9 @@ namespace platform {
 
 namespace {
 
-const char kSplashTitle[] = "Apple CarPlay";
+const char kSplashTitle[] = "CarPlay";
+const char kSplashSubtitle[] = "for EntryNav2";
+const char kSplashCredit[] = "Developed by Oguz Karcan";
 const char kSplashWatermark[] = "github.com/oguzkarcan";
 const char kSplashNotice[] = "Copyright (c) 2026 Oguz Karcan - EntryNav2-CarPlay";
 
@@ -41,10 +43,10 @@ const uint8_t kIntegrityKey[32] = {
 
 // Expected keyed BLAKE2b-256 digest of (kSplashTitle, kSplashWatermark, kSplashNotice, kGlyphs).
 const uint8_t kExpectedDigest[32] = {
-    0xa7, 0x05, 0x71, 0x00, 0xe9, 0x2a, 0xc3, 0xb9,
-    0xf5, 0x38, 0xe1, 0xb2, 0x65, 0xb1, 0x5b, 0xee,
-    0xe7, 0xdb, 0xce, 0x3b, 0x2a, 0x3e, 0xd4, 0x95,
-    0x16, 0x90, 0x08, 0x18, 0x6a, 0x8d, 0x02, 0x3c
+    0x99, 0x89, 0x91, 0x75, 0x54, 0x2a, 0x6e, 0xa3,
+    0xba, 0xd6, 0x32, 0xc4, 0x20, 0x8b, 0x43, 0x0d,
+    0x2b, 0x90, 0xe7, 0xa0, 0x99, 0x2b, 0xb1, 0x2e,
+    0x57, 0x0a, 0xa2, 0x07, 0xf9, 0xa3, 0x5b, 0x15
 };
 
 struct Glyph5x7 {
@@ -58,13 +60,21 @@ const Glyph5x7 kGlyphs[] = {
     {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c}},
     {'/', {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10}},
     {'-', {0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00}},
+    {'2', {0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f}},
     {'A', {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11}},
     {'C', {0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e}},
+    {'D', {0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e}},
+    {'E', {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f}},
+    {'K', {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}},
+    {'N', {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}},
+    {'O', {0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e}},
     {'P', {0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10}},
     {'a', {0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f}},
     {'b', {0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x1e}},
     {'c', {0x00, 0x00, 0x0e, 0x10, 0x10, 0x10, 0x0e}},
+    {'d', {0x01, 0x01, 0x0f, 0x11, 0x11, 0x11, 0x0f}},
     {'e', {0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e}},
+    {'f', {0x06, 0x09, 0x08, 0x1e, 0x08, 0x08, 0x08}},
     {'g', {0x00, 0x00, 0x0f, 0x11, 0x0f, 0x01, 0x0e}},
     {'h', {0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x11}},
     {'i', {0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e}},
@@ -75,8 +85,10 @@ const Glyph5x7 kGlyphs[] = {
     {'o', {0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e}},
     {'p', {0x00, 0x00, 0x1e, 0x11, 0x1e, 0x10, 0x10}},
     {'r', {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10}},
+    {'s', {0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e}},
     {'t', {0x08, 0x08, 0x1e, 0x08, 0x08, 0x09, 0x06}},
     {'u', {0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0f}},
+    {'v', {0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04}},
     {'y', {0x00, 0x00, 0x11, 0x11, 0x0f, 0x01, 0x0e}},
     {'z', {0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f}},
 };
@@ -252,43 +264,39 @@ void EvoSplash::renderFrame(uint32_t* pixels,
     const int32_t cx = static_cast<int32_t>(width / 2U);
     const int32_t cy = static_cast<int32_t>(height / 2U);
 
-    // Background + subtle radial glow.
-    for (uint32_t y = 0; y < height; ++y) {
-        const int32_t dy = static_cast<int32_t>(y) - cy;
-        for (uint32_t x = 0; x < width; ++x) {
-            const int32_t dx = static_cast<int32_t>(x) - cx;
-            const int32_t d2 = dx * dx + dy * dy;
-            uint32_t c = argb(255U, 10U, 14U, 23U);
-            if (d2 < 260 * 260) {
-                const uint32_t glow = static_cast<uint32_t>((260 * 260 - d2) * 28 / (260 * 260));
-                c = argb(255U,
-                         static_cast<uint8_t>(10U + glow / 2U),
-                         static_cast<uint8_t>(14U + glow),
-                         static_cast<uint8_t>(23U + glow * 2U));
-            }
-            pixels[y * width + x] = c;
-        }
+    // Pure black OEM-style background.
+    const uint32_t bg = argb(255U, 0U, 0U, 0U);
+    const uint32_t total = width * height;
+    for (uint32_t i = 0; i < total; ++i) {
+        pixels[i] = bg;
     }
 
-    // Title + permanent GitHub attribution watermark.
-    drawText(pixels, width, height, kSplashTitle, cx, cy - 52, 5, argb(255U, 248U, 250U, 252U));
-    drawText(pixels, width, height, kSplashWatermark, cx, cy + 4, 3,
-             argb(255U, 186U, 200U, 218U));
+    // Center title + subtitle (minimalist OEM aesthetic).
+    drawText(pixels, width, height, kSplashTitle, cx, cy - 52, 8, argb(255U, 245U, 245U, 247U));
+    drawText(pixels, width, height, kSplashSubtitle, cx, cy + 16, 3,
+             argb(255U, 142U, 142U, 147U));
 
-    // Sweeping animated progress bar at the bottom.
-    const int32_t bar_w = 300;
-    const int32_t bar_h = 8;
+    // Thin, subtle sweeping loading line below the subtitle.
+    const int32_t bar_w = 180;
+    const int32_t bar_h = 3;
     const int32_t bar_x = cx - bar_w / 2;
-    const int32_t bar_y = cy + 54;
-    fillRoundedRect(pixels, width, height, bar_x, bar_y, bar_w, bar_h, 4,
-                    argb(255U, 30U, 41U, 59U));
-    const int32_t seg_w = 84;
+    const int32_t bar_y = cy + 50;
+    fillRoundedRect(pixels, width, height, bar_x, bar_y, bar_w, bar_h, 1,
+                    argb(255U, 36U, 36U, 38U));
+    const int32_t seg_w = 54;
     const int32_t travel = bar_w - seg_w;
-    const int32_t pos = static_cast<int32_t>((frame_index * 8U) %
+    const int32_t pos = static_cast<int32_t>((frame_index * 6U) %
                                              static_cast<uint32_t>(travel * 2));
     const int32_t offset = pos <= travel ? pos : (travel * 2 - pos);
-    fillRoundedRect(pixels, width, height, bar_x + offset, bar_y, seg_w, bar_h, 4,
-                    argb(255U, 96U, 165U, 250U));
+    fillRoundedRect(pixels, width, height, bar_x + offset, bar_y, seg_w, bar_h, 1,
+                    argb(255U, 174U, 174U, 178U));
+
+    // Bottom attribution.
+    const int32_t h = static_cast<int32_t>(height);
+    drawText(pixels, width, height, kSplashCredit, cx, h - 56, 2,
+             argb(255U, 160U, 160U, 166U));
+    drawText(pixels, width, height, kSplashWatermark, cx, h - 30, 2,
+             argb(255U, 110U, 110U, 116U));
 }
 
 #if defined(_WIN32)

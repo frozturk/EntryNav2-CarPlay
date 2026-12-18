@@ -551,6 +551,38 @@ TEST_CASE(launchFailureFallsBackToHostMode) {
     CHECK_EQ(0, rig.listener.arrivals);
 }
 
+TEST_CASE(acceptedSwapStopsHostBeforeTheHelperStarts) {
+    Rig rig;
+    REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+    AppleCarPlaySwitchRequest req;
+    REQUIRE(rig.host.requestCarPlayModeSwitch(req));
+    // Before the reactor runs: a running host would open the dongle again (issue #17).
+    CHECK_EQ(1, rig.real.stops);
+    CHECK(!rig.host.isDeviceOpen());
+    rig.host.closeCurrentDevice();  // the bridge does this next; must not cancel the swap
+    pump(rig.reactor);
+    CHECK_EQ(1, rig.launcher.launches);
+    CHECK_EQ(1, rig.real.stops);
+}
+
+TEST_CASE(failedSwapIsReportedAsRemoval) {
+    for (int launch_fails = 0; launch_fails < 2; ++launch_fails) {
+        Rig rig;
+        rig.launcher.fail = launch_fails != 0;
+        REQUIRE(rig.host.start(rig.reactor, &rig.listener));
+        AppleCarPlaySwitchRequest req;
+        REQUIRE(rig.host.requestCarPlayModeSwitch(req));
+        pump(rig.reactor);
+        rig.launcher.closeHelper();  // ended before the dongle configured the gadget
+        for (int i = 0; i < 80 && rig.host.swapped(); ++i) {
+            rig.reactor.runOnce(20);
+        }
+        CHECK(!rig.host.swapped());
+        CHECK_EQ(0, rig.listener.arrivals);
+        CHECK_EQ(1, rig.listener.removals);
+    }
+}
+
 TEST_CASE(givesUpAfterRepeatedSwapsWithoutNetworkData) {
     Rig rig;
     REQUIRE(rig.host.start(rig.reactor, &rig.listener));
@@ -647,16 +679,45 @@ struct FakeTap : public TapPortInterface {
 };
 
 struct BridgeEvents : public UsbCarPlayBridgeListener {
-    BridgeEvents() : iap2(0), ncm(0), removed(0) {}
-    int iap2, ncm, removed;
+    BridgeEvents() : iap2(0), ncm(0), removed(0), errors(0) {}
+    int iap2, ncm, removed, errors;
     std::vector<uint8_t> rx;
     virtual void onIap2Ready(const usb::Iap2InterfaceSelection&) { ++iap2; }
     virtual void onIap2Data(const uint8_t* d, size_t n) { rx.insert(rx.end(), d, d + n); }
     virtual void onNcmReady(const std::string&, uint32_t, const uint8_t[6]) { ++ncm; }
     virtual void onDeviceRemoved() { ++removed; }
+    virtual void onBridgeError(const std::string&) { ++errors; }
 };
 
 }  // namespace
+
+// Issue #17: after a failed swap the bridge skipped the mode switch for the returning dongle and
+// reported an error, which cost a wired retry and doubled the backoff.
+TEST_CASE(bridgeRetriesSwapRightAfterAFailedOne) {
+    Rig rig;
+    FakeTap tap;
+    BridgeEvents ev;
+    UsbCarPlayBridgeConfig cfg;
+    cfg.auto_request_carplay_switch = true;
+    UsbCarPlayBridge bridge(rig.host, tap, cfg);
+    REQUIRE(bridge.start(rig.reactor, &ev));
+    std::vector<usb::ConfigurationDescriptor> plain(1U);
+    plain[0].configuration_value = 1U;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        rig.real.open = true;
+        rig.real.listener->onUsbDeviceArrived(rig.real.info, rig.real.desc, plain);
+        pump(rig.reactor);
+        CHECK_EQ(attempt, rig.launcher.launches);
+        rig.launcher.closeHelper();
+        for (int i = 0; i < 30 && rig.host.swapped(); ++i) {
+            rig.reactor.runOnce(20);
+        }
+        REQUIRE(!rig.host.swapped());
+    }
+    CHECK_EQ(0, ev.errors);
+    CHECK_EQ(0, ev.removed);  // there was no session
+    bridge.stop();
+}
 
 TEST_CASE(bridgeRunsIap2AndNetworkOverSwappedRoles) {
     Rig rig;

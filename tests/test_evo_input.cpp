@@ -1252,12 +1252,12 @@ TEST_CASE(testEvoKnobWorkerThreadWithFakeVmost) {
     cfg.api_override = makeFakeVmostApi();
     REQUIRE(knob.start(cfg, &KnobRecord::onCcs, &rec));
 
-    // Wait until filter-opening Gets complete (3 CCS35up + 2 E5.01 + 2 vol + 1 audio btn + 2 MFL + 1 AudioMaster = 11)
+    // Wait until filter-opening Gets complete (3 CCS35up + 2 E5.01 + 2 vol + 1 audio btn + 3 MFL + 1 AudioMaster = 12)
     const int64_t deadline = plat::monotonicMillis() + 2000;
     while (plat::monotonicMillis() < deadline) {
         {
             plat::LockGuard lock(fake.mutex);
-            if (fake.sent_gets.size() >= 11U) {
+            if (fake.sent_gets.size() >= 12U) {
                 break;
             }
         }
@@ -1265,7 +1265,7 @@ TEST_CASE(testEvoKnobWorkerThreadWithFakeVmost) {
     }
     {
         plat::LockGuard lock(fake.mutex);
-        CHECK_EQ(11U, fake.sent_gets.size());
+        CHECK_EQ(12U, fake.sent_gets.size());
         CHECK_EQ(6U, fake.registered.size());
         bool saw_ptt_get = false;
         bool saw_audio_btn_get = false;

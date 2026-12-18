@@ -144,7 +144,7 @@ private:
 
     enum Mode {
         kHost,       // the wrapped UsbHost runs
-        kPending,    // swap accepted, helper not started yet
+        kPending,    // swap accepted, wrapped UsbHost stopped, helper not started yet
         kStarting,   // helper started, dongle has not configured the gadget yet
         kGadget,     // synthetic device reported
         kRestoring   // sockets closed, waiting for the helper to give the controller back

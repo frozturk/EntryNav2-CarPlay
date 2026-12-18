@@ -26,6 +26,9 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
       mfl_tel_down_(false),
       mfl_ptt_down_(false),
       mfl_ptt_down_ms_(0U),
+      media_skip_enabled_(false),
+      mfl_skip_dir_(0),
+      mfl_skip_down_ms_(0U),
       now_ms_(&EvoInputBridge::monoMs),
       touch_reports_sent_(0U),
       knob_reports_sent_(0U),
@@ -49,6 +52,7 @@ void EvoInputBridge::attach(EvoKnob* knob, EvoTouch* touch) {
         knob_->setZbe3Callback(&EvoInputBridge::zbe3Thunk, this);
         knob_->setMflTelephoneCallback(&EvoInputBridge::mflTelThunk, this);
         knob_->setMflPttCallback(&EvoInputBridge::mflPttThunk, this);
+        knob_->setMflSkipCallback(&EvoInputBridge::mflSkipThunk, this);
         knob_->setHardKeyCallback(&EvoInputBridge::hardKeyThunk, this);
         knob_->setVolumeCallback(&EvoInputBridge::volStepThunk, this);
         knob_->setVolumeLevelCallback(&EvoInputBridge::volLevelThunk, this);
@@ -70,6 +74,7 @@ void EvoInputBridge::detach() {
         knob_->setZbe3Callback(NULL, NULL);
         knob_->setMflTelephoneCallback(NULL, NULL);
         knob_->setMflPttCallback(NULL, NULL);
+        knob_->setMflSkipCallback(NULL, NULL);
         knob_->setHardKeyCallback(NULL, NULL);
         knob_->setVolumeCallback(NULL, NULL);
         knob_->setVolumeLevelCallback(NULL, NULL);
@@ -118,6 +123,13 @@ void EvoInputBridge::setPhoneToIdrive(bool phone_to_idrive) {
     config_.phone_to_idrive = phone_to_idrive;
     if (knob_ != NULL) {
         knob_->setPhoneToIdrive(phone_to_idrive);
+    }
+}
+
+void EvoInputBridge::setMediaSkipEnabled(bool enabled) {
+    media_skip_enabled_ = enabled;
+    if (!enabled) {
+        mfl_skip_dir_ = 0;
     }
 }
 
@@ -201,6 +213,9 @@ void EvoInputBridge::drainQueue() {
             case QueuedItem::kMflPtt:
                 handleMflPtt(it.pressed);
                 break;
+            case QueuedItem::kMflSkip:
+                handleMflSkip(it.skip_dir);
+                break;
             case QueuedItem::kHardKey:
                 handleHardKey(it.key, it.pressed, it.name);
                 break;
@@ -248,6 +263,13 @@ bool EvoInputBridge::submitMflPtt(bool pressed) {
     QueuedItem it;
     it.type = QueuedItem::kMflPtt;
     it.pressed = pressed;
+    return enqueue(it);
+}
+
+bool EvoInputBridge::submitMflSkip(int direction) {
+    QueuedItem it;
+    it.type = QueuedItem::kMflSkip;
+    it.skip_dir = direction;
     return enqueue(it);
 }
 
@@ -418,6 +440,34 @@ void EvoInputBridge::handleMflPtt(bool pressed) {
     }
 }
 
+const uint32_t EvoInputBridge::kSkipLongPressMs;
+
+void EvoInputBridge::handleMflSkip(int direction) {
+    if (!media_skip_enabled_ || config_.phone_to_idrive) {
+        mfl_skip_dir_ = 0;
+        return;
+    }
+    if (direction == 1 || direction == 2) {
+        if (mfl_skip_dir_ == 0) {
+            mfl_skip_dir_ = direction;
+            mfl_skip_down_ms_ = now_ms_();
+        }
+        return;
+    }
+    if (direction == 0 && mfl_skip_dir_ != 0) {
+        const int dir = mfl_skip_dir_;
+        mfl_skip_dir_ = 0;
+        const uint64_t held = now_ms_() - mfl_skip_down_ms_;
+        if (held < kSkipLongPressMs) {
+            const hid::MediaIndex key = (dir == 1) ? hid::MEDIA_PREVIOUS : hid::MEDIA_NEXT;
+            const hid::ReportSequence seq = hid::mediaPressReports(key);
+            if (server_.sendHidReports(hid::kUidMedia, seq)) {
+                media_reports_sent_ += seq.size();
+            }
+        }
+    }
+}
+
 void EvoInputBridge::handleHardKey(CcsKey key, bool pressed, const char* name) {
     if (listener_ != NULL) {
         listener_->onUiKey(key, pressed, name);
@@ -438,6 +488,10 @@ void EvoInputBridge::mflTelThunk(bool pressed, void* user) {
 
 void EvoInputBridge::mflPttThunk(bool pressed, void* user) {
     static_cast<EvoInputBridge*>(user)->submitMflPtt(pressed);
+}
+
+void EvoInputBridge::mflSkipThunk(int direction, void* user) {
+    static_cast<EvoInputBridge*>(user)->submitMflSkip(direction);
 }
 
 void EvoInputBridge::hardKeyThunk(CcsKey key, bool pressed, const char* name, void* user) {

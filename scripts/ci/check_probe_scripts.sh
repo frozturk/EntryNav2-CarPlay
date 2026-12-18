@@ -778,7 +778,7 @@ fi
 sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" >/dev/null
 FWNONE_OUT=$(FAKE_FW_STATE="$FW_STATE" CARPLAY_IP6TABLES="$FAKE_IP6T" \
     sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT")
-printf '%s\n' "$FWNONE_OUT" | grep -q "no ENTRYCARPLAY_IN/OUT chains"
+printf '%s\n' "$FWNONE_OUT" | grep -q "no ENTRYCARPLAY_IN/OUT/WIN/WOUT chains"
 cmp -s "$FW_STATE" "$FW_DIR/bmw_only"
 rm -rf "$FW_DIR"
 echo "[PASS] uninstall.sh wired firewall cleanup (ENTRYCARPLAY_IN/OUT only, BMW rules untouched)"

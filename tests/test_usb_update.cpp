@@ -319,8 +319,8 @@ TEST_CASE(releaseKeyIsBuiltInAndDataDirAddsAnother) {
     const std::string empty_dir = makeTempDir("usb_key_test");
     const std::vector<plat::Ed25519PublicKeyBytes> built_in = plat::loadTrustedUpdateKeys(empty_dir);
     REQUIRE(built_in.size() == 1U);
-    CHECK_EQ(static_cast<uint8_t>(0x4cU), built_in[0].bytes[0]);
-    CHECK_EQ(static_cast<uint8_t>(0x7cU), built_in[0].bytes[31]);
+    CHECK_EQ(static_cast<uint8_t>(0x98U), built_in[0].bytes[0]);
+    CHECK_EQ(static_cast<uint8_t>(0x32U), built_in[0].bytes[31]);
 
     const std::string key_hex =
         "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n";

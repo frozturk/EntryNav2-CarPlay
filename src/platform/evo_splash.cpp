@@ -117,24 +117,6 @@ inline uint32_t argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
            (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
 }
 
-inline uint32_t blendPixel(uint32_t bg, uint8_t r, uint8_t g, uint8_t b, uint8_t alpha) {
-    if (alpha == 0U) {
-        return bg;
-    }
-    if (alpha == 255U) {
-        return argb(255U, r, g, b);
-    }
-    const uint32_t br = (bg >> 16) & 0xffU;
-    const uint32_t bg_g = (bg >> 8) & 0xffU;
-    const uint32_t bb = bg & 0xffU;
-    const uint32_t inv = 255U - alpha;
-    const uint32_t nr = (static_cast<uint32_t>(r) * alpha + br * inv) / 255U;
-    const uint32_t ng = (static_cast<uint32_t>(g) * alpha + bg_g * inv) / 255U;
-    const uint32_t nb = (static_cast<uint32_t>(b) * alpha + bb * inv) / 255U;
-    return argb(255U, static_cast<uint8_t>(nr), static_cast<uint8_t>(ng),
-                static_cast<uint8_t>(nb));
-}
-
 void drawText(uint32_t* pixels,
               uint32_t width,
               uint32_t height,

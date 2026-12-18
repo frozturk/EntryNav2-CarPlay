@@ -462,14 +462,14 @@ TEST_CASE(zbe3MappingTable) {
         {0x00, false, 0x00, -1, "000000ff", MEDIA_NONE, TELEPHONY_NONE},   // counter-clockwise
         {0x00, false, 0x00, 5, "00000005", MEDIA_NONE, TELEPHONY_NONE},
         {0x00, false, 0x00, -128, "00000081", MEDIA_NONE, TELEPHONY_NONE},  // clamped to -127
-        {zbe3::kDirUp, false, 0x00, 0, "000000ff", MEDIA_NONE, TELEPHONY_NONE},     // up -> -1
-        {zbe3::kDirLeft, false, 0x00, 0, "000000ff", MEDIA_NONE, TELEPHONY_NONE},   // left -> -1
-        {zbe3::kDirDown, false, 0x00, 0, "00000001", MEDIA_NONE, TELEPHONY_NONE},   // down -> +1
-        {zbe3::kDirRight, false, 0x00, 0, "00000001", MEDIA_NONE, TELEPHONY_NONE},  // right -> +1
-        {zbe3::kDirUp | zbe3::kDirLeft, false, 0x00, 0, "000000fe", MEDIA_NONE, TELEPHONY_NONE},
-        {zbe3::kDirDown | zbe3::kDirRight, false, 0x00, 0, "00000002", MEDIA_NONE, TELEPHONY_NONE},
+        {zbe3::kDirUp, false, 0x00, 0, "0000ff00", MEDIA_NONE, TELEPHONY_NONE},     // up -> y=-1
+        {zbe3::kDirLeft, false, 0x00, 0, "00ff0000", MEDIA_NONE, TELEPHONY_NONE},   // left -> x=-1
+        {zbe3::kDirDown, false, 0x00, 0, "00000100", MEDIA_NONE, TELEPHONY_NONE},   // down -> y=+1
+        {zbe3::kDirRight, false, 0x00, 0, "00010000", MEDIA_NONE, TELEPHONY_NONE},  // right -> x=+1
+        {zbe3::kDirUp | zbe3::kDirLeft, false, 0x00, 0, "00ffff00", MEDIA_NONE, TELEPHONY_NONE},
+        {zbe3::kDirDown | zbe3::kDirRight, false, 0x00, 0, "00010100", MEDIA_NONE, TELEPHONY_NONE},
         {zbe3::kDirUp | zbe3::kDirDown, false, 0x00, 0, "00000000", MEDIA_NONE, TELEPHONY_NONE},
-        {zbe3::kDirDown, false, 0x00, 2, "00000003", MEDIA_NONE, TELEPHONY_NONE},  // tilt + rotary
+        {zbe3::kDirDown, false, 0x00, 2, "00000102", MEDIA_NONE, TELEPHONY_NONE},  // tilt + rotary
         {0x00, true, static_cast<uint8_t>(zbe3::kBtnMenu | zbe3::kBtnBack | zbe3::kBtnOption |
                                           zbe3::kBtnMedia | zbe3::kBtnCom),
          -2, "070000fe", MEDIA_PLAY_PAUSE, TELEPHONY_HOOK_SWITCH},
@@ -487,8 +487,6 @@ TEST_CASE(zbe3MappingTable) {
         int32_t tel = -1;
         mapZbe3ToCarPlay(hw, knob, media, tel);
         CHECK_BYTES_EQ(hexToBytes(rows[k].knob_hex), knobReport(knob));
-        CHECK_EQ(0, knob.x);
-        CHECK_EQ(0, knob.y);
         CHECK_EQ(rows[k].media, media);
         CHECK_EQ(rows[k].telephony, tel);
     }

@@ -344,18 +344,19 @@ void mapZbe3ToCarPlay(const Zbe3Event& hw,
     knob_out.home = (hw.button_mask & zbe3::kBtnMenu) != 0;
     knob_out.back = (hw.button_mask & zbe3::kBtnBack) != 0;
 
-    // Reference D-pad convention (CarPlayRemoteKeys.kt:67-76): Up/Left -> wheel -1,
-    // Down/Right -> wheel +1. CarPlay's non-touch focus model is rotary-first
-    // (CarPlayRemoteKeys.kt:12-13) and "CarPlay moves its focus only when the knob turns; x/y
-    // nudges pan a focused map instead" (common/.../WheelKeyService.kt:392). The legacy X/Y axes
-    // stay 0 (AirPlayHid.kt:112).
-    int32_t tilt = 0;
-    if ((hw.dir_mask & zbe3::kDirUp) != 0) --tilt;
-    if ((hw.dir_mask & zbe3::kDirLeft) != 0) --tilt;
-    if ((hw.dir_mask & zbe3::kDirDown) != 0) ++tilt;
-    if ((hw.dir_mask & zbe3::kDirRight) != 0) ++tilt;
+    // Map 4-way iDrive controller tilt to HID X/Y axes so CarPlay can move focus
+    // horizontally (e.g. left into the dock/sidebar, #20) and vertically, while rotary
+    // turns drive the wheel axis.
+    int32_t x = 0;
+    int32_t y = 0;
+    if ((hw.dir_mask & zbe3::kDirLeft) != 0) --x;
+    if ((hw.dir_mask & zbe3::kDirRight) != 0) ++x;
+    if ((hw.dir_mask & zbe3::kDirUp) != 0) --y;
+    if ((hw.dir_mask & zbe3::kDirDown) != 0) ++y;
+    knob_out.x = x;
+    knob_out.y = y;
     // Rotation: clockwise = forward = +1, like the wheel's NEXT (WheelKeyService.kt:394-395).
-    knob_out.wheel = static_cast<int32_t>(hw.rotary_delta) + tilt;
+    knob_out.wheel = static_cast<int32_t>(hw.rotary_delta);
 
     media_index_out = (hw.button_mask & zbe3::kBtnMedia) != 0 ? MEDIA_PLAY_PAUSE : MEDIA_NONE;
     telephony_index_out =

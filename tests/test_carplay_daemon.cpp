@@ -1086,7 +1086,7 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
     REQUIRE(on_init_hook != NULL);
     CHECK(on_init_hook(app));
     CHECK(mock_env.base_on_init_called);
-    CHECK_EQ(static_cast<size_t>(11U), mock_env.action_count);
+    CHECK_EQ(static_cast<size_t>(10U), mock_env.action_count);
     CHECK_EQ(static_cast<size_t>(4U), mock_env.state_count);
     CHECK(mock_env.findAction(plat::rhmi::kActStart) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActStop) != NULL);
@@ -1095,7 +1095,6 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
     CHECK(mock_env.findAction(plat::rhmi::kActUpdate) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActDongle) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActSpeakers) != NULL);
-    CHECK(mock_env.findAction(plat::rhmi::kActStartOnOpen) != NULL);
     CHECK(mock_env.findState(plat::rhmi::kMenuState, plat::rhmi::kHandlerFocus) != NULL);
     CHECK(mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerVisible) != NULL);
     REQUIRE(mock_env.posted_runnables.size() == 2U);
@@ -2812,7 +2811,6 @@ TEST_CASE(startWhenOpeningMenu) {
     const std::string stop_file = dir + "/STOP";
     const std::string service_log = dir + "/service.log";
     const std::string app_log = dir + "/app.log";
-    const std::string flag = dir + "/start_on_open";
     char ctrl_name[64];
     snprintf(ctrl_name, sizeof(ctrl_name), "cp-test-open-%d", static_cast<int>(getpid()));
 
@@ -2852,16 +2850,8 @@ TEST_CASE(startWhenOpeningMenu) {
     const unsigned menu = plat::rhmi::kMenuState;
     const unsigned help = plat::rhmi::kHelpState;
 
-    // Off by default. Ticking it inside the menu only stores the choice.
-    setFocus(mock_env, menu, true);
-    CHECK(mock_env.invokeAction(plat::rhmi::kActStartOnOpen));
-    CHECK(plat::pathExists(flag));
-    invokeRunnableObj(status_run);
-    sleepMs(100);
-    CHECK_EQ(0, static_cast<int>(waitForMockPidInLog(service_log, 0, 100)));
-
+#if CARPLAY_START_ON_OPEN
     // Opening the menu starts CarPlay, once.
-    setFocus(mock_env, menu, false);
     setFocus(mock_env, menu, true);
     const pid_t pid1 = waitForMockPidInLog(service_log, 0, 2000);
     REQUIRE(pid1 > 1);
@@ -2921,13 +2911,14 @@ TEST_CASE(startWhenOpeningMenu) {
         kill(pid3, SIGKILL);
         CHECK(waitForPidReaped(pid3, app_log, 2000));
     }
-
-    // Unticked: opening the menu does nothing.
-    CHECK(mock_env.invokeAction(plat::rhmi::kActStartOnOpen));
-    CHECK(!plat::pathExists(flag));
-    setFocus(mock_env, menu, false);
+#else
+    (void)status_run;
+    (void)help;
+    // Default START_ON_OPEN=0: opening the menu does not start CarPlay.
     setFocus(mock_env, menu, true);
-    CHECK_EQ(0, static_cast<int>(waitForMockPidInLog(service_log, pid3, 300)));
+    sleepMs(100);
+    CHECK_EQ(0, static_cast<int>(waitForMockPidInLog(service_log, 0, 100)));
+#endif
 
     void (*on_fin_hook)(void*) = NULL;
     memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));

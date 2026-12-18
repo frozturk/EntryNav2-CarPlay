@@ -33,8 +33,6 @@ static const char* const kDataDir = "/var/local/data/CarPlay";
 static const char* const kIdentityFile = "/var/local/data/CarPlay/accessory_ltpk.key";
 static const char* const kPairingsFile = "/var/local/data/CarPlay/controller_pairings.tsv";
 static const char* const kAutostart = "/var/local/data/CarPlay/autostart";
-// Menu "Start when opening menu": on while the file exists.
-static const char* const kStartOnOpenFlagName = "start_on_open";
 static const char* const kEntryDirect = "/var/local/data/CarPlay/entry-direct";
 static const char* const kMaintenance = "/var/local/data/CarPlay/maintenance";
 static const char* const kKeepLogs = "/var/local/data/CarPlay/keep_logs";

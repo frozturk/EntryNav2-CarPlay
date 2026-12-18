@@ -25,7 +25,8 @@ PYTHON3 ?= python3
 COMMON_WARN := -Wall -Wextra -Werror
 CXXFLAGS ?= -std=gnu++0x -O2 $(COMMON_WARN)
 CFLAGS   ?= -std=c99 -O2 -Wall -Wextra
-CPPFLAGS := -Iinclude -Ithird_party/monocypher
+START_ON_OPEN ?= 0
+CPPFLAGS := -Iinclude -Ithird_party/monocypher -DCARPLAY_START_ON_OPEN=$(START_ON_OPEN)
 TEST_CPPFLAGS := $(CPPFLAGS) -Itests
 # Per-object header dependency tracking (kept out of CXXFLAGS so overrides like arm-core keep it).
 DEPFLAGS = -MMD -MP -MF $(@:.o=.d)

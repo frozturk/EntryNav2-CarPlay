@@ -71,7 +71,6 @@ app-guard
 bootguard
 usb
 autostart
-start_on_open
 entry-direct
 maintenance
 vehicle

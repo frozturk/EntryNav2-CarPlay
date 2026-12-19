@@ -1796,6 +1796,70 @@ bool testScreenStreamEdgeCases() {
 }
 
 // =============================================================================================
+// Test 5b: The phone or dongle closes the screen connection (#12): wait for the next stream
+// =============================================================================================
+
+bool testScreenClosedByPeerMayReopen() {
+    Rig rig("screen_reopen");
+    CHECK_TRUE(rig.ok);
+    RecordingSink sink;
+    plat::MediaEngineConfig me_cfg;
+    me_cfg.screen_reopen_ms = 250;
+    plat::MediaEngine media_engine(rig.reactor, sink, me_cfg);
+    plat::SessionServer server(rig.reactor, info::bmwEntryNav2_800x480(false), rig.identity, rig.store,
+                               rig.rng, rig.listener, media_engine, NULL, quietServerConfig());
+    CHECK_TRUE(server.start(plat::Address::ipv4Loopback(0)));
+    NetPhoneClient phone(rig.reactor, "ro-ltsk", "5C5C5C5C-0000-4000-8000-00000000000A", "ro-eph");
+    CHECK_TRUE(pairAndVerify(phone, plat::Address::ipv4Loopback(server.controlPort()), "ro-srp"));
+
+    // Round 0 and 1 reopen with a plain SETUP, round 2 sends TEARDOWN for the stream first.
+    for (int round = 0; round < 3; ++round) {
+        if (round == 2) {
+            bplist::Value entry = bplist::Value::makeDict();
+            entry.set("type", bplist::Value::makeInt(110));
+            bplist::Value arr = bplist::Value::makeArray();
+            arr.asArray().push_back(entry);
+            bplist::Value req = bplist::Value::makeDict();
+            req.set("streams", arr);
+            int status = 0;
+            bplist::Value ignored;
+            phone.callPlist("TEARDOWN", "rtsp://127.0.0.1/streams", req, status, ignored);
+            CHECK_TRUE(status == 200);
+        }
+        std::vector<bplist::Value> entries(1, screenEntry(110, 500 + round));
+        std::vector<bplist::Value> resp;
+        CHECK_TRUE(setupStreams(phone, entries, resp));
+        CHECK_TRUE(resp.size() == 1U);
+        plat::TcpConnection scr;
+        CHECK_TRUE(connectTcp(rig.reactor, scr, static_cast<uint16_t>(intAt(resp[0], "dataPort"))));
+        CHECK_TRUE(phone.sendAll(
+            scr, buildSealedScreenFrame(phone.streamOutputKey(500 + round), 0, lengthPrefixedNal(20, 0x65))));
+        pump(rig.reactor, 10);
+        CHECK_TRUE(sink.video_frames.size() == static_cast<size_t>(round + 1));
+        if (round == 1) {
+            // The wait of round 0 is over by now and must not end the reopened stream.
+            const int64_t until = plat::monotonicMillis() + 400;
+            while (plat::monotonicMillis() < until) rig.reactor.runOnce(5);
+            CHECK_TRUE(server.hasActiveSession());
+            CHECK_TRUE(media_engine.activeScreenCount() == 1U);
+        }
+        scr.close();
+        pump(rig.reactor, 10);
+        CHECK_TRUE(server.hasActiveSession());
+        CHECK_TRUE(media_engine.activeScreenCount() == 0U);
+        CHECK_TRUE(sink.screen_active.back().second == false);
+    }
+
+    // Nothing is opened again: the session ends after the wait.
+    const int64_t deadline = plat::monotonicMillis() + 3000;
+    while (server.hasActiveSession() && plat::monotonicMillis() < deadline) rig.reactor.runOnce(5);
+    CHECK_TRUE(!server.hasActiveSession());
+    CHECK_TRUE(rig.listener.ended_count == 1);
+    server.stop();
+    return true;
+}
+
+// =============================================================================================
 // Test 6: A MediaSink callback that closes the session from inside the stream's own dispatch
 // =============================================================================================
 
@@ -2371,6 +2435,7 @@ int main() {
     runTest("rateLimitingAndUnverifiedTimeout", &testRateLimitingAndUnverifiedTimeout);
     runTest("backpressureOverflowAndScreenErrorCleanup", &testBackpressureOverflowAndScreenErrorCleanup);
     runTest("screenStreamEdgeCases", &testScreenStreamEdgeCases);
+    runTest("screenClosedByPeerMayReopen", &testScreenClosedByPeerMayReopen);
     runTest("sinkClosesSessionFromStreamCallbacks", &testSinkClosesSessionFromStreamCallbacks);
     runTest("iapTunnelReconnectAndErrors", &testIapTunnelReconnectAndErrors);
     runTest("microphoneStartAndFeedbackWireForm", &testMicrophoneStartAndFeedbackWireForm);

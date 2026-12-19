@@ -172,6 +172,10 @@ struct MediaEngineConfig {
     size_t max_audio_streams;
     /// Maximum allowed ScreenPacketHeader::payload_size (8 MiB in reference ScreenStream).
     size_t max_screen_payload_bytes;
+    /// How long (ms) the session waits for a new screen stream after the peer closed the screen
+    /// connection. Wireless dongles close their own start screen this way before they show the
+    /// iPhone (#12). 0 = end the session at once, like the reference.
+    int64_t screen_reopen_ms;
     /// Maximum allowed APTransportPackage size on the iAP2 DataStream (4 MiB in reference).
     size_t max_iap_package_bytes;
     /// When true (default), screen TCP accepts, iAP2 TCP accepts, and audio UDP packets must
@@ -189,12 +193,13 @@ struct MediaEngineConfig {
           audio_jitter_reorder_depth(audio::JitterBuffer::kDefaultReorderDepth),
           max_audio_streams(16),
           max_screen_payload_bytes(8U * 1024U * 1024U),
+          screen_reopen_ms(15000),
           max_iap_package_bytes(4U * 1024U * 1024U),
           enforce_peer_address(true),
           wifi_video_qos(false) {}
 };
 
-class MediaEngine : public session::MediaHandler {
+class MediaEngine : public session::MediaHandler, private TimerHandler {
 public:
     typedef uint64_t (*SyncedNtpFn)(void* ctx);
     typedef void (*SessionActionFn)(void* ctx);
@@ -218,7 +223,8 @@ public:
     /// for POST /feedback responses. When unset, ntp::ntpFromNanos(reactor.now()) is used.
     void setSyncedNtpCallback(SyncedNtpFn fn, void* ctx);
 
-    /// Optional callback invoked when a screen stream ends (peer EOF included) or the iAP2 tunnel
+    /// Optional callback invoked when a screen stream fails, the peer closed it and
+    /// opened no new one within screen_reopen_ms, or the iAP2 tunnel
     /// fails and the owning CarPlay session must close (ScreenStream.kt / IapTunnel.kt onClosed).
     void setCloseSessionCallback(SessionActionFn fn, void* ctx);
 
@@ -289,6 +295,8 @@ private:
     bool peerAllowed(const Address& from) const;
     uint64_t currentSyncedNtp() const;
     void requestSessionClose();
+    virtual void onTimer(uint32_t timer_id);
+    void cancelScreenReopenWait();
 
     Reactor& reactor_;
     MediaSink& sink_;
@@ -304,6 +312,8 @@ private:
     IapSlot* iap_stream_;
     bool ducked_;
     bool shutting_down_;
+    uint32_t screen_reopen_timer_;
+    int32_t screen_reopen_type_;
 
     uint64_t audio_auth_failures_;
     uint64_t audio_stranger_drops_;

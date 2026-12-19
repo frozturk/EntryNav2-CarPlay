@@ -216,13 +216,14 @@ struct MediaEngine::ScreenSlot : public IoHandler, public SlotLifetime {
     std::vector<uint8_t> annexb_cfg;
     // Visit 9b: why this screen stream ended (logged by terminate(); it closes the session).
     const char* fail_reason;
+    bool peer_closed;  // the peer ended the connection itself, nothing failed
     uint64_t frames_seen;
     uint64_t configs_seen;
     uint64_t other_seen;
 
     ScreenSlot(MediaEngine* eng, int32_t t, const uint8_t k[crypto::kKeyBytes])
         : engine(eng), type(t), frame_counter(0), rx_head(0), fail_reason("connection error"),
-          frames_seen(0), configs_seen(0), other_seen(0) {
+          peer_closed(false), frames_seen(0), configs_seen(0), other_seen(0) {
         memcpy(key, k, crypto::kKeyBytes);
     }
 
@@ -709,6 +710,7 @@ void MediaEngine::ScreenSlot::onDataReady() {
         if (st != kIoOk || !processMessages()) {
             if (st == kIoClosed) {
                 fail_reason = "peer closed the screen connection (EOF)";
+                peer_closed = true;
             } else if (st != kIoOk) {
                 fail_reason = "screen connection read error";
             }
@@ -833,19 +835,22 @@ bool MediaEngine::ScreenSlot::processMessages() {
 
 // ScreenStream.Listener.onClosed in CarPlayMediaEngine.kt:160-169: report the screen inactive
 // if this is still the current stream of its type, then close the session. Only called while
-// dispatching.
+// dispatching. Unlike the reference, a stream the peer closed itself may come back: a wireless
+// dongle shows its own start screen first and closes it when the iPhone takes over (#12).
 void MediaEngine::ScreenSlot::terminate() {
     if (closing) {
         return;
     }
+    MediaEngine* eng = engine;
+    const bool wait = peer_closed && eng->config_.screen_reopen_ms > 0;
     CARPLAY_LOG_WARN("media",
                      "screen type %d ended (%s) after %llu config(s), %llu frame(s), %llu other "
-                     "message(s); closing the AirPlay session",
+                     "message(s); %s",
                      static_cast<int>(type), fail_reason,
                      static_cast<unsigned long long>(configs_seen),
                      static_cast<unsigned long long>(frames_seen),
-                     static_cast<unsigned long long>(other_seen));
-    MediaEngine* eng = engine;
+                     static_cast<unsigned long long>(other_seen),
+                     wait ? "waiting for a new screen stream" : "closing the AirPlay session");
     const int32_t stream_type = type;
     bool removed = false;
     for (size_t i = 0; i < eng->screens_.size(); ++i) {
@@ -857,6 +862,17 @@ void MediaEngine::ScreenSlot::terminate() {
     }
     releaseSlot(this);  // closed now, deleted by the DispatchScope
     if (eng->shutting_down_) {
+        return;
+    }
+    if (wait) {
+        if (removed) {
+            // Armed before the callback, which may close the session and so cancel the wait.
+            eng->cancelScreenReopenWait();
+            eng->screen_reopen_type_ = stream_type;
+            eng->screen_reopen_timer_ =
+                eng->reactor_.startTimer(eng->config_.screen_reopen_ms, 0, eng);
+            eng->sink_.onScreenStreamActive(stream_type, false);
+        }
         return;
     }
     if (removed) {
@@ -882,6 +898,8 @@ MediaEngine::MediaEngine(Reactor& reactor,
       iap_stream_(NULL),
       ducked_(false),
       shutting_down_(false),
+      screen_reopen_timer_(Reactor::kNoTimer),
+      screen_reopen_type_(0),
       audio_auth_failures_(0),
       audio_stranger_drops_(0),
       screen_rejected_peers_(0),
@@ -950,6 +968,24 @@ void MediaEngine::requestSessionClose() {
     }
 }
 
+void MediaEngine::cancelScreenReopenWait() {
+    if (screen_reopen_timer_ != Reactor::kNoTimer) {
+        reactor_.cancelTimer(screen_reopen_timer_);
+        screen_reopen_timer_ = Reactor::kNoTimer;
+    }
+}
+
+void MediaEngine::onTimer(uint32_t timer_id) {
+    if (timer_id != screen_reopen_timer_) {
+        return;
+    }
+    screen_reopen_timer_ = Reactor::kNoTimer;
+    CARPLAY_LOG_WARN("media", "screen type %d: no new stream after %lld ms; closing the AirPlay session",
+                     static_cast<int>(screen_reopen_type_),
+                     static_cast<long long>(config_.screen_reopen_ms));
+    requestSessionClose();
+}
+
 bool MediaEngine::onScreen(session::Session& session,
                            int32_t type,
                            const bplist::Value& stream,
@@ -989,6 +1025,9 @@ bool MediaEngine::onScreen(session::Session& session,
         screens_.push_back(slot);
     }
     releaseSlot(old);
+    if (type == screen_reopen_type_) {
+        cancelScreenReopenWait();
+    }
     sink_.onScreenStreamActive(type, true);  // last: the sink may re-enter
     return true;
 }
@@ -1246,6 +1285,9 @@ void MediaEngine::onTeardown(session::Session& /*session*/, int32_t type) {
                 ++i;
             }
         }
+        if (type == screen_reopen_type_) {
+            cancelScreenReopenWait();  // an orderly TEARDOWN: the session may go on without a screen
+        }
         if (had_screen) {
             sink_.onScreenStreamActive(type, false);
         }
@@ -1288,6 +1330,7 @@ void MediaEngine::closeAllStreams() {
         CARPLAY_LOG_WARN("media", "closing streams; %llu audio datagram(s) failed authentication so far",
                          static_cast<unsigned long long>(audio_auth_failures_));
     }
+    cancelScreenReopenWait();
     IapSlot* iap = iap_stream_;
     iap_stream_ = NULL;
     releaseSlot(iap);

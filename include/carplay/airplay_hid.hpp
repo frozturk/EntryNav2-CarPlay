@@ -208,9 +208,8 @@ struct Zbe3Event {
 
 /// Maps one ZBE3 state snapshot (level semantics) onto CarPlay HID state:
 ///  - knob.select = center push, knob.home = MENU (0x01), knob.back = BACK (0x02);
-///  - knob.wheel = rotary_delta + tilt, where tilt Up/Left = -1 and Down/Right = +1 each (reference
-///    D-pad convention, CarPlayRemoteKeys.kt:67-76; opposite tilts cancel); knob.x = knob.y = 0
-///    (the reference never drives its legacy X/Y axes, AirPlayHid.kt:112);
+///  - knob.wheel = rotary_delta; knob.x / knob.y = tilt at full deflection, Left/Up negative and
+///    Right/Down positive (opposite tilts cancel, #20);
 ///  - media_index_out = MEDIA_PLAY_PAUSE while MEDIA (0x08) is held, else MEDIA_NONE;
 ///  - telephony_index_out = TELEPHONY_HOOK_SWITCH while COM (0x40) is held, else TELEPHONY_NONE;
 ///  - OPTION (0x04) is not mapped.

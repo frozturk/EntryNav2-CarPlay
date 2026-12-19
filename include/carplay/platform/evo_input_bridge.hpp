@@ -57,7 +57,7 @@ public:
     virtual void onAudioButton() {}
 };
 
-class EvoInputBridge {
+class EvoInputBridge : private TimerHandler {
 public:
     EvoInputBridge(Reactor& reactor,
                    SessionServer& server,
@@ -113,6 +113,13 @@ public:
     static const uint32_t kPttLongPressMs = 750U;
     static const uint32_t kSkipLongPressMs = 1000U;
     static const unsigned kMaxMflRotarySteps = 8U;
+    // A controller tilt reaches the iPhone as a nudge: the axis at its end for kNudgeMs, then back
+    // to rest. While the controller is held, the nudge repeats (#20: hold left to get past the
+    // widgets page to the sidebar), at most kNudgeMaxHoldMs in case the release never arrives.
+    static const uint32_t kNudgeMs = 80U;
+    static const uint32_t kNudgeFirstRepeatMs = 500U;
+    static const uint32_t kNudgeRepeatMs = 350U;
+    static const uint32_t kNudgeMaxHoldMs = 5000U;
     typedef uint64_t (*MonoMsFn)();
     void setClockForTest(MonoMsFn fn) { now_ms_ = fn; }
 
@@ -172,6 +179,11 @@ private:
     bool enqueue(const QueuedItem& item);
     void drainQueue();
     void releaseHeldInputs(bool send_hid);
+    virtual void onTimer(uint32_t timer_id);
+    void sendKnobState(const hid::KnobState& state);
+    void startNudge();
+    void cancelNudge();
+    void armNudgeTimer(uint32_t delay_ms);
 
     Reactor& reactor_;
     SessionServer& server_;
@@ -187,6 +199,11 @@ private:
     hid::TouchSlots touch_slots_;
     bool touch_down_;
     hid::KnobState last_knob_state_;
+    int32_t tilt_x_;  // direction the controller is held in, 0/0 = centred
+    int32_t tilt_y_;
+    bool nudging_;  // the axis is at its end right now
+    uint32_t tilt_held_ms_;
+    uint32_t nudge_timer_;
     bool media_down_;
     bool tel_down_;
     bool mfl_tel_down_;

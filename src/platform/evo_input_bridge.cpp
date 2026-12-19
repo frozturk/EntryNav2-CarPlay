@@ -21,6 +21,11 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
       picture_started_(true),
       touch_slots_(hid::kTouchContacts),
       touch_down_(false),
+      tilt_x_(0),
+      tilt_y_(0),
+      nudging_(false),
+      tilt_held_ms_(0U),
+      nudge_timer_(Reactor::kNoTimer),
       media_down_(false),
       tel_down_(false),
       mfl_tel_down_(false),
@@ -41,6 +46,7 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
 
 EvoInputBridge::~EvoInputBridge() {
     detach();
+    cancelNudge();
     reactor_.cancelPosted(&EvoInputBridge::onPostedDrain, this);
 }
 
@@ -159,6 +165,7 @@ void EvoInputBridge::releaseHeldInputs(bool send_hid) {
     }
     touch_slots_.reset();
 
+    cancelNudge();
     const hid::KnobState zero;
     if (!(last_knob_state_ == zero)) {
         if (send_hid && server_.sendHidReport(hid::kUidKnob, hid::knobReport(zero))) {
@@ -363,6 +370,66 @@ void EvoInputBridge::handleTouch(const TouchEventOut& ev) {
     touch_down_ = any_down;
 }
 
+void EvoInputBridge::sendKnobState(const hid::KnobState& state) {
+    if (state == last_knob_state_) {
+        return;
+    }
+    if (server_.sendHidReport(hid::kUidKnob, hid::knobReport(state))) {
+        ++knob_reports_sent_;
+    }
+    last_knob_state_ = state;
+}
+
+void EvoInputBridge::armNudgeTimer(uint32_t delay_ms) {
+    if (nudge_timer_ != Reactor::kNoTimer) {
+        reactor_.cancelTimer(nudge_timer_);
+    }
+    nudge_timer_ = reactor_.startTimer(static_cast<int64_t>(delay_ms), 0, this);
+}
+
+void EvoInputBridge::cancelNudge() {
+    if (nudge_timer_ != Reactor::kNoTimer) {
+        reactor_.cancelTimer(nudge_timer_);
+        nudge_timer_ = Reactor::kNoTimer;
+    }
+    tilt_x_ = 0;
+    tilt_y_ = 0;
+    nudging_ = false;
+}
+
+void EvoInputBridge::startNudge() {
+    hid::KnobState state = last_knob_state_;
+    state.x = tilt_x_;
+    state.y = tilt_y_;
+    nudging_ = true;
+    sendKnobState(state);
+    armNudgeTimer(kNudgeMs);
+}
+
+void EvoInputBridge::onTimer(uint32_t timer_id) {
+    if (timer_id != nudge_timer_) {
+        return;
+    }
+    nudge_timer_ = Reactor::kNoTimer;
+    const bool held = (tilt_x_ != 0 || tilt_y_ != 0);
+    if (!nudging_) {
+        if (held) {
+            startNudge();
+        }
+        return;
+    }
+    nudging_ = false;
+    hid::KnobState rest = last_knob_state_;
+    rest.x = 0;
+    rest.y = 0;
+    sendKnobState(rest);
+    if (held && tilt_held_ms_ < kNudgeMaxHoldMs) {
+        const uint32_t every = (tilt_held_ms_ == 0U) ? kNudgeFirstRepeatMs : kNudgeRepeatMs;
+        tilt_held_ms_ += every;
+        armNudgeTimer(every - kNudgeMs);
+    }
+}
+
 void EvoInputBridge::handleZbe3(const hid::Zbe3Event& hw) {
     if (!owned_) {
         return;
@@ -378,17 +445,28 @@ void EvoInputBridge::handleZbe3(const hid::Zbe3Event& hw) {
     hid::mapZbe3ToCarPlay(effective, mapped, media_idx, tel_idx);
 
     if (mapped.wheel != 0) {
+        cancelNudge();
         const hid::ReportSequence seq = hid::zbe3KnobReports(mapped);
         if (server_.sendHidReports(hid::kUidKnob, seq)) {
             knob_reports_sent_ += seq.size();
         }
         last_knob_state_ = mapped;
         last_knob_state_.wheel = 0;
-    } else if (!(mapped == last_knob_state_)) {
-        if (server_.sendHidReport(hid::kUidKnob, hid::knobReport(mapped))) {
-            ++knob_reports_sent_;
+    } else {
+        const int32_t x = mapped.x;
+        const int32_t y = mapped.y;
+        const bool new_tilt = (x != 0 || y != 0) && (x != tilt_x_ || y != tilt_y_);
+        tilt_x_ = x;
+        tilt_y_ = y;
+        // A released tilt stays at the end of the axis until its kNudgeMs are over; a new one
+        // starts from rest, or the iPhone would see no second movement to the same side.
+        mapped.x = (nudging_ && !new_tilt) ? last_knob_state_.x : 0;
+        mapped.y = (nudging_ && !new_tilt) ? last_knob_state_.y : 0;
+        sendKnobState(mapped);
+        if (new_tilt) {
+            tilt_held_ms_ = 0U;
+            startNudge();
         }
-        last_knob_state_ = mapped;
     }
 
     if (media_idx != hid::MEDIA_NONE) {
@@ -437,6 +515,10 @@ void EvoInputBridge::handleMflTelephone(bool pressed) {
 }
 
 const uint32_t EvoInputBridge::kPttLongPressMs;
+const uint32_t EvoInputBridge::kNudgeMs;
+const uint32_t EvoInputBridge::kNudgeFirstRepeatMs;
+const uint32_t EvoInputBridge::kNudgeRepeatMs;
+const uint32_t EvoInputBridge::kNudgeMaxHoldMs;
 
 uint64_t EvoInputBridge::monoMs() {
     struct timespec ts;

@@ -1416,6 +1416,13 @@ static uint64_t fakePttClock() {
     return g_fake_ptt_ms;
 }
 
+static void pumpMs(plat::Reactor& reactor, int64_t ms) {
+    const int64_t until = plat::monotonicMillis() + ms;
+    while (plat::monotonicMillis() < until) {
+        reactor.runOnce(5);
+    }
+}
+
 TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
 #ifdef _WIN32
     return;
@@ -1646,6 +1653,46 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
     std::vector<bplist::Value> ptt_cmds;
     REQUIRE(phone.readEventCommands(2U, ptt_cmds, 2000));
     CHECK_EQ(2U, ptt_cmds.size());
+
+    // 8. Controller tilts (#20): a flick is one nudge with a full kNudgeMs at the end of the axis,
+    // a held tilt repeats until it is let go.
+    hid::Zbe3Event left;
+    left.dir_mask = hid::zbe3::kDirLeft;
+    const hid::Zbe3Event centred;
+    uint64_t sent = bridge.knobReportsSent();
+    bridge.handleZbe3(left);
+    bridge.handleZbe3(centred);
+    CHECK_EQ(sent + 1U, bridge.knobReportsSent());  // still at the end of the axis
+    CHECK_EQ(-127, bridge.lastKnobState().x);
+    pumpMs(reactor, 700);
+    CHECK_EQ(sent + 2U, bridge.knobReportsSent());  // back to rest, no repeat
+    CHECK_EQ(0, bridge.lastKnobState().x);
+
+    sent = bridge.knobReportsSent();
+    bridge.handleZbe3(left);
+    pumpMs(reactor, 300);
+    CHECK_EQ(sent + 2U, bridge.knobReportsSent());  // one nudge, no repeat yet
+    pumpMs(reactor, 900);                           // repeats at 500 and 850 ms (next 1200)
+    CHECK(bridge.knobReportsSent() >= sent + 4U && bridge.knobReportsSent() <= sent + 8U);
+    bridge.handleZbe3(centred);
+    pumpMs(reactor, 120);
+    CHECK_EQ(0, bridge.lastKnobState().x);
+    sent = bridge.knobReportsSent();
+    pumpMs(reactor, 700);
+    CHECK_EQ(sent, bridge.knobReportsSent());  // let go: nothing more
+
+    // Turning the knob, or iDrive taking the controller, ends a held tilt.
+    bridge.handleZbe3(left);
+    hid::Zbe3Event turn;
+    turn.rotary_delta = 1;
+    bridge.handleZbe3(turn);
+    CHECK_EQ(0, bridge.lastKnobState().x);
+    bridge.handleZbe3(left);
+    bridge.setOwned(false);
+    CHECK_EQ(0, bridge.lastKnobState().x);
+    sent = bridge.knobReportsSent();
+    pumpMs(reactor, 700);
+    CHECK_EQ(sent, bridge.knobReportsSent());
 
     knob.stop();
     touch.stop();

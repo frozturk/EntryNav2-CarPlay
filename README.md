@@ -66,7 +66,7 @@ Try these while parked first.
 
 **You need:** a BMW or MINI with the EntryNav2 (EntryEvo, `HU_ENTRYNAV2`) head unit, root SSH access to it, an ENET cable, and a USB **data** cable for the iPhone.
 
-1. **Download** `entrynav2-carplay-v0.4.0-armhf.tar.gz` from the [latest release](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
+1. **Download** the file ending in `-armhf.tar.gz` from the [latest release](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
 2. **Install** it over SSH with the [steps below](#installation). Park the car and keep the ignition on.
 3. **For sound:** pair the iPhone with the car's Bluetooth.
 4. **For USB:** open **Media → Apple CarPlay**, turn on *USB cable instead of wireless*, and plug in the iPhone.<br>
@@ -79,8 +79,8 @@ More settings are in [docs/CONNECTIVITY.md](docs/CONNECTIVITY.md).
 
 | | |
 |---|---|
-| **Stable** | [`v0.4.0`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.4.0), recommended for most people |
-| **Previous** | [`v0.3.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.1) |
+| **Stable** | [Latest release](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest), recommended for most people |
+| **Older and test versions** | [All releases](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases) |
 
 Head unit restarts have been reported by some users ([#11](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/11)). If it happens to you, please send the logs.
 
@@ -92,11 +92,11 @@ Park the car and leave the ignition on until the head unit has restarted.
 
 ### First install
 
-On your computer, in the folder with the downloaded file:
+On your computer, in the folder with the downloaded file (replace `VERSION` with the one in its name):
 
 ```sh
 mkdir -p carplay-stage
-tar -xzf entrynav2-carplay-v0.4.0-armhf.tar.gz -C carplay-stage
+tar -xzf entrynav2-carplay-VERSION-armhf.tar.gz -C carplay-stage
 ssh root@169.254.1.0 'mkdir -p /tmp/carplay-stage'
 scp -r carplay-stage/install-root carplay-stage/deploy root@169.254.1.0:/tmp/carplay-stage/
 ```

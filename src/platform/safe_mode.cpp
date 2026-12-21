@@ -272,6 +272,18 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.vmost_audio_route = b;
+        } else if (key == "call_gain_db") {
+            if (!parseUintRange(val, 0UL, static_cast<unsigned long>(kMaxCallGainDb), u)) {
+                error_out = path + ": invalid call_gain_db (0..15)";
+                return false;
+            }
+            out.call_gain_db = static_cast<uint32_t>(u);
+        } else if (key == "echo_cancel") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for echo_cancel";
+                return false;
+            }
+            out.echo_cancel = b;
         } else if (key == "ddp_lend_back") {
             if (!parseBoolValue(val, b)) {
                 error_out = path + ": invalid boolean for ddp_lend_back";

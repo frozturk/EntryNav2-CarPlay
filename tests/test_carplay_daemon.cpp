@@ -20,6 +20,8 @@
 #include "carplay/platform/evo_splash.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
+#include "carplay/platform/kept_log.hpp"
+#include "carplay/platform/log.hpp"
 #include "carplay/platform/sched_policy.hpp"
 
 #ifdef __linux__
@@ -39,6 +41,7 @@
 
 #ifndef _WIN32
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -761,6 +764,71 @@ struct CallRig {
     }
 };
 
+namespace {
+
+/// Our menu lost the focus at 10000 ms and iDrive shows `screen`.
+struct LeftMenu {
+    MockHoldIo io;
+    plat::HoldMachine hold;
+    explicit LeftMenu(int screen) : hold(io) {
+        hold.screenChanged(plat::kOurScreensFrom + 2);
+        hold.menuFocus(plat::rhmi::kMenuState, true, 5, 5000);
+        hold.screenChanged(screen);
+        hold.menuFocus(plat::rhmi::kMenuState, false, 10, 10000);
+        io.clearOutputs();
+    }
+};
+
+}  // namespace
+
+TEST_CASE(menuComesBackAfterTheSourceJump) {
+    typedef plat::HoldMachine HM;
+    {
+        // The helper's note arrives a moment later: wait for it, then open the menu, once.
+        LeftMenu m(plat::kMediaMenuScreen);
+        CHECK_EQ(HM::kMenuAskAgain, m.hold.returnToMenu(0, 10100));
+        CHECK_EQ(HM::kMenuReturned, m.hold.returnToMenu(9700, 10200));
+        REQUIRE(m.io.events.size() == 1U);
+        CHECK_EQ(plat::rhmi::kEvOpenMenu, m.io.events[0]);
+        CHECK_EQ(HM::kMenuStays, m.hold.returnToMenu(9700, 10300));
+        // BACK right after that is the driver's.
+        m.hold.menuFocus(plat::rhmi::kMenuState, true, 10, 10400);
+        m.hold.menuFocus(plat::rhmi::kMenuState, false, 10, 10900);
+        CHECK_EQ(HM::kMenuAskAgain, m.hold.returnToMenu(9700, 11000));
+        CHECK_EQ(HM::kMenuStays, m.hold.returnToMenu(9700, 13400));
+        CHECK_EQ(1U, m.io.events.size());
+    }
+    {
+        // BACK with no source change, or long after one; a source picked in Media/Radio later on.
+        LeftMenu m(plat::kMediaMenuScreen);
+        CHECK_EQ(HM::kMenuAskAgain, m.hold.returnToMenu(8000, 10100));
+        CHECK_EQ(HM::kMenuAskAgain, m.hold.returnToMenu(11000, 11100));
+        CHECK_EQ(HM::kMenuStays, m.hold.returnToMenu(11000, 12500));
+        CHECK(m.io.events.empty());
+    }
+    {
+        LeftMenu m(1);  // another iDrive screen
+        CHECK_EQ(HM::kMenuStays, m.hold.returnToMenu(9700, 10100));
+        LeftMenu call(plat::kMediaMenuScreen);
+        call.hold.callChanged(true, 10);
+        CHECK_EQ(HM::kMenuStays, call.hold.returnToMenu(9700, 10100));
+        LeftMenu reverse(plat::kMediaMenuScreen);
+        reverse.hold.gearChanged(plat::kReverseGear, 10);
+        CHECK_EQ(HM::kMenuStays, reverse.hold.returnToMenu(9700, 10100));
+        LeftMenu parking(plat::kMediaMenuScreen);
+        parking.hold.pdcChanged(plat::kParkAssistOn);
+        CHECK_EQ(HM::kMenuStays, parking.hold.returnToMenu(9700, 10100));
+        CHECK(m.io.events.empty() && call.io.events.empty() && reverse.io.events.empty() &&
+              parking.io.events.empty());
+    }
+    {
+        LeftMenu m(plat::kOurScreensFrom + 2);  // the focus went first, the screen follows
+        CHECK_EQ(HM::kMenuAskAgain, m.hold.returnToMenu(9700, 10100));
+        m.hold.screenChanged(plat::kMediaMenuScreen);
+        CHECK_EQ(HM::kMenuReturned, m.hold.returnToMenu(9700, 10200));
+    }
+}
+
 TEST_CASE(ringingStaysInCarPlay) {
     for (int order = 0; order < 2; ++order) {  // iDrive's popup can come before the call status
         CallRig r;
@@ -1466,6 +1534,31 @@ TEST_CASE(testHmiPluginErrorGuardsAndEdgeCases) {
     const std::string app_log = readTextFile(dir + "/app.log");
     CHECK(app_log.find("onError 42: rhmi test warning") != std::string::npos);
     CHECK(app_log.find("onError 43: (null)") != std::string::npos);
+
+    // 5b. app.log over the 512 KiB cap rotates to app.old.log; the new line starts a fresh app.log.
+    {
+        const std::string log_path = dir + "/app.log";
+        const std::string old_path = dir + "/app.old.log";
+        const std::string big(static_cast<size_t>(plat::kKeptLogMaxBytes) + 100U, 'Z');
+        FILE* bf = fopen(log_path.c_str(), "wb");
+        REQUIRE(bf != NULL);
+        fwrite(big.data(), 1U, big.size(), bf);
+        fclose(bf);
+        on_error_hook(app, 44U, msg_ok);
+        struct stat old_st;
+        REQUIRE(stat(old_path.c_str(), &old_st) == 0);
+        CHECK_EQ(static_cast<off_t>(big.size()), old_st.st_size);
+        const std::string fresh = readTextFile(log_path);
+        CHECK(fresh.find("onError 44: rhmi test warning") != std::string::npos);
+        CHECK(fresh.find('Z') == std::string::npos);
+        CHECK(fresh.size() < 1024U);
+        // Under the cap nothing is rotated again.
+        on_error_hook(app, 45U, msg_ok);
+        REQUIRE(stat(old_path.c_str(), &old_st) == 0);
+        CHECK_EQ(static_cast<off_t>(big.size()), old_st.st_size);
+        CHECK(readTextFile(log_path).find("onError 45") != std::string::npos);
+        CHECK(readTextFile(log_path).find("onError 44") != std::string::npos);
+    }
 
     // 6. destroyApp(NULL) is a safe no-op, followed by normal destroy
     info->destroy(NULL);
@@ -3015,16 +3108,25 @@ TEST_CASE(experimentalSettingsRestartCarPlay) {
 
     // CarPlay off: only the files change. The dongle also needs the cable setting.
     REQUIRE(plat::writeFileAtomic(dir + "/role_swap.disabled", NULL, 0U));
+    REQUIRE(plat::writeFileAtomic(dir + "/role_swap.reset", NULL, 0U));
     CHECK(mock_env.invokeAction(plat::rhmi::kActDongle));
     CHECK(plat::pathExists(dongle));
     CHECK(plat::pathExists(dir + "/usb"));
     CHECK(!plat::pathExists(dir + "/role_swap.disabled"));
+    CHECK(!plat::pathExists(dir + "/role_swap.reset"));
     invokeRunnableObj(status_run);
     CHECK(!plat::pathExists(stop_file));
     CHECK(mock_env.invokeAction(plat::rhmi::kActDongle));
     CHECK(!plat::pathExists(dongle));
     CHECK(plat::pathExists(dir + "/usb"));
     invokeRunnableObj(status_run);
+
+    // Cluster navigation is on without a file; the setting needs no restart.
+    const std::string kombi_off = dir + "/kombi-off";
+    CHECK(mock_env.invokeAction(plat::rhmi::kActKombi));
+    CHECK(plat::pathExists(kombi_off));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActKombi));
+    CHECK(!plat::pathExists(kombi_off));
 
     // CarPlay on, but the car is in reverse: wait, then stop and start again.
     CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
@@ -3297,6 +3399,31 @@ TEST_CASE(holdMachineRapidTiltLeftAndAppKeyRecovery) {
     CHECK(saw_menu_route);
 }
 
+#if !defined(_WIN32) && defined(__linux__)
+/// iDrive shows `screen`, then our menu page.
+void openMenuFromScreen(MockBmwEnv& env, const plat::BmwActionDelegate& focus, int screen) {
+    const int shown[2] = {screen, 50010};
+    plat::BmwParcelStorage p;
+    memset(&p, 0, sizeof(p));
+    focus.stub(focus.object, p);
+    for (size_t i = 0U; i < 2U; ++i) {
+        char text[64];
+        snprintf(text, sizeof(text), "{\"graphicalContext\":{\"visibleContext\":%d}}", shown[i]);
+        uint16_t wide[64];
+        size_t n = 0U;
+        for (; text[n] != '\0'; ++n) {
+            wide[n] = static_cast<uint16_t>(text[n]);
+        }
+        wide[n] = 0U;
+        plat::BmwBasicStringU16 value;
+        value.data = wide;
+        env.cds[2].stub(env.cds[2].object, value);
+    }
+    p.storage[0] = 1U;
+    focus.stub(focus.object, p);
+}
+#endif
+
 TEST_CASE(hmiEntryMenuDefaultAndEntryDirectOptIn) {
 #if !defined(_WIN32) && defined(__linux__)
     const size_t slash = g_argv0_exe.rfind('/');
@@ -3341,10 +3468,54 @@ TEST_CASE(hmiEntryMenuDefaultAndEntryDirectOptIn) {
     snprintf(st_buf, sizeof(st_buf), "connected %d 0\n", static_cast<int>(getpid()));
     REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(st_buf), strlen(st_buf)));
 
+    // iDrive opens the menu itself (hmiAction in EntryCarPlay.xml): the plugin sends nothing.
+    REQUIRE(!mock_env.posted_runnables.empty());
+    invokeRunnableObj(mock_env.posted_runnables[0]);  // subscribeRun
+    REQUIRE(mock_env.cds_count > 2U);
+    const plat::BmwActionDelegate* focus =
+        mock_env.findState(plat::rhmi::kMenuState, plat::rhmi::kHandlerFocus);
+    REQUIRE(focus != NULL);
     mock_env.triggered_events.clear();
-    CHECK(mock_env.invokeAction(plat::rhmi::kActEntry));
-    REQUIRE(mock_env.triggered_events.size() == 1U);
-    CHECK_EQ(plat::rhmi::kEvOpenMenu, mock_env.triggered_events[0]);
+    openMenuFromScreen(mock_env, *focus, 20);
+    CHECK(mock_env.triggered_events.empty());
+
+    // iDrive opens Media/Radio because CarPlay's audio source came back: our menu returns (51), and
+    // that is not the entry in Media/Radio, so entry-direct does not open CarPlay.
+    // Without a new source change the driver left the menu: nothing happens.
+    REQUIRE(plat::writeFileAtomic(dir + "/entry-direct", one, sizeof(one)));
+    for (int jump = 1; jump >= 0; --jump) {
+        plat::BmwParcelStorage lost;
+        memset(&lost, 0, sizeof(lost));
+        mockParcelCtorBool(&lost, false);
+        plat::BmwParcelStorage got;
+        memset(&got, 0, sizeof(got));
+        mockParcelCtorBool(&got, true);
+        openMenuFromScreen(mock_env, *focus, 50010);
+        invokeRunnableObj(mock_env.posted_runnables.back());  // from opening it: nothing to do
+        const uint16_t media[] = {'{', '"', 'v', 'i', 's', 'i', 'b', 'l', 'e', 'C', 'o', 'n', 't',
+                                  'e', 'x', 't', '"', ':', '2', '0', '}', 0U};
+        plat::BmwBasicStringU16 value;
+        value.data = media;
+        mock_env.cds[2].stub(mock_env.cds[2].object, value);
+        if (jump == 1) {
+            char at[32];
+            snprintf(at, sizeof(at), "%ld\n", static_cast<long>(plat::monotonicMillis()));
+            REQUIRE(plat::writeFileAtomic(dir + "/car-source",
+                                          reinterpret_cast<const uint8_t*>(at), strlen(at)));
+        }
+        mock_env.triggered_events.clear();
+        const size_t posted = mock_env.posted_runnables.size();
+        focus->stub(focus->object, lost);
+        REQUIRE(mock_env.posted_runnables.size() == posted + 1U);
+        invokeRunnableObj(mock_env.posted_runnables[posted]);
+        CHECK_EQ(static_cast<size_t>(jump), mock_env.triggered_events.size());
+        if (jump == 1 && !mock_env.triggered_events.empty()) {
+            CHECK_EQ(plat::rhmi::kEvOpenMenu, mock_env.triggered_events[0]);
+            focus->stub(focus->object, got);
+            CHECK_EQ(1U, mock_env.triggered_events.size());
+        }
+    }
+    plat::removeFile(dir + "/entry-direct");
 
     // Clicking Row 1 ("Open Apple CarPlay") while connected + overlay=0 enters CarPlay (52).
     mock_env.triggered_events.clear();
@@ -3352,11 +3523,15 @@ TEST_CASE(hmiEntryMenuDefaultAndEntryDirectOptIn) {
     REQUIRE(mock_env.triggered_events.size() == 1U);
     CHECK_EQ(plat::rhmi::kEvHoldCarPlay, mock_env.triggered_events[0]);
 
-    // With entry-direct file present, kActEntry jumps straight to kEvHoldCarPlay (52).
+    // With entry-direct file present, opening the menu from Media/Radio goes on to CarPlay (52).
+    // Coming from another iDrive screen, or back from our own pages, stays in the menu.
     const std::string direct_file = dir + "/entry-direct";
     REQUIRE(plat::writeFileAtomic(direct_file, one, sizeof(one)));
     mock_env.triggered_events.clear();
-    CHECK(mock_env.invokeAction(plat::rhmi::kActEntry));
+    openMenuFromScreen(mock_env, *focus, 1);
+    openMenuFromScreen(mock_env, *focus, 50010);
+    CHECK(mock_env.triggered_events.empty());
+    openMenuFromScreen(mock_env, *focus, 20);
     REQUIRE(mock_env.triggered_events.size() == 1U);
     CHECK_EQ(plat::rhmi::kEvHoldCarPlay, mock_env.triggered_events[0]);
 
@@ -3408,6 +3583,163 @@ TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
     daemon.stop();
     removeTempDir(dir);
 }
+
+#ifndef _WIN32
+namespace {
+
+std::vector<std::string> g_captured_logs;
+void captureLog(void*, plat::LogLevel, const char*, const char* message) {
+    g_captured_logs.push_back(message);
+}
+void sleep40msTask(void*) { usleep(40000); }
+
+std::string readWholeFile(const std::string& path) {
+    std::string out;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f == NULL) {
+        return out;
+    }
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1U, sizeof(buf), f)) > 0U) {
+        out.append(buf, n);
+    }
+    fclose(f);
+    return out;
+}
+
+// Points stderr at `path` (append, like the service's RAM log) and restores it on destruction.
+class StderrRedirect {
+public:
+    explicit StderrRedirect(const std::string& path) : saved_(dup(STDERR_FILENO)) {
+        const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+        }
+    }
+    ~StderrRedirect() {
+        if (saved_ >= 0) {
+            dup2(saved_, STDERR_FILENO);
+            close(saved_);
+        }
+    }
+
+private:
+    int saved_;
+};
+
+plat::CarPlayDaemonConfig quietDaemonConfig(const std::string& dir) {
+    plat::CarPlayDaemonConfig cfg;
+    cfg.data_dir = dir;
+    cfg.control_port = 0U;
+    cfg.bind_loopback_only = true;
+    cfg.enable_video = false;
+    cfg.enable_audio = false;
+    cfg.enable_input = false;
+    cfg.enable_control = false;
+    cfg.query_display_from_ilm = false;
+    cfg.tick_interval_ms = 10;
+    return cfg;
+}
+
+}  // namespace
+
+TEST_CASE(daemonBoundsTheRamLogOnlyWhenStderrIsThatFile) {
+    const std::string dir = makeTempDir("daemon_ram_log");
+    const std::string ram = dir + "/service.log";
+    const std::string ram_old = dir + "/service.old.log";
+    const std::string other = dir + "/other.log";
+    const std::string err = dir + "/err.log";
+    {
+        // stderr is the RAM log and it is over the cap: rotated to .old, newest content kept.
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.ram_log_path = ram;
+        cfg.log_max_bytes = 64;
+        const StderrRedirect redirect(ram);
+        const std::string big(200U, 'X');
+        REQUIRE(write(STDERR_FILENO, big.data(), big.size()) == static_cast<ssize_t>(big.size()));
+        plat::CarPlayDaemon daemon(cfg);
+        REQUIRE(daemon.start());
+        const int64_t dl = plat::monotonicMillis() + 3000;
+        while (plat::monotonicMillis() < dl && !plat::pathExists(ram_old)) {
+            daemon.reactor().runOnce(10);
+        }
+        daemon.stop();
+    }
+    CHECK(plat::pathExists(ram_old));
+    CHECK_EQ(std::string(200U, 'X'), readWholeFile(ram_old).substr(0U, 200U));
+    {
+        // stderr is some other file: the configured RAM log is left alone.
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.ram_log_path = other;
+        cfg.log_max_bytes = 64;
+        {
+            FILE* f = fopen(other.c_str(), "wb");
+            REQUIRE(f != NULL);
+            const std::string y(200U, 'Y');
+            fwrite(y.data(), 1U, y.size(), f);
+            fclose(f);
+        }
+        const StderrRedirect redirect(err);
+        plat::CarPlayDaemon daemon(cfg);
+        REQUIRE(daemon.start());
+        const int64_t dl = plat::monotonicMillis() + 300;
+        while (plat::monotonicMillis() < dl) {
+            daemon.reactor().runOnce(10);
+        }
+        daemon.stop();
+    }
+    CHECK(!plat::pathExists(dir + "/other.old.log"));
+    CHECK_EQ(std::string(200U, 'Y'), readWholeFile(other));
+    removeTempDir(dir);
+}
+
+TEST_CASE(daemonReportsLongestReactorCallbackAndWritesBreadcrumbs) {
+    const std::string dir = makeTempDir("daemon_stall");
+    plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+    cfg.ram_log_path = "";
+    cfg.stall_report_interval_ms = 30;
+    g_captured_logs.clear();
+    plat::setLogSink(&captureLog, NULL);
+    {
+        plat::CarPlayDaemon daemon(cfg);
+        REQUIRE(daemon.start());
+        // The first tick starts the window; then a 40 ms task must show up in the next report.
+        const int64_t warm = plat::monotonicMillis() + 200;
+        while (plat::monotonicMillis() < warm) {
+            daemon.reactor().runOnce(10);
+        }
+        // A report that finds nothing over 20 ms logs nothing.
+        for (size_t i = 0; i < g_captured_logs.size(); ++i) {
+            CHECK(g_captured_logs[i].find("longest callback") == std::string::npos);
+        }
+        REQUIRE(daemon.reactor().post(&sleep40msTask, NULL));
+        const int64_t dl = plat::monotonicMillis() + 3000;
+        bool seen = false;
+        while (!seen && plat::monotonicMillis() < dl) {
+            daemon.reactor().runOnce(10);
+            for (size_t i = 0; i < g_captured_logs.size(); ++i) {
+                seen = seen || g_captured_logs[i].find("reactor: longest callback") == 0U;
+            }
+        }
+        CHECK(seen);
+        for (size_t i = 0; i < g_captured_logs.size(); ++i) {
+            if (g_captured_logs[i].find("reactor: longest callback") == 0U) {
+                CHECK(g_captured_logs[i].find("(task) in the last") != std::string::npos);
+            }
+        }
+        daemon.stop();
+    }
+    plat::setLogSink(NULL, NULL);
+    // The state-change breadcrumb (first tick) exists with the same private mode as before.
+    unsigned mode = 0U;
+    REQUIRE(plat::posixMode(dir + "/last_run.txt", mode));
+    CHECK_EQ(0600U, mode);
+    CHECK(readWholeFile(dir + "/last_run.txt").find("conn_state=") != std::string::npos);
+    removeTempDir(dir);
+}
+#endif
 
 TEST_CASE(pdcMapKeyDriveModePopupAndAaCoexistence) {
     // 1. Driving mode popup helper: only confirmed off (0) with no forced coding (0) skips peek.

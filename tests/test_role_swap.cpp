@@ -296,23 +296,51 @@ TEST_CASE(ntbPaddedLengthAddsOneByteBelowTheLimit) {
     CHECK_EQ(static_cast<size_t>(16384U), role_swap::ntbPaddedLength(16384U, 16384U));
 }
 
-TEST_CASE(resetGuardDisablesAfterAnotherBoot) {
+TEST_CASE(resetGuardDisablesAfterTwoRestartsInARow) {
     const std::string dir = makeTempDir();
     REQUIRE(!dir.empty());
     CHECK(!role_swap::checkDisabled(dir, "boot-a"));
 
     const std::string trial = joinPath(dir, role_swap::kTrialFile);
+    const std::string disabled = joinPath(dir, role_swap::kDisabledFile);
+    const std::string reset = joinPath(dir, role_swap::kResetFile);
     REQUIRE(writeFileAtomic(trial, reinterpret_cast<const uint8_t*>("boot-a"), 6U));
     CHECK(!role_swap::checkDisabled(dir, "boot-a"));  // same boot: an attempt is running
     CHECK(pathExists(trial));
 
-    CHECK(role_swap::checkDisabled(dir, "boot-b"));  // reset during the attempt
-    CHECK(!pathExists(trial));
-    CHECK(pathExists(joinPath(dir, role_swap::kDisabledFile)));
-    CHECK(role_swap::checkDisabled(dir, "boot-b"));  // stays off
-
-    removeFile(joinPath(dir, role_swap::kDisabledFile));
+    // Car log 2026-12-19 14:12: the head unit restarted 20 s into a working session, and CarPlay
+    // then refused the dongle until the driver ticked the setting again. One restart is allowed.
     CHECK(!role_swap::checkDisabled(dir, "boot-b"));
+    CHECK(!pathExists(trial));
+    CHECK(!pathExists(disabled));
+    CHECK(pathExists(reset));
+    CHECK(!role_swap::checkDisabled(dir, "boot-b"));  // carplayd started again: not counted twice
+
+    REQUIRE(writeFileAtomic(trial, reinterpret_cast<const uint8_t*>("boot-b"), 6U));
+    CHECK(role_swap::checkDisabled(dir, "boot-c"));  // second restart in a row
+    CHECK(!pathExists(trial));
+    CHECK(!pathExists(reset));
+    CHECK(pathExists(disabled));
+    CHECK(role_swap::checkDisabled(dir, "boot-c"));  // stays off
+
+    removeFile(disabled);
+    CHECK(!role_swap::checkDisabled(dir, "boot-c"));
+    ::rmdir(dir.c_str());
+}
+
+TEST_CASE(stableSessionForgetsAnEarlierRestart) {
+    const std::string dir = makeTempDir();
+    REQUIRE(!dir.empty());
+    const std::string trial = joinPath(dir, role_swap::kTrialFile);
+    REQUIRE(writeFileAtomic(trial, reinterpret_cast<const uint8_t*>("boot-a"), 6U));
+    CHECK(!role_swap::checkDisabled(dir, "boot-b"));
+    REQUIRE(writeFileAtomic(trial, reinterpret_cast<const uint8_t*>("boot-b"), 6U));
+    role_swap::markStable(dir);
+    CHECK(!pathExists(trial));
+    CHECK(!pathExists(joinPath(dir, role_swap::kResetFile)));
+    REQUIRE(writeFileAtomic(trial, reinterpret_cast<const uint8_t*>("boot-b"), 6U));
+    CHECK(!role_swap::checkDisabled(dir, "boot-c"));  // again the first one
+    removeFile(joinPath(dir, role_swap::kResetFile));
     ::rmdir(dir.c_str());
 }
 

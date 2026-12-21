@@ -170,6 +170,11 @@ int runSubprocessHelper(int argc, char** argv) {
         return 5;
     }
 
+    if (argc > 5 && std::getenv("CARPLAY_TEST_FAIL_SHOW") != NULL &&
+        std::strcmp(argv[4], "visibility") == 0 && std::strcmp(argv[5], "1") == 0) {
+        return 6;
+    }
+
     if (argc > 5 && std::strcmp(argv[4], "render") == 0) {
         if (argc > 7 || std::getenv("CARPLAY_TEST_PARSER_ERROR") != NULL) {
             std::fputs("Interpreter error: unexpected token.\n", stderr);
@@ -424,6 +429,7 @@ struct MockXsvState {
 
     std::vector<std::vector<uint8_t> > submitted_frames;
     std::vector<int> submitted_fds;
+    std::vector<int64_t> submitted_ms;
     std::vector<MockXsvEvent> pending_events;
 
     void reset() {
@@ -451,6 +457,7 @@ struct MockXsvState {
         last_title.clear();
         submitted_frames.clear();
         submitted_fds.clear();
+        submitted_ms.clear();
         pending_events.clear();
     }
 
@@ -537,6 +544,7 @@ int mockXsvDecodeVideoFrame(carplay::platform::xsv_handle h, int dmabuf_fd, uint
         return -1;
     }
     g_xsv.submitted_fds.push_back(dmabuf_fd);
+    g_xsv.submitted_ms.push_back(monotonicMillis());
     for (size_t i = 0; i < g_drm.bos.size(); ++i) {
         if (!g_drm.bos[i]->freed && g_drm.bos[i]->dmabuf_exported &&
             g_drm.bos[i]->fd == dmabuf_fd && length <= g_drm.bos[i]->data.size()) {
@@ -667,6 +675,38 @@ bool waitUntilFirstFrame(EvoVideo& video, int timeout_ms) {
     }
     return video.firstFrameSeen();
 }
+
+#ifndef _WIN32
+size_t submittedCount() {
+    LockGuard lock(g_xsv.mu);
+    return g_xsv.submitted_frames.size();
+}
+
+// Frames reach the decoder on the submit thread: waits (bounded) until `n` have arrived.
+bool waitSubmitted(size_t n, int timeout_ms = 2000) {
+    const int64_t deadline = monotonicMillis() + timeout_ms;
+    while (submittedCount() < n && monotonicMillis() < deadline) {
+        usleep(1000);
+    }
+    return submittedCount() >= n;
+}
+
+bool waitDecodeCalls(int n, int timeout_ms = 2000) {
+    const int64_t deadline = monotonicMillis() + timeout_ms;
+    for (;;) {
+        {
+            LockGuard lock(g_xsv.mu);
+            if (g_xsv.decode_calls >= n) {
+                return true;
+            }
+        }
+        if (monotonicMillis() >= deadline) {
+            return false;
+        }
+        usleep(1000);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -1098,14 +1138,18 @@ TEST_CASE(evoVideoIsIdrAndSpsPpsPrependAndRetry) {
         LockGuard lock(g_xsv.mu);
         g_xsv.decode_fail_remaining = 1;
     }
-    CHECK(!video.postVideoFrame(idr4, sizeof(idr4), 2000U));
+    CHECK(video.postVideoFrame(idr4, sizeof(idr4), 2000U));
+    CHECK(waitDecodeCalls(2));
+    usleep(20000);  // let the submit thread record the refusal
 
-    // Next IDR succeeds and receives SPS/PPS prepended.
-    CHECK(video.postVideoFrame(idr4, sizeof(idr4), 3000U));
+    // Next IDR succeeds and receives SPS/PPS prepended. Its post reports the lost frame, once.
+    CHECK_EQ(carplay::platform::kFrameLost,
+             video.postVideoFrameDetailed(idr4, sizeof(idr4), 3000U));
     // Following IDR does NOT receive SPS/PPS again.
     CHECK(video.postVideoFrame(idr4, sizeof(idr4), 4000U));
     // Subsequent non-IDR does NOT receive SPS/PPS.
     CHECK(video.postVideoFrame(non_idr, sizeof(non_idr), 5000U));
+    CHECK(waitSubmitted(4U));
 
     {
         LockGuard lock(g_xsv.mu);
@@ -1140,11 +1184,16 @@ TEST_CASE(evoVideoIsIdrAndSpsPpsPrependAndRetry) {
     }
     CHECK(video.postVideoFrame(non_idr, sizeof(non_idr), 6000U));
     CHECK(video.postVideoFrame(non_idr, sizeof(non_idr), 7000U));
-    // 3rd frame drops after acquire_timeout_ms.
-    CHECK(!video.postVideoFrame(non_idr, sizeof(non_idr), 8000U));
-    CHECK_EQ(static_cast<uint64_t>(1), video.framesDropped());
+    CHECK(waitSubmitted(6U));
+    // 3rd frame waits in the queue: it must not reach the decoder, and must not be lost either.
+    const uint64_t dropped_before = video.framesDropped();
+    CHECK_EQ(static_cast<uint64_t>(1), dropped_before);  // the IDR the decoder refused above
+    CHECK(video.postVideoFrame(non_idr, sizeof(non_idr), 8000U));
+    usleep(100000);  // four times acquire_timeout_ms
+    CHECK_EQ(static_cast<size_t>(6), submittedCount());
+    CHECK_EQ(dropped_before, video.framesDropped());
 
-    // Release one dma-buf via XSV_EVENT_DMABUF_COMPLETE -> next frame succeeds.
+    // Release one dma-buf via XSV_EVENT_DMABUF_COMPLETE -> the waiting and next frame succeed.
     int release_fd = -1;
     {
         LockGuard lock(g_xsv.mu);
@@ -1152,11 +1201,9 @@ TEST_CASE(evoVideoIsIdrAndSpsPpsPrependAndRetry) {
         g_xsv.auto_complete_dmabuf = true;
     }
     g_xsv.pushEvent(carplay::platform::XSV_EVENT_DMABUF_COMPLETE, release_fd);
-    struct timespec ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 25000000L;
-    nanosleep(&ts, NULL);
+    CHECK(waitSubmitted(7U));
     CHECK(video.postVideoFrame(non_idr, sizeof(non_idr), 9000U));
+    CHECK(waitSubmitted(8U));
 
     video.stop();
     CHECK(!video.isStarted());
@@ -1723,10 +1770,12 @@ TEST_CASE(evoVideoReconfigureOver720pAndSpsPpsCache) {
     video.postCodecConfig(old_sps_pps, sizeof(old_sps_pps));
     CHECK(video.postVideoFrame(small_idr, sizeof(small_idr), 200U));
     CHECK(video.postVideoFrame(small_idr, sizeof(small_idr), 201U));
+    CHECK(waitSubmitted(2U));
 
     video.stop();
     REQUIRE(video.start());
     CHECK(video.postVideoFrame(small_idr, sizeof(small_idr), 202U));
+    CHECK(waitSubmitted(3U));
     {
         LockGuard lock(g_xsv.mu);
         REQUIRE(g_xsv.submitted_frames.size() == 3U);
@@ -1749,6 +1798,7 @@ TEST_CASE(evoVideoReconfigureOver720pAndSpsPpsCache) {
         CHECK_EQ(1, g_xsv.stop_calls);  // unchanged from explicit stop() above
     }
     CHECK(video.postVideoFrame(small_idr, sizeof(small_idr), 203U));
+    CHECK(waitSubmitted(4U));
     {
         LockGuard lock(g_xsv.mu);
         REQUIRE(g_xsv.submitted_frames.size() == 4U);
@@ -1792,6 +1842,7 @@ TEST_CASE(evoVideoReconfigureOver720pAndSpsPpsCache) {
     CHECK_EQ(2U << 20, g_drm.bos[g_drm.bos.size() - 1U]->requested_size);
 
     CHECK(video.postVideoFrame(&big_idr[0], big_idr.size(), 300U));
+    CHECK(waitSubmitted(5U));
     {
         LockGuard lock(g_xsv.mu);
         REQUIRE(g_xsv.submitted_frames.size() == 5U);
@@ -2040,6 +2091,7 @@ TEST_CASE(evoVideoAbortedDecoderStopsFeedingAndReportsStalledOnceWhenVisible) {
     }
     CHECK_EQ(carplay::platform::kFrameLost, fate);
 
+    usleep(20000);  // a frame taken just before the abort may still be on its way
     int decode_before = 0;
     {
         LockGuard lock(g_xsv.mu);
@@ -2074,6 +2126,505 @@ TEST_CASE(evoVideoAbortedDecoderStopsFeedingAndReportsStalledOnceWhenVisible) {
     video.stop();
     CHECK(g_drm.allBosFreed());
     CHECK(g_drm.allExportedFdsClosed());
+#endif
+}
+
+TEST_CASE(evoVideoIsIdrStopsAtFirstSlice) {
+    const uint8_t sei_sps_pps_idr[] = {0x00, 0x00, 0x00, 0x01, 0x06, 0x05, 0x00, 0x80,
+                                       0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e,
+                                       0x00, 0x00, 0x00, 0x01, 0x68, 0xce,
+                                       0x00, 0x00, 0x01, 0x65, 0x88};
+    CHECK(EvoVideo::isIdr(sei_sps_pps_idr, sizeof(sei_sps_pps_idr)));
+    const uint8_t sei_sps_pps_p[] = {0x00, 0x00, 0x01, 0x06, 0x05, 0x80,
+                                     0x00, 0x00, 0x00, 0x01, 0x67, 0x42,
+                                     0x00, 0x00, 0x01, 0x68, 0xce,
+                                     0x00, 0x00, 0x00, 0x01, 0x41, 0x9a};
+    CHECK(!EvoVideo::isIdr(sei_sps_pps_p, sizeof(sei_sps_pps_p)));
+
+    // Multi-slice pictures: the first slice decides.
+    const uint8_t idr_slices[] = {0x00, 0x00, 0x01, 0x65, 0x88, 0x00, 0x00, 0x00, 0x01, 0x65, 0x11};
+    const uint8_t p_slices[] = {0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x00, 0x00, 0x01, 0x41, 0x11};
+    const uint8_t p_then_idr[] = {0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x00, 0x01, 0x65, 0x11};
+    CHECK(EvoVideo::isIdr(idr_slices, sizeof(idr_slices)));
+    CHECK(!EvoVideo::isIdr(p_slices, sizeof(p_slices)));
+    CHECK(!EvoVideo::isIdr(p_then_idr, sizeof(p_then_idr)));
+
+    // Truncated input: a NAL header as the last byte counts, a bare start code does not.
+    const uint8_t sc3[] = {0x00, 0x00, 0x01, 0x65};
+    const uint8_t sc4[] = {0x00, 0x00, 0x00, 0x01, 0x65};
+    CHECK(EvoVideo::isIdr(sc3, 4U));
+    CHECK(!EvoVideo::isIdr(sc3, 3U));
+    CHECK(EvoVideo::isIdr(sc4, 5U));
+    CHECK(!EvoVideo::isIdr(sc4, 4U));
+    const uint8_t zeros[] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    CHECK(!EvoVideo::isIdr(zeros, sizeof(zeros)));
+}
+
+#ifndef _WIN32
+namespace {
+
+const uint8_t kSpsA[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e};
+const uint8_t kSpsB[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f};
+
+// An access unit whose last two bytes identify it.
+std::vector<uint8_t> unit(bool idr, unsigned n, size_t size = 8U) {
+    std::vector<uint8_t> f(size, 0xAAU);
+    f[0] = 0x00U;
+    f[1] = 0x00U;
+    f[2] = 0x00U;
+    f[3] = 0x01U;
+    f[4] = idr ? 0x65U : 0x41U;
+    f[size - 2U] = static_cast<uint8_t>(0x80U | (n >> 7));
+    f[size - 1U] = static_cast<uint8_t>(0x80U | (n & 0x7FU));
+    return f;
+}
+
+std::vector<uint8_t> withConfig(const uint8_t* cfg, size_t len, const std::vector<uint8_t>& f) {
+    std::vector<uint8_t> out;
+    out.reserve(len + f.size());
+    out.insert(out.end(), cfg, cfg + len);
+    out.insert(out.end(), f.begin(), f.end());
+    return out;
+}
+
+std::vector<uint8_t> submittedAt(size_t i) {
+    LockGuard lock(g_xsv.mu);
+    return i < g_xsv.submitted_frames.size() ? g_xsv.submitted_frames[i] : std::vector<uint8_t>();
+}
+
+int64_t submittedMs(size_t i) {
+    LockGuard lock(g_xsv.mu);
+    return i < g_xsv.submitted_ms.size() ? g_xsv.submitted_ms[i] : -1;
+}
+
+struct VideoRig {
+    ScopedVideoTestEnv env;
+    EvoVideo video;
+    bool ok;
+    int64_t slowest_post_ms;
+
+    explicit VideoRig(unsigned pool_count, uint32_t buf_size = 65536U)
+        : ok(false), slowest_post_ms(0) {
+        video.setDrmOmapApiForTest(makeMockDrmApi());
+        video.setXsvApiForTest(makeMockXsvApi());
+        EvoVideoConfig cfg;
+        cfg.pool_count = pool_count;
+        cfg.pool_buf_size = buf_size;
+        cfg.ilm_ctl_path = g_self_exe;
+        cfg.compositor_conf_path = env.conf_flip;
+        ok = env.ok && video.init(cfg) && video.start();
+    }
+
+    ~VideoRig() { video.stop(); }
+
+    carplay::platform::VideoFrameFate post(const std::vector<uint8_t>& f) {
+        const int64_t begin = monotonicMillis();
+        const carplay::platform::VideoFrameFate fate =
+            video.postVideoFrameDetailed(&f[0], f.size(), 0U);
+        const int64_t took = monotonicMillis() - begin;
+        if (took > slowest_post_ms) {
+            slowest_post_ms = took;
+        }
+        return fate;
+    }
+
+    // Stops the decoder from returning buffers, and gives it all of them.
+    bool starve(unsigned pool_count) {
+        {
+            LockGuard lock(g_xsv.mu);
+            g_xsv.auto_complete_dmabuf = false;
+        }
+        const size_t before = submittedCount();
+        for (unsigned i = 0; i < pool_count; ++i) {
+            if (post(unit(i == 0U, 1000U + i)) != carplay::platform::kFrameDecoding) {
+                return false;
+            }
+        }
+        return waitSubmitted(before + pool_count);
+    }
+
+    void feedAgain(unsigned pool_count) {
+        std::vector<int> fds;
+        {
+            LockGuard lock(g_xsv.mu);
+            g_xsv.auto_complete_dmabuf = true;
+            fds.assign(g_xsv.submitted_fds.end() - pool_count, g_xsv.submitted_fds.end());
+        }
+        for (size_t i = 0; i < fds.size(); ++i) {
+            g_xsv.pushEvent(carplay::platform::XSV_EVENT_DMABUF_COMPLETE, fds[i]);
+        }
+    }
+};
+
+unsigned countInLog(const VideoRig& rig, const char* text) {
+    const std::string log = readFileText(rig.env.log_path.c_str());
+    unsigned n = 0;
+    for (size_t p = log.find(text); p != std::string::npos; p = log.find(text, p + 1U)) {
+        ++n;
+    }
+    return n;
+}
+
+// Generous for a loaded build machine, yet far below any wait the submit thread performs here.
+const int64_t kPostLimitMs = 20;
+
+}  // namespace
+#endif
+
+TEST_CASE(evoVideoPostNeverWaitsForStarvedDecoder) {
+#ifndef _WIN32
+    using carplay::platform::kFrameDecoding;
+    VideoRig rig(2U);
+    REQUIRE(rig.ok);
+    rig.video.postCodecConfig(kSpsA, sizeof(kSpsA));
+    REQUIRE(rig.starve(2U));
+    CHECK(rig.video.hasPicture());
+    for (unsigned i = 0; i < 10U; ++i) {
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, i)));
+    }
+    CHECK(rig.slowest_post_ms < kPostLimitMs);
+    CHECK_EQ(static_cast<size_t>(2), submittedCount());
+    CHECK_EQ(static_cast<uint64_t>(2), rig.video.framesReceived());
+
+    // Buffers come back: everything arrives in order, config first, nothing lost.
+    rig.feedAgain(2U);
+    REQUIRE(waitSubmitted(12U));
+    CHECK_BYTES_EQ(withConfig(kSpsA, sizeof(kSpsA), unit(true, 1000U)), submittedAt(0U));
+    for (unsigned i = 0; i < 10U; ++i) {
+        CHECK_BYTES_EQ(unit(false, i), submittedAt(2U + i));
+    }
+    CHECK_EQ(static_cast<uint64_t>(0), rig.video.framesDropped());
+    CHECK_EQ(static_cast<uint64_t>(1), rig.video.idrCount());
+#endif
+}
+
+TEST_CASE(evoVideoPacingSmoothsBurstsWithoutAddingDelay) {
+#ifndef _WIN32
+    using carplay::platform::kFrameDecoding;
+    {
+        // Two frames at once: the second waits a full interval, although the first one's
+        // DMABUF_COMPLETE arrives much earlier. An IDR is never paced.
+        VideoRig rig(4U);
+        REQUIRE(rig.ok);
+        rig.video.setFramePacingMs(200U);
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 0U)));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 1U)));
+        CHECK(rig.slowest_post_ms < kPostLimitMs);
+        REQUIRE(waitSubmitted(2U));
+        CHECK(submittedMs(1U) - submittedMs(0U) >= 190);
+        const int64_t before = monotonicMillis();
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 2U)));
+        REQUIRE(waitSubmitted(3U));
+        CHECK(submittedMs(2U) - before < 100);
+    }
+    {
+        // A burst is not paced frame by frame (that would take 1.8 s) and loses nothing.
+        VideoRig rig(4U);
+        REQUIRE(rig.ok);
+        rig.video.setFramePacingMs(200U);
+        const int64_t before = monotonicMillis();
+        for (unsigned i = 0; i < 10U; ++i) {
+            CHECK_EQ(kFrameDecoding, rig.post(unit(i == 0U, i)));
+        }
+        CHECK(rig.slowest_post_ms < kPostLimitMs);
+        REQUIRE(waitSubmitted(10U));
+        CHECK(submittedMs(9U) - before < 700);
+        for (unsigned i = 0; i < 10U; ++i) {
+            CHECK_BYTES_EQ(unit(i == 0U, i), submittedAt(i));
+        }
+    }
+    {
+        // Steady input faster than the pacing rate: delay stays bounded instead of growing to
+        // about 100 * (25 - 10) = 1500 ms.
+        VideoRig rig(4U);
+        REQUIRE(rig.ok);
+        rig.video.setFramePacingMs(25U);
+        std::vector<int64_t> posted;
+        for (unsigned i = 0; i < 100U; ++i) {
+            posted.push_back(monotonicMillis());
+            CHECK_EQ(kFrameDecoding, rig.post(unit(i == 0U, i)));
+            usleep(10000);
+        }
+        REQUIRE(waitSubmitted(100U));
+        int64_t worst = 0;
+        for (size_t i = 0; i < posted.size(); ++i) {
+            const int64_t late = submittedMs(i) - posted[i];
+            worst = late > worst ? late : worst;
+        }
+        CHECK(worst < 150);
+        CHECK_EQ(static_cast<uint64_t>(0), rig.video.framesDropped());
+    }
+#endif
+}
+
+TEST_CASE(evoVideoQueueOverflowDropsToKeyframe) {
+#ifndef _WIN32
+    using carplay::platform::kFrameDecoding;
+    using carplay::platform::kFrameLost;
+    const unsigned kMax = static_cast<unsigned>(EvoVideo::kMaxQueuedFrames);
+    {
+        // No IDR queued: the backlog goes, later frames are discarded until the next IDR, and
+        // SPS/PPS that arrived in the dropped backlog still reach the decoder with that IDR.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        REQUIRE(rig.starve(2U));
+        for (unsigned i = 0; i < kMax; ++i) {
+            CHECK_EQ(kFrameDecoding, rig.post(unit(false, i)));
+            if (i == 5U) {
+                rig.video.postCodecConfig(kSpsB, sizeof(kSpsB));
+            }
+        }
+        CHECK_EQ(static_cast<uint64_t>(0), rig.video.framesDropped());
+        CHECK_EQ(kFrameLost, rig.post(unit(false, 200U)));
+        CHECK_EQ(static_cast<uint64_t>(kMax + 1U), rig.video.framesDropped());
+        CHECK_EQ(kFrameLost, rig.post(unit(false, 201U)));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 202U)));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 203U)));
+        CHECK(rig.slowest_post_ms < kPostLimitMs);
+        rig.feedAgain(2U);
+        REQUIRE(waitSubmitted(4U));
+        CHECK_BYTES_EQ(withConfig(kSpsB, sizeof(kSpsB), unit(true, 202U)), submittedAt(2U));
+        CHECK_BYTES_EQ(unit(false, 203U), submittedAt(3U));
+    }
+    {
+        // An IDR inside the backlog: skip ahead to it, nothing after it is lost.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        REQUIRE(rig.starve(2U));
+        for (unsigned i = 0; i < kMax; ++i) {
+            CHECK_EQ(kFrameDecoding, rig.post(unit(i == 10U, i)));
+        }
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, kMax)));
+        CHECK_EQ(static_cast<uint64_t>(10), rig.video.framesDropped());
+        rig.feedAgain(2U);
+        REQUIRE(waitSubmitted(2U + kMax + 1U - 10U));
+        for (unsigned i = 10U; i <= kMax; ++i) {
+            CHECK_BYTES_EQ(unit(i == 10U, i), submittedAt(2U + i - 10U));
+        }
+    }
+    {
+        // No IDR arrives: frames flow again after kIdrWaitMs, and the loss is reported again
+        // until an IDR repairs the picture.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        REQUIRE(rig.starve(2U));
+        for (unsigned i = 0; i < kMax; ++i) {
+            CHECK_EQ(kFrameDecoding, rig.post(unit(false, i)));
+        }
+        CHECK_EQ(kFrameLost, rig.post(unit(false, 200U)));
+        usleep((EvoVideo::kIdrWaitMs + 20U) * 1000U);
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 201U)));
+        rig.feedAgain(2U);
+        REQUIRE(waitSubmitted(3U));
+        CHECK_BYTES_EQ(unit(false, 201U), submittedAt(2U));
+        usleep(EvoVideo::kLossRepeatMs * 1000U);
+        CHECK_EQ(kFrameLost, rig.post(unit(false, 202U)));
+        REQUIRE(waitSubmitted(4U));  // reported, yet decoded
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 203U)));
+        usleep((EvoVideo::kLossRepeatMs + 20U) * 1000U);
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 204U)));
+    }
+    {
+        // Byte bound.
+        VideoRig rig(1U, 1U << 20);
+        REQUIRE(rig.ok);
+        REQUIRE(rig.starve(1U));
+        for (unsigned i = 0; i < 4U; ++i) {
+            CHECK_EQ(kFrameDecoding, rig.post(unit(false, i, 1U << 20)));
+        }
+        CHECK_EQ(kFrameLost, rig.post(unit(false, 4U)));
+        CHECK_EQ(static_cast<uint64_t>(5), rig.video.framesDropped());
+        CHECK_EQ(kFrameLost, rig.post(unit(true, 5U, (1U << 20) + 1U)));  // larger than a buffer
+    }
+#endif
+}
+
+TEST_CASE(evoVideoStallReportedOnceFromSubmitThread) {
+#ifndef _WIN32
+    using carplay::platform::kFrameDecoding;
+    using carplay::platform::kFrameStalled;
+    const unsigned limit_us = (carplay::platform::DecoderStall::kLimitMs + 200U) * 1000U;
+    {
+        // One frame waits and nothing else is posted: the submit thread still notices.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        rig.video.setVisible(true);
+        REQUIRE(rig.video.isVisible());
+        REQUIRE(rig.starve(2U));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 0U)));
+        usleep(limit_us);
+        CHECK_EQ(kFrameStalled, rig.post(unit(false, 1U)));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 2U)));
+    }
+    {
+        // Hidden before anyone was told: not reported. Shown again, with the queue overflowing
+        // meanwhile: reported exactly once.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        rig.video.setVisible(true);
+        REQUIRE(rig.starve(2U));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 0U)));
+        usleep(limit_us);
+        rig.video.setVisible(false);
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 1U)));
+        rig.video.setVisible(true);
+        REQUIRE(rig.video.isVisible());
+        unsigned stalled = 0;
+        const int64_t end = monotonicMillis() + limit_us / 1000U + 500;
+        for (unsigned i = 0; monotonicMillis() < end; ++i) {
+            stalled += rig.post(unit(false, i)) == kFrameStalled ? 1U : 0U;
+            usleep(5000);
+        }
+        CHECK_EQ(1U, stalled);
+        CHECK(rig.slowest_post_ms < kPostLimitMs);
+        CHECK_EQ(static_cast<size_t>(2), submittedCount());
+    }
+    {
+        // The decoder recovers before the next post: no needless restart.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        rig.video.setVisible(true);
+        REQUIRE(rig.starve(2U));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 0U)));
+        usleep(limit_us);
+        rig.feedAgain(2U);
+        REQUIRE(waitSubmitted(3U));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 1U)));
+    }
+#endif
+}
+
+TEST_CASE(evoVideoStopAndReconfigureWhileFramesWait) {
+#ifndef _WIN32
+    using carplay::platform::kFrameDecoding;
+    using carplay::platform::kFrameNoStream;
+    {
+        // Stop during a pacing wait.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        rig.video.setFramePacingMs(10000U);
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 0U)));
+        REQUIRE(waitSubmitted(1U));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(false, 1U)));
+        const int64_t before = monotonicMillis();
+        rig.video.stop();
+        CHECK(monotonicMillis() - before < 2000);
+        CHECK_EQ(static_cast<size_t>(1), submittedCount());
+        CHECK_EQ(kFrameNoStream, rig.post(unit(false, 2U)));
+        CHECK(g_drm.allBosFreed());
+    }
+    {
+        // Stop while waiting for a buffer. Old frames never reach the restarted decoder, but the
+        // SPS/PPS that arrived behind them do.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        rig.video.postCodecConfig(kSpsA, sizeof(kSpsA));
+        REQUIRE(rig.starve(2U));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 0U)));
+        rig.video.postCodecConfig(kSpsB, sizeof(kSpsB));
+        rig.video.stop();
+        CHECK_EQ(static_cast<size_t>(2), submittedCount());
+        {
+            LockGuard lock(g_xsv.mu);
+            g_xsv.auto_complete_dmabuf = true;
+        }
+        REQUIRE(rig.video.start());
+        CHECK(!rig.video.hasPicture());
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 1U)));
+        REQUIRE(waitSubmitted(3U));
+        CHECK_BYTES_EQ(withConfig(kSpsB, sizeof(kSpsB), unit(true, 1U)), submittedAt(2U));
+    }
+    {
+        // New SPS/PPS apply only to frames posted after them.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        REQUIRE(rig.starve(2U));
+        rig.video.postCodecConfig(kSpsA, sizeof(kSpsA));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 0U)));
+        rig.video.postCodecConfig(kSpsB, sizeof(kSpsB));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 1U)));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 2U)));
+        rig.feedAgain(2U);
+        REQUIRE(waitSubmitted(5U));
+        CHECK_BYTES_EQ(withConfig(kSpsA, sizeof(kSpsA), unit(true, 0U)), submittedAt(2U));
+        CHECK_BYTES_EQ(withConfig(kSpsB, sizeof(kSpsB), unit(true, 1U)), submittedAt(3U));
+        CHECK_BYTES_EQ(unit(true, 2U), submittedAt(4U));
+    }
+    {
+        // In-place resolution change: frames of the old resolution are not submitted after it.
+        VideoRig rig(2U);
+        REQUIRE(rig.ok);
+        rig.video.postCodecConfig(kSpsA, sizeof(kSpsA));
+        REQUIRE(rig.starve(2U));
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 0U)));
+        rig.video.onVideoConfig(110, carplay::stream::CODEC_H264_AVCC,
+                                kSpsB, sizeof(kSpsB), NULL, 0U, 1280.0f, 720.0f);
+        {
+            LockGuard lock(g_xsv.mu);
+            CHECK_EQ(0, g_xsv.stop_calls);
+        }
+        CHECK_EQ(kFrameDecoding, rig.post(unit(true, 1U)));
+        rig.feedAgain(2U);
+        REQUIRE(waitSubmitted(3U));
+        CHECK_BYTES_EQ(withConfig(kSpsB, sizeof(kSpsB), unit(true, 1U)), submittedAt(2U));
+    }
+#endif
+}
+
+TEST_CASE(evoVideoShowBacksOffAndHideIsImmediate) {
+#ifndef _WIN32
+    const char* show = "set surface 0x7ec00001 visibility 1";
+    const char* hide = "set surface 0x7ec00001 visibility 0";
+    VideoRig rig(2U);
+    REQUIRE(rig.ok);
+
+    // Failing shows on a fast tick: attempts at about 0, 250 and 750 ms, the next at 1750 ms.
+    setenv("CARPLAY_TEST_FAIL_SHOW", "1", 1);
+    const int64_t end = monotonicMillis() + 1500;
+    while (monotonicMillis() < end) {
+        rig.video.setVisible(true);
+        usleep(20000);
+    }
+    CHECK(!rig.video.isVisible());
+    const unsigned attempts = countInLog(rig, show);
+    CHECK(attempts >= 2U && attempts <= 3U);
+
+    // A hide goes out at once: the failed show may have taken effect after all. Only once.
+    const unsigned hides = countInLog(rig, hide);
+    rig.video.setVisible(false);
+    CHECK_EQ(hides + 1U, countInLog(rig, hide));
+    rig.video.setVisible(false);
+    CHECK_EQ(hides + 1U, countInLog(rig, hide));
+
+    // Hiding ended the backoff: the next show is tried at once.
+    rig.video.setVisible(true);
+    CHECK_EQ(attempts + 1U, countInLog(rig, show));
+    rig.video.setVisible(false);
+    unsetenv("CARPLAY_TEST_FAIL_SHOW");
+    rig.video.setVisible(true);
+    CHECK(rig.video.isVisible());
+
+    // A failed hide is retried on every call, without backoff.
+    setenv("CARPLAY_TEST_FAIL_SET", "visibility", 1);
+    const unsigned before = countInLog(rig, hide);
+    for (unsigned i = 0; i < 3U; ++i) {
+        rig.video.setVisible(false);
+        CHECK(rig.video.isVisible());
+    }
+    CHECK_EQ(before + 3U, countInLog(rig, hide));
+    unsetenv("CARPLAY_TEST_FAIL_SET");
+    rig.video.setVisible(false);
+    CHECK(!rig.video.isVisible());
+
+    // start() clears the backoff too.
+    setenv("CARPLAY_TEST_FAIL_SHOW", "1", 1);
+    rig.video.setVisible(true);
+    unsetenv("CARPLAY_TEST_FAIL_SHOW");
+    rig.video.stop();
+    unlink((rig.env.log_path + ".order").c_str());
+    REQUIRE(rig.video.start());
+    rig.video.setVisible(true);
+    CHECK(rig.video.isVisible());
 #endif
 }
 

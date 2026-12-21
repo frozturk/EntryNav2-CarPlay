@@ -306,7 +306,6 @@ public:
     size_t capacity() const { return slots_.size(); }
     uint16_t reorderDepth() const { return reorder_depth_; }
     bool anchored() const { return started_; }
-    uint16_t nextSequence() const { return next_seq_; }
     const Stats& stats() const { return stats_; }
 
 private:

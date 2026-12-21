@@ -550,6 +550,8 @@ public:
 
     /// Post-auth control-session commands (require isReady()).
     bool sendStandardSubscriptions();
+    /// Ends the route guidance subscription and starts it again.
+    bool resubscribeRouteGuidance();
     bool sendStartPowerUpdates();
     bool sendStopPowerUpdates();
     bool sendStartCarPlaySession(const StartSessionConfig& cfg);

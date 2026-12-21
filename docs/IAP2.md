@@ -198,3 +198,51 @@ Accessory (HU)                                          iPhone (BT RFCOMM)
 | `kIdentRouteGuidanceDisplayComponent` (`0,1,2,4,6,7,8`) | `30` | `verified: DiPlay Iap2Endpoint.kt:137-151` |
 | `kAuthCertificateData` / `ChallengeData` / `ResponseData` | `0` / `0` / `0` | `verified: DiPlay Iap2Endpoint.kt:190,197,204` |
 | `kAuthCertificateSerial` | `0` | `unverified` |
+
+### 5.5 Route guidance parameters (`iap2_route_guidance.cpp`)
+
+`0x5201` RouteGuidanceUpdate. Updates are partial: an absent parameter keeps its last value.
+
+| ID | Field | Used for |
+|---|---|---|
+| `1` | RouteGuidanceState: 0 none, 1 set, 2 arrived, 3 loading, 4 locating, 5 rerouting, 6 proceed to route | shown in 1, 2, 5, 6; 0, 3 and 4 also come for a moment within a route |
+| `3` | CurrentRoadName | street when the maneuver has none |
+| `7` / `8` / `9` | DistanceRemaining to the **destination**: metres / text / units | log only |
+| `10` / `11` / `12` | Distance to the **next maneuver**: metres / text / units | cluster distance |
+| `13` | ManeuverCurrentList (u16 each; the first is the current one) | cluster arrow and street |
+| `15` | BeingShownInApp (flag, not an index) | not used |
+
+`0x5202` RouteGuidanceManeuverUpdate: `1` index, `2` description, `3` type, `4` road after the maneuver,
+`5` / `6` / `7` step length in metres / text / units, `8` driving side (u8: 0 right-hand traffic, 1
+left-hand), `9` junction type (u8: 0 intersection, 1 roundabout), `10` angles of the junction's roads
+(i16 each), `11` exit angle (i16 degrees, -180..180: 0 straight on, positive to the right, 1000 none).
+Each index is normally sent once per route; a repeated one replaces the first. Index 0 is the
+start marker (type 11), so the first list of a route is `[0, 1]`.
+
+Sources: Apple's `accessoryd` field names (`ACCNav_RGUpdate_*`) as documented by
+`luka-dev/mib2q-carplay-rgi` and `kamgurgul/mib2q-carplay`; behaviour in cars from
+`st1ng/nbtevo-carplay-advanced`. Our car log of 2026-12-21 has ids `0,1,2,3,4,8,9` for a right turn
+(type 2) and `0,1,2,3,4,8,9,11` for a roundabout (type 30, third exit): the exit angle comes with the
+roundabout, the angles of the other roads (`10`) do not. The values of `8`, `9`, `10` and `11` are in the
+`kombi: iap2 guidance:` line since the cluster draws them; the sign of `11` is from the sources above and
+not yet confirmed in our car.
+
+Cluster picture by maneuver type (`mapIap2ManeuverType`, `buildKombiArrowShapes`). White is the way to
+take, grey the other roads. A type without a side follows the driving side:
+
+| Type | Picture |
+|---|---|
+| `0` `3` `5` `11` `51` | straight |
+| `1` / `2`, `20` / `21` | turn left / right, the same with the road's other end in grey (end of the road) |
+| `49` / `50`, `47` / `48` | slight, sharp left / right |
+| `13` / `14`, `52` / `53` | fork, left / right branch |
+| `8`, `22` / `23` | exit from a road that goes on |
+| `9` | merge onto a road |
+| `4` `18` `26` | U-turn, across the oncoming traffic |
+| `6` `7` `19` `28`..`46` | roundabout with the way through it, the exit and its number (`28` is exit 1) |
+| `10` `12` `27`, `24` / `25` | destination, destination left / right of the road |
+| `15` `16` `17` | ferry |
+
+The roundabout exit is drawn at parameter `11`. Without it, exits 1, 2 and 3 are right, straight on and
+left (left, straight on and right in left-hand traffic), a higher one lies between the third and the way
+back; `6` alone shows the ring without an exit.

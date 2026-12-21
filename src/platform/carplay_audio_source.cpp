@@ -13,6 +13,7 @@ const uint16_t kFktSourceActivity = 0x103U;
 const uint16_t kFktRequestConnection = 0xCE5U;
 const uint16_t kFktStreamAllocate = 0x200U;
 const uint16_t kFktStreamDeAllocate = 0x201U;
+const int kMusicConnection = 0x315;
 const uint32_t kOpResult = kMostOpStatus;  // 0xC is Status for properties, Result for methods
 const uint32_t kOpLastRequest = 0x8U;
 
@@ -55,7 +56,7 @@ bool parseConnectionTable(const uint8_t* data, size_t len, std::vector<uint16_t>
 }
 
 CarPlayAudioSource::CarPlayAudioSource(CarPlayAudioSourcePort& port)
-    : port_(port), connection_requests_(0U) {}
+    : port_(port), connection_requests_(0U), music_asked_ms_(0) {}
 
 bool CarPlayAudioSource::allocated(unsigned source) const {
     return source >= 1U && source <= kSources && sources_[source - 1U].state == kAllocated;
@@ -138,6 +139,9 @@ void CarPlayAudioSource::onRequest(const VmostMsgView& v, int64_t now_ms) {
     if (v.fkt == kFktRequestConnection && v.op == kMostOpStartResultAck && v.len >= 7U) {
         const uint8_t yes[5] = {v.data[0], v.data[1], v.data[2], v.data[3], 1U};
         ++connection_requests_;
+        if (((v.data[4] << 8) | v.data[5]) == kMusicConnection) {
+            music_asked_ms_ = now_ms;
+        }
         reply(v.addr, v.fkt, kMostOpResultAck, yes, sizeof(yes));
         return;
     }

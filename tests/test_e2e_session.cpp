@@ -536,7 +536,9 @@ struct ScreenReceiver {
                     return fail();
                 }
                 ++frame_counter;
-                if (!stream::lengthPrefixedToAnnexB(plain)) return fail();
+                if (!stream::lengthPrefixedToAnnexBInPlace(plain.empty() ? NULL : &plain[0], plain.size())) {
+                    return fail();
+                }
                 frames.push_back(plain);
                 frame_sender_nanos.push_back(h.sender_nanos);
             }

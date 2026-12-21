@@ -4,6 +4,7 @@
 // GPL-3.0, Copyright (c) DiPlay contributors.
 
 #include "carplay/iap2_link.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <cstring>
 #include <sstream>
@@ -25,10 +26,6 @@ void setError(std::string* err, const std::string& msg) {
     if (err != NULL) {
         *err = msg;
     }
-}
-
-uint16_t readU16Be(const uint8_t* p) {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
 }
 
 void writeU16Be(std::vector<uint8_t>& out, uint16_t v) {

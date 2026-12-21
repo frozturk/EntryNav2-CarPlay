@@ -243,11 +243,13 @@ struct VerifyClient {
 
 struct FakeListener : public session::SessionListener {
     Strings events;
+    Strings logs;  // onDebugLog() messages
     int ended;
     session::DeviceInfo device;
     bplist::Value last_params;
     bool close_on_record;
     FakeListener() : ended(0), close_on_record(false) {}
+    virtual void onDebugLog(const std::string& message) { logs.push_back(message); }
 
     virtual void onSessionActive(session::Session& s) {
         events.push_back("active");
@@ -942,6 +944,53 @@ TEST_CASE(feedbackWithAndWithoutBody) {
     h.media.events.clear();
     REQUIRE(p.call(*h.s, "GET", "/feedback", "", Bytes(), r));
     CHECK(h.media.events.empty());
+}
+
+static size_t countLogs(const Strings& logs, const char* needle) {
+    size_t n = 0;
+    for (size_t i = 0; i < logs.size(); ++i) {
+        if (logs[i].find(needle) != std::string::npos) ++n;
+    }
+    return n;
+}
+
+TEST_CASE(routineFeedbackIsLoggedOnceThenSummarised) {
+    Harness h;
+    Phone p;
+    REQUIRE(p.pairVerify(h));
+    Reply r;
+    const size_t info_before = countLogs(h.listener.logs, "GET /info");
+    // First /feedback of the session is logged, the next 29 successes are not.
+    for (int i = 0; i < 30; ++i) {
+        REQUIRE(p.call(*h.s, "POST", "/feedback", "", Bytes(), r));
+        CHECK_EQ(200, r.status);
+    }
+    CHECK_EQ(static_cast<size_t>(1), countLogs(h.listener.logs, "POST /feedback"));
+    // The 30th suppressed one (31st request) produces the count line.
+    REQUIRE(p.call(*h.s, "POST", "/feedback", "", Bytes(), r));
+    CHECK_EQ(static_cast<size_t>(1), countLogs(h.listener.logs, "30 more requests"));
+    CHECK_EQ(static_cast<size_t>(2), countLogs(h.listener.logs, "POST /feedback"));
+    // A body appearing, and disappearing again, is logged individually, in the usual format.
+    h.media.feedback_body = true;
+    REQUIRE(p.call(*h.s, "POST", "/feedback", "", Bytes(), r));
+    CHECK_EQ(static_cast<size_t>(3), countLogs(h.listener.logs, "POST /feedback"));
+    CHECK_EQ(static_cast<size_t>(2), countLogs(h.listener.logs, "/feedback CSeq"));
+    REQUIRE(p.call(*h.s, "POST", "/feedback", "", Bytes(), r));  // same size class: quiet
+    CHECK_EQ(static_cast<size_t>(3), countLogs(h.listener.logs, "POST /feedback"));
+    h.media.feedback_body = false;
+    REQUIRE(p.call(*h.s, "POST", "/feedback", "", Bytes(), r));
+    CHECK_EQ(static_cast<size_t>(4), countLogs(h.listener.logs, "POST /feedback"));
+    // Every other request is still logged one by one.
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(p.call(*h.s, "GET", "/info", "", Bytes(), r));
+    }
+    CHECK_EQ(info_before + 3, countLogs(h.listener.logs, "GET /info"));
+    // A new session starts again with one logged /feedback.
+    Harness h2;
+    Phone p2;
+    REQUIRE(p2.pairVerify(h2));
+    REQUIRE(p2.call(*h2.s, "POST", "/feedback", "", Bytes(), r));
+    CHECK_EQ(static_cast<size_t>(1), countLogs(h2.listener.logs, "POST /feedback"));
 }
 
 TEST_CASE(inboundCommands) {

@@ -28,6 +28,10 @@ FileReadResult readFileBounded(const std::string& path, size_t max_bytes, std::v
 /// WRITE_THROUGH) and on POSIX fsyncs the directory. Readers see either the old or the new file.
 /// The temp file is removed on failure.
 bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len);
+/// Same atomic replace (same temp file, mode and symlink safety) without any fsync / _commit /
+/// directory sync: readers still see the old or the new file, but after a power cut the new content
+/// may be missing. For periodic, non-critical state written on a latency-sensitive thread.
+bool writeFileAtomicNoSync(const std::string& path, const uint8_t* data, size_t len);
 
 /// Creates `path` (one level; the parent must exist) with mode 0700 or, if it already exists as a
 /// directory, tightens it to 0700 on POSIX. false if it is not a directory or cannot be created.

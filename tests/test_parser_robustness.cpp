@@ -390,7 +390,7 @@ TEST_CASE(mediaSessionAndCryptoRobustness) {
         (void)carplay::stream::detectConfigCodec(ptr, buf.size());
         uint8_t nal_len = 0U;
         carplay::stream::avcCToAnnexB(ptr, buf.size(), out, &nal_len);
-        carplay::stream::lengthPrefixedToAnnexB(buf);
+        carplay::stream::lengthPrefixedToAnnexBInPlace(buf.empty() ? NULL : &buf[0], buf.size());
 
         // EventChannel + AirPlay Session + ControlCipher + NTP
         carplay::session::EventChannel ev;

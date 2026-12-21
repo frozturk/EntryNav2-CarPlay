@@ -6,6 +6,7 @@
 // GPL-3.0, Copyright (c) DiPlay contributors.
 
 #include "carplay/platform/mfi_i2c.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <errno.h>
 #include <stdio.h>
@@ -31,17 +32,6 @@ namespace platform {
 namespace {
 
 const int64_t kNsPerMs = 1000000LL;
-
-uint16_t readBe16(const uint8_t* p) {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
-}
-
-uint32_t readBe32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) |
-           static_cast<uint32_t>(p[3]);
-}
 
 I2cStatus mapErrno(int err) {
     switch (err) {
@@ -727,7 +717,7 @@ void I2cMfiAuthProvider::handlePhaseCompleted(const std::vector<uint8_t>& rx) {
         return;
 
     case kPhaseProbeDevId: {
-        chip_info_.device_id = readBe32(&rx[0]);
+        chip_info_.device_id = readU32Be(&rx[0]);
         chip_info_.probed = true;
         CARPLAY_LOG_INFO("mfi-i2c",
                          "detected MFi coprocessor at %s: dev=0x%02x fw=0x%02x proto=%u.%u id=0x%08x",
@@ -767,7 +757,7 @@ void I2cMfiAuthProvider::handlePhaseCompleted(const std::vector<uint8_t>& rx) {
     }
 
     case kPhaseCertLen: {
-        const size_t len = static_cast<size_t>(readBe16(&rx[0]));
+        const size_t len = static_cast<size_t>(readU16Be(&rx[0]));
         if (len == 0U || len > config_.max_certificate_bytes || len > iap2::kMaxCertificateBytes) {
             handleIoFailure("certificate length out of bounds");
             return;
@@ -864,7 +854,7 @@ void I2cMfiAuthProvider::handlePhaseCompleted(const std::vector<uint8_t>& rx) {
         return;
 
     case kPhaseSignRespLen: {
-        const size_t len = static_cast<size_t>(readBe16(&rx[0]));
+        const size_t len = static_cast<size_t>(readU16Be(&rx[0]));
         if (len == 0U || len > iap2::kMaxCertificateBytes) {
             handleIoFailure("signature response length out of bounds");
             return;
@@ -1065,7 +1055,7 @@ bool I2cMfiAuthProvider::syncProbe() {
         if (!syncReadReg(addr, mfi_reg::kProtocolMinor, 1U, b)) continue;
         info.protocol_minor = b[0];
         if (!syncReadReg(addr, mfi_reg::kDeviceId, 4U, b)) continue;
-        info.device_id = readBe32(&b[0]);
+        info.device_id = readU32Be(&b[0]);
         info.probed = true;
         chip_info_ = info;
         return true;
@@ -1079,7 +1069,7 @@ bool I2cMfiAuthProvider::syncReadCertificate(std::vector<uint8_t>& cert_out) {
     if (!syncReadReg(chip_info_.address7, mfi_reg::kCertificateLength, 2U, len_bytes)) {
         return false;
     }
-    const size_t len = static_cast<size_t>(readBe16(&len_bytes[0]));
+    const size_t len = static_cast<size_t>(readU16Be(&len_bytes[0]));
     if (len == 0U || len > config_.max_certificate_bytes || len > iap2::kMaxCertificateBytes) {
         stats_.last_error = "certificate length out of bounds";
         return false;
@@ -1168,7 +1158,7 @@ bool I2cMfiAuthProvider::syncSignChallenge(const uint8_t* challenge,
 
     std::vector<uint8_t> len_bytes;
     if (!syncReadReg(addr, mfi_reg::kResponseLength, 2U, len_bytes)) return false;
-    const size_t resp_len = static_cast<size_t>(readBe16(&len_bytes[0]));
+    const size_t resp_len = static_cast<size_t>(readU16Be(&len_bytes[0]));
     if (resp_len == 0U || resp_len > iap2::kMaxCertificateBytes) {
         stats_.last_error = "signature response length out of bounds";
         return false;

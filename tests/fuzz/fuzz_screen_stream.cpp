@@ -21,15 +21,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     carplay::stream::avcCToAnnexB(data, size, annexb, &nal_len_bytes);
 
     std::vector<uint8_t> mutable_buf(data, data + size);
-    carplay::stream::lengthPrefixedToAnnexB(mutable_buf);
+    carplay::stream::lengthPrefixedToAnnexBInPlace(mutable_buf.empty() ? NULL : &mutable_buf[0],
+                                                   mutable_buf.size());
 
     if (size >= 28U) {
         static const uint8_t kKey[32] = {0};
-        const uint8_t* nonce = data;
         const uint8_t* tag = data + 12U;
         std::vector<uint8_t> ct(data + 28U, data + size);
-        carplay::stream::decryptFrameInPlace(
-            kKey, nonce, data, 12U, ct.empty() ? NULL : &ct[0], ct.size(), tag);
+        std::vector<uint8_t> plain;
+        carplay::stream::decryptFrame(
+            kKey, 0ULL, data, 12U, ct.empty() ? NULL : &ct[0], ct.size(), tag, plain);
     }
     return 0;
 }

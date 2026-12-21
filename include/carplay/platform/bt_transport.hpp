@@ -176,8 +176,6 @@ public:
     virtual const BtAddr& peerAddress() const { return server_.peerAddress(); }
 
     uint8_t boundChannel() const { return server_.boundChannel(); }
-    bool sdpRegistered() const { return sdp_registered_; }
-    uint32_t sdpHandle() const { return sdp_handle_; }
 
 private:
     RfcommBtTransport(const RfcommBtTransport&) = delete;

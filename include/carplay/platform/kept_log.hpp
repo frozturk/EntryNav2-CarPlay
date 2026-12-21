@@ -4,6 +4,8 @@
 // When `/var/local/data/CarPlay/keep_logs` (or `maintenance`) exists, daemon logs are stored
 // on the persistent data partition (`carplayd.log` + `carplayd.old.log`, capped at 512 KiB
 // each so BMW's data partition can never fill) and symlinked from `/tmp/entry-carplay-service.log`.
+// Otherwise the RAM log `/tmp/entry-carplay-service.log` is capped the same way, with one
+// `/tmp/entry-carplay-service.old.log` generation (same rotateKeptLogIfNeeded()).
 //
 // GCC 4.7.2 -std=gnu++0x compatible.
 
@@ -42,7 +44,9 @@ inline bool copyFdToFileAtomic(int src_fd, const char* dst_path) {
     if (n < 0 || n >= static_cast<int>(sizeof(tmp))) {
         return false;
     }
-    const int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    // The RAM log lives in world-writable /tmp: never write through a planted symlink or file.
+    unlink(tmp);
+    const int out = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (out < 0) {
         return false;
     }
@@ -174,8 +178,12 @@ inline KeptLogRotateResult rotateKeptLogIfNeeded(int fd,
     if (!is_current) {
         return ftruncate(fd, 0) == 0 ? kKeptLogTruncatedOnly : kKeptLogWithinLimit;
     }
-    const int in = open(kept_path, O_RDONLY | O_CLOEXEC);
-    const bool copied = (in >= 0) && copyFdToFileAtomic(in, kept_old_path);
+    // By path, so refuse a symlink and check it is still the file `fd` writes to.
+    const int in = open(kept_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat in_st;
+    const bool same = (in >= 0) && fstat(in, &in_st) == 0 && in_st.st_dev == st.st_dev &&
+                      in_st.st_ino == st.st_ino;
+    const bool copied = same && copyFdToFileAtomic(in, kept_old_path);
     if (in >= 0) {
         close(in);
     }

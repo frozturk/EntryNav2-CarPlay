@@ -28,6 +28,8 @@ HoldMachine::HoldMachine(HoldIo& io)
       empty_polls_(0),
       left_seen_(0),
       menu_hold_ms_(-1000),
+      menu_left_ms_(-1),
+      menu_return_for_(0),
       waiting_(false),
       unheld_(false),
       popup_open_(false),
@@ -240,7 +242,7 @@ bool HoldMachine::appKeyRecent() {
 }
 
 bool HoldMachine::winBackRadioPage(long now) {
-    if (screen_ != kRadioStationScreen) {
+    if (screen_ != kRadioStationScreen && screen_ != kMediaMenuScreen) {
         return false;
     }
     long age = 0;
@@ -350,6 +352,7 @@ void HoldMachine::carPlayVisible(bool visible, long now) {
 }
 
 void HoldMachine::menuFocus(unsigned state, bool focused, long now, long now_ms) {
+    menu_left_ms_ = (menu_focused_ && !focused) ? now_ms : -1;
     menu_focused_ = focused;
     if (focused) {
         cp_focused_ = false;
@@ -373,6 +376,38 @@ void HoldMachine::menuFocus(unsigned state, bool focused, long now, long now_ms)
             fireHold("BACK/tilt popped to our menu (immediate)", now);
         }
     }
+}
+
+HoldMachine::MenuReturn HoldMachine::returnToMenu(long source_ms, long now_ms) {
+    if (menu_left_ms_ < 0) {
+        return kMenuStays;
+    }
+    // A call, the camera, CarPlay itself or another page the driver opened keeps the screen.
+    if (menu_focused_ || cp_focused_ || cp_visible_ || holding_ || waiting_ || prev_overlay_ ||
+        in_call_ || cameraWins() || (screen_ != kMediaMenuScreen && screen_ < kOurScreensFrom)) {
+        menu_left_ms_ = -1;
+        return kMenuStays;
+    }
+    const long after = menu_left_ms_ - source_ms;
+    const bool jumped = source_ms > 0 && source_ms != menu_return_for_ &&
+                        after >= -kSourceJumpEarlyMs && after <= kSourceJumpMs;
+    if (!jumped || screen_ != kMediaMenuScreen) {
+        if (now_ms - menu_left_ms_ < kMenuReturnMs) {
+            return kMenuAskAgain;
+        }
+        if (screen_ == kMediaMenuScreen) {
+            say("menu: left for iDrive's Media/Radio at %ld ms, music last connected at %ld ms: "
+                "driver's choice", menu_left_ms_, source_ms);
+        }
+        menu_left_ms_ = -1;
+        return kMenuStays;
+    }
+    menu_return_for_ = source_ms;
+    menu_left_ms_ = -1;
+    io_.triggerEvent(rhmi::kEvOpenMenu);
+    say("menu: iDrive opened Media/Radio %ld ms after the car connected CarPlay's music: "
+        "event %u -> our menu", after, rhmi::kEvOpenMenu);
+    return kMenuReturned;
 }
 
 void HoldMachine::tellService(const ServiceState& service) {

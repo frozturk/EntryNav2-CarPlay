@@ -4,6 +4,7 @@
 // GPL-3.0, Copyright (c) DiPlay contributors.
 
 #include "carplay/usb_descriptors.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <sstream>
 
@@ -16,18 +17,6 @@ void setError(std::string* err, const std::string& msg) {
     if (err != NULL) {
         *err = msg;
     }
-}
-
-uint16_t readU16Le(const uint8_t* p) {
-    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
-                                 (static_cast<uint16_t>(p[1]) << 8));
-}
-
-uint32_t readU32Le(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
 }
 
 int hexVal(char c) {

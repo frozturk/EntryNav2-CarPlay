@@ -45,13 +45,29 @@ bool checkDisabled(const std::string& data_dir, const std::string& boot_id) {
     const std::string disabled = joinPath(data_dir, kDisabledFile);
     const std::string trial = joinPath(data_dir, kTrialFile);
     if (pathExists(trial) && (boot_id.empty() || readBootId(trial) != boot_id)) {
+        const std::string reset = joinPath(data_dir, kResetFile);
+        // Only if the restart could be recorded: otherwise a second one would not be noticed.
+        if (!boot_id.empty() && !readBootId(trial).empty() && !pathExists(disabled) &&
+            !pathExists(reset) && writeFileAtomic(reset, NULL, 0U)) {
+            removeFile(trial);
+            CARPLAY_LOG_WARN("role-swap",
+                             "the head unit restarted in the first minute of the last USB role "
+                             "swap; trying again, a second restart in a row turns it off");
+            return false;
+        }
         static const char kText[] =
             "The head unit restarted during a USB role swap. Delete this file to try again.\n";
         writeFileAtomic(disabled, reinterpret_cast<const uint8_t*>(kText), sizeof(kText) - 1U);
         removeFile(trial);
+        removeFile(reset);
         return true;
     }
     return pathExists(disabled);
+}
+
+void markStable(const std::string& data_dir) {
+    removeFile(joinPath(data_dir, kTrialFile));
+    removeFile(joinPath(data_dir, kResetFile));
 }
 
 size_t iap2FirstPart(size_t len) {

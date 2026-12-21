@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "carplay/airplay_hid.hpp"
+#include "carplay/platform/evo_callback_slot.hpp"
 #include "carplay/platform/evo_ccs.hpp"
 #include "carplay/platform/thread.hpp"
 #include "carplay/platform/vmost_client.hpp"
@@ -34,179 +35,6 @@ enum InputMode {
 };
 #endif
 
-#ifndef CARPLAY_PLATFORM_EVO_CALLBACK_SYNC_DEFINED
-#define CARPLAY_PLATFORM_EVO_CALLBACK_SYNC_DEFINED
-
-namespace detail {
-
-#ifdef _WIN32
-typedef unsigned long CallbackThreadId;
-CallbackThreadId currentCallbackThreadId();
-inline bool sameCallbackThread(CallbackThreadId a, CallbackThreadId b) { return a == b; }
-#else
-typedef pthread_t CallbackThreadId;
-inline CallbackThreadId currentCallbackThreadId() { return pthread_self(); }
-inline bool sameCallbackThread(CallbackThreadId a, CallbackThreadId b) {
-    return pthread_equal(a, b) != 0;
-}
-#endif
-
-class EvoStateSync {
-public:
-#ifdef _WIN32
-    EvoStateSync();
-    ~EvoStateSync();
-    void lock();
-    void unlock();
-    void wait();
-    void broadcast();
-#else
-    EvoStateSync() {
-        pthread_mutex_init(&mu_, NULL);
-        pthread_cond_init(&cv_, NULL);
-    }
-    ~EvoStateSync() {
-        pthread_cond_destroy(&cv_);
-        pthread_mutex_destroy(&mu_);
-    }
-    void lock() { pthread_mutex_lock(&mu_); }
-    void unlock() { pthread_mutex_unlock(&mu_); }
-    void wait() { pthread_cond_wait(&cv_, &mu_); }
-    void broadcast() { pthread_cond_broadcast(&cv_); }
-#endif
-
-private:
-    EvoStateSync(const EvoStateSync&) = delete;
-    EvoStateSync& operator=(const EvoStateSync&) = delete;
-#ifdef _WIN32
-    void* srw_;
-    void* cv_;
-#else
-    pthread_mutex_t mu_;
-    pthread_cond_t cv_;
-#endif
-};
-
-class EvoStateLock {
-public:
-    explicit EvoStateLock(EvoStateSync& s) : s_(s) { s_.lock(); }
-    ~EvoStateLock() { s_.unlock(); }
-
-private:
-    EvoStateLock(const EvoStateLock&) = delete;
-    EvoStateLock& operator=(const EvoStateLock&) = delete;
-    EvoStateSync& s_;
-};
-
-template <typename Fn>
-struct EvoCallbackSlot {
-    enum { kInlineActive = 16 };
-
-    struct ActiveCall {
-        CallbackThreadId tid;
-        uint64_t gen;
-
-        ActiveCall() : tid(), gen(0U) {}
-    };
-
-    Fn fn;
-    void* user;
-    uint64_t gen;
-    unsigned waiters;
-    unsigned inline_count;
-    ActiveCall inline_active[kInlineActive];
-    std::vector<ActiveCall> overflow_active;
-
-    EvoCallbackSlot()
-        : fn(NULL), user(NULL), gen(0U), waiters(0U), inline_count(0U) {}
-
-    bool tryEnterLocked(CallbackThreadId tid, Fn& fn_out, void*& user_out, uint64_t& gen_out) {
-        if (fn == NULL) {
-            return false;
-        }
-        fn_out = fn;
-        user_out = user;
-        gen_out = gen;
-        ActiveCall ac;
-        ac.tid = tid;
-        ac.gen = gen;
-        if (inline_count < static_cast<unsigned>(kInlineActive)) {
-            inline_active[inline_count++] = ac;
-        } else {
-            overflow_active.push_back(ac);
-        }
-        return true;
-    }
-
-    void exitLocked(CallbackThreadId tid, uint64_t call_gen, EvoStateSync& sync) {
-        bool removed = false;
-        for (size_t i = overflow_active.size(); i > 0U; --i) {
-            const ActiveCall& ac = overflow_active[i - 1U];
-            if (ac.gen == call_gen && sameCallbackThread(ac.tid, tid)) {
-                overflow_active[i - 1U] = overflow_active.back();
-                overflow_active.pop_back();
-                removed = true;
-                break;
-            }
-        }
-        if (!removed) {
-            for (unsigned i = inline_count; i > 0U; --i) {
-                const ActiveCall& ac = inline_active[i - 1U];
-                if (ac.gen == call_gen && sameCallbackThread(ac.tid, tid)) {
-                    inline_active[i - 1U] = inline_active[--inline_count];
-                    break;
-                }
-            }
-        }
-        if (waiters > 0U) {
-            sync.broadcast();
-        }
-    }
-
-    bool hasOtherInFlightUpTo(CallbackThreadId self_tid, uint64_t max_gen) const {
-        for (unsigned i = 0U; i < inline_count; ++i) {
-            if (inline_active[i].gen <= max_gen &&
-                !sameCallbackThread(inline_active[i].tid, self_tid)) {
-                return true;
-            }
-        }
-        for (size_t i = 0U; i < overflow_active.size(); ++i) {
-            if (overflow_active[i].gen <= max_gen &&
-                !sameCallbackThread(overflow_active[i].tid, self_tid)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void setAndWaitLocked(Fn new_fn, void* new_user, CallbackThreadId self_tid, EvoStateSync& sync) {
-        if (new_fn == fn && new_user == user && new_fn != NULL) {
-            if (gen > 0U) {
-                const uint64_t prior_gen = gen - 1U;
-                while (hasOtherInFlightUpTo(self_tid, prior_gen)) {
-                    ++waiters;
-                    sync.wait();
-                    --waiters;
-                }
-            }
-            return;
-        }
-        const uint64_t wait_gen = gen;
-        fn = new_fn;
-        user = new_user;
-        ++gen;
-        while (hasOtherInFlightUpTo(self_tid, wait_gen)) {
-            ++waiters;
-            sync.wait();
-            --waiters;
-        }
-    }
-};
-
-}  // namespace detail
-
-#endif  // CARPLAY_PLATFORM_EVO_CALLBACK_SYNC_DEFINED
-
 static const uint8_t kControllerFblock = 0xE5U;
 static const uint8_t kVolumeFblock = 0x15U;
 static const uint8_t kVolumeCsInstance = 0x0CU;
@@ -217,6 +45,8 @@ static const uint16_t kVolumeMflFkt = 0x401U;
 static const uint16_t kMflTelephoneFkt = 0x400U;
 static const uint16_t kMflSearchFkt = 0x511U;
 static const uint16_t kMflPttFkt = 0x512U;
+static const uint16_t kMflRotaryStepsFkt = 0xC30U;
+static const uint16_t kMflRotaryPressFkt = 0xC31U;
 static const uint8_t kAudioMasterFblock = 0x20U;
 static const uint8_t kAudioMasterInstance = 0x00U;
 static const uint16_t kVolumeLevelFkt = 0xC08U;
@@ -235,6 +65,16 @@ int decodeSearchSwitch(const VmostMsgView& m);
 
 /// Decodes MFL 0x15.02 fkt 0x512 PTTButton1 (voice/Siri): 1=pressed, 0=released, -1=other/no-info.
 int decodePttButton(const VmostMsgView& m);
+
+/// Decodes MFL 0x15.02 fkt 0xC30 CRotarySteps (thumbwheel scroll):
+///   0x00..0x7E -> direction=1 (up/previous), steps = 0x7F - data[0]
+///   0x80..0xFE -> direction=2 (down/next), steps = data[0] - 0x7F
+///   0x7F (neutral) or 0xFF (no-info) -> returns 0.
+/// Returns 1 when a valid non-zero step delta is present, 0 otherwise.
+int decodeMflRotarySteps(const VmostMsgView& m, unsigned* steps, uint8_t* direction);
+
+/// Decodes MFL 0x15.02 fkt 0xC31 CRotaryPress (thumbwheel press): 1=pressed, 0=released, -1=other/no-info.
+int decodeMflRotaryPress(const VmostMsgView& m);
 
 /// Decodes volume steps from CECenterStack (15.0C.C01) or MFL (15.02.401).
 /// Returns 1 when a valid step is present (AudioVolume 1 or 2), 0 otherwise.
@@ -311,6 +151,7 @@ public:
     typedef void (*Zbe3Callback)(const hid::Zbe3Event& hw, void* user);
     typedef void (*MflButtonCallback)(bool pressed, void* user);
     typedef void (*MflSkipCallback)(int direction, void* user);
+    typedef void (*MflRotaryStepsCallback)(unsigned steps, uint8_t direction, void* user);
     typedef void (*HardKeyCallback)(CcsKey key, bool pressed, const char* name, void* user);
     /// Synchronous callback invoked on the vMOST receive thread as soon as an app-keeping
     /// key (`keep_carplay == true`: BACK, TILT_LEFT, MEDIA, NAV, COM outside call, or held
@@ -330,6 +171,8 @@ public:
     void setMflTelephoneCallback(MflButtonCallback cb, void* user);
     void setMflPttCallback(MflButtonCallback cb, void* user);
     void setMflSkipCallback(MflSkipCallback cb, void* user);
+    void setMflRotaryStepsCallback(MflRotaryStepsCallback cb, void* user);
+    void setMflRotaryPressCallback(MflButtonCallback cb, void* user);
     void setHardKeyCallback(HardKeyCallback cb, void* user);
     void setAppKeyCallback(AppKeyCallback cb, void* user);
     void setVolumeCallback(VolumeCallback cb, void* user);
@@ -387,6 +230,8 @@ private:
     detail::EvoCallbackSlot<MflButtonCallback> mfl_tel_slot_;
     detail::EvoCallbackSlot<MflButtonCallback> mfl_ptt_slot_;
     detail::EvoCallbackSlot<MflSkipCallback> mfl_skip_slot_;
+    detail::EvoCallbackSlot<MflRotaryStepsCallback> mfl_rotary_steps_slot_;
+    detail::EvoCallbackSlot<MflButtonCallback> mfl_rotary_press_slot_;
     detail::EvoCallbackSlot<HardKeyCallback> hard_key_slot_;
     detail::EvoCallbackSlot<AppKeyCallback> app_key_slot_;
     detail::EvoCallbackSlot<VolumeCallback> vol_slot_;
@@ -419,6 +264,7 @@ private:
     bool ptt_down_;
     bool ptt_forwarded_;
     uint8_t mfl_skip_state_;
+    bool rotary_press_down_;
 
     bool sent_push_;
     uint8_t sent_buttons_;

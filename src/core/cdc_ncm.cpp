@@ -4,6 +4,7 @@
 // GPL-3.0, Copyright (c) DiPlay contributors.
 
 #include "carplay/cdc_ncm.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <cstring>
 #include <sstream>
@@ -19,18 +20,6 @@ void setError(std::string* err, const std::string& msg) {
     if (err != NULL) {
         *err = msg;
     }
-}
-
-uint16_t readU16Le(const uint8_t* p) {
-    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
-                                 (static_cast<uint16_t>(p[1]) << 8));
-}
-
-uint32_t readU32Le(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
 }
 
 void writeU16Le(uint8_t* p, uint16_t v) {
@@ -768,7 +757,10 @@ void Ntb16StreamDecoder::push(const uint8_t* data,
             continue;
         }
 
-        out_frames.push_back(frame);
+        out_frames.push_back(Ntb16Frame());
+        out_frames.back().sequence = frame.sequence;
+        out_frames.back().block_length = frame.block_length;
+        out_frames.back().datagrams.swap(frame.datagrams);
         ++stats_.ntbs_parsed;
         ++delta.ntbs_parsed;
         buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<ptrdiff_t>(block_len));

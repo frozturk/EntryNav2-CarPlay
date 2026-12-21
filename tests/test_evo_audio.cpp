@@ -10,6 +10,7 @@
 #include "carplay/pairing.hpp"
 #include "carplay/platform/evo_audio.hpp"
 #include "carplay/platform/evo_mic.hpp"
+#include "carplay/platform/log.hpp"
 #include "carplay/platform/media_engine.hpp"
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/reactor.hpp"
@@ -19,8 +20,10 @@
 #include "carplay/tlv8_codec.hpp"
 #include "test_support.hpp"
 
+#include <math.h>
 #include <errno.h>
 #include <string.h>
+#include <time.h>
 
 #include <algorithm>
 #include <string>
@@ -1213,6 +1216,129 @@ TEST_CASE(ringBufferBoundedOverflow) {
     const std::vector<int16_t> ent = mockState().copyWritten("entertainment");
     REQUIRE(!ent.empty());
     CHECK_EQ(static_cast<int16_t>(10), ent.back());
+}
+
+namespace {
+
+/// Stand-in for libspeexdsp: takes the reference away one to one.
+int g_speex_live = 0;
+void* fakeEchoInit(int frame_size, int filter_length) {
+    g_speex_live += filter_length > frame_size ? 1 : 100;
+    return new int(frame_size);
+}
+void fakeEchoDestroy(void* p) {
+    delete static_cast<int*>(p);
+    g_speex_live -= 1;
+}
+void fakeEchoCancel(void* p, const int16_t* mic, const int16_t* ref, int16_t* out) {
+    for (int i = 0; i < *static_cast<int*>(p); ++i) {
+        out[i] = static_cast<int16_t>(mic[i] - ref[i] / 2);  // the scales are 4 and 8
+    }
+}
+int fakeCtl(void*, int, void*) { return 0; }
+void* fakePreprocessInit(int frame_size, int) { return new int(frame_size); }
+void fakePreprocessDestroy(void* p) { delete static_cast<int*>(p); }
+int fakePreprocessRun(void*, int16_t*) { return 1; }
+
+plat::SpeexApi fakeSpeex() {
+    plat::SpeexApi api;
+    api.echo_init = &fakeEchoInit;
+    api.echo_destroy = &fakeEchoDestroy;
+    api.echo_cancel = &fakeEchoCancel;
+    api.echo_ctl = &fakeCtl;
+    api.preprocess_init = &fakePreprocessInit;
+    api.preprocess_destroy = &fakePreprocessDestroy;
+    api.preprocess_run = &fakePreprocessRun;
+    api.preprocess_ctl = &fakeCtl;
+    return api;
+}
+
+}  // namespace
+
+TEST_CASE(echoCancellerWorksInWholeBlocks) {
+    {
+        plat::EchoCanceller echo(fakeSpeex(), 32000U);
+        REQUIRE(echo.ready());
+        std::vector<int16_t> in;
+        for (int i = 0; i < 700; ++i) {
+            in.push_back(static_cast<int16_t>(1000 + i));  // microphone
+            in.push_back(900);                             // loudspeaker
+        }
+        std::vector<int16_t> out;
+        echo.process(&in[0], 100U, out);
+        CHECK(out.empty());
+        echo.process(&in[200], 600U, out);
+        REQUIRE(out.size() == 640U);
+        CHECK_EQ(100, out[0]);
+        CHECK_EQ(739, out[639]);
+        double seconds = 0.0;
+        double before = 0.0;
+        double after = 0.0;
+        echo.levels(seconds, before, after);
+        CHECK(seconds > 0.019 && seconds < 0.021);
+        CHECK(before > after + 6.0);
+    }
+    CHECK_EQ(0, g_speex_live);
+    CHECK(!plat::EchoCanceller(plat::SpeexApi(), 32000U).ready());
+}
+
+TEST_CASE(evoMicCancelsEchoOnlyInCalls) {
+    mockState().reset();
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().capture_pattern.push_back(1000);  // microphone
+        mockState().capture_pattern.push_back(900);   // loudspeaker
+    }
+    plat::EvoMicConfig cfg;
+    cfg.echo_device = "barge_in";
+    cfg.speex = fakeSpeex();
+    plat::EvoMic mic(makeMockApi(), cfg);
+    MicCaptureRecorder rec;
+    REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+    audio::MicStreamParams p;
+    p.supported = true;
+    p.format.codec = audio::kCodecLpcm;
+    p.format.sample_rate = 32000U;
+    p.format.channels = 1U;
+    REQUIRE(mic.startCapture(p, true));
+    MicTargetCtx target = {&rec, 1280U};
+    REQUIRE(waitForCondition(&hasCapturedSamples, &target));
+    {
+        plat::LockGuard lock(rec.mu);
+        CHECK_EQ(640U, rec.chunk_sizes[0]);
+        CHECK_EQ(static_cast<int16_t>(100), rec.samples[0]);
+        CHECK_EQ(static_cast<int16_t>(100), rec.samples[639]);
+    }
+    MockHandle* both = mockState().findByName("barge_in", 0);
+    REQUIRE(both != NULL);
+    CHECK_EQ(2U, both->channels);
+    CHECK_EQ(32000U, both->rate);
+    CHECK(mockState().findByName("mic1", 0) == NULL);
+
+    // Siri: the microphone as it is.
+    mic.stopCapture();
+    REQUIRE(waitForCondition(&micStoppedAll, &mic));
+    REQUIRE(mic.startCapture(p));
+    std::pair<plat::EvoMic*, uint64_t> second(&mic, 2ULL);
+    REQUIRE(waitForCondition(&micHasStartedCount, &second));
+    MockHandle* plain = mockState().findByName("mic1", 0);
+    REQUIRE(plain != NULL);
+    CHECK_EQ(1U, plain->channels);
+    mic.stopCapture();
+    REQUIRE(waitForCondition(&micStoppedAll, &mic));
+
+    // The device cannot be opened: the call still has its microphone.
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().fail_open_device = "barge_in";
+        mockState().fail_open_err = kMockErrPipe;
+    }
+    REQUIRE(mic.startCapture(p, true));
+    std::pair<plat::EvoMic*, uint64_t> third(&mic, 3ULL);
+    REQUIRE(waitForCondition(&micHasStartedCount, &third));
+    CHECK(mockState().findByName("mic1", 1) != NULL);
+    mic.stop();
+    CHECK_EQ(0, g_speex_live);
 }
 
 TEST_CASE(evoMicCaptureRatesRecoveryAndRapidRestarts) {
@@ -2464,16 +2590,17 @@ struct CallAudioRig {
     plat::AudioStreamId call;
     audio::AudioFormat fmt;
 
-    static plat::EvoAudioConfig config() {
+    static plat::EvoAudioConfig config(unsigned int gain_db) {
         plat::EvoAudioConfig cfg;
+        cfg.call_gain_db = gain_db;
         cfg.telephony_device = "entertainment";
         cfg.telephony_channels = 2U;
         cfg.media_fallback_devices.clear();
         cfg.alt_route_hold_ms = 100U;
         return cfg;
     }
-    CallAudioRig()
-        : runner(), routes(&runner), sink(makeMockApi(), config()), call(100, "telephony"),
+    explicit CallAudioRig(unsigned int gain_db = 0U)
+        : runner(), routes(&runner), sink(makeMockApi(), config(gain_db)), call(100, "telephony"),
           fmt(lpcmFormat(32000U, 1U)) {
         mockState().reset();
     }
@@ -2511,9 +2638,89 @@ struct CallAudioRig {
         }
         return false;
     }
+    /// Feeds a 1 kHz tone until `device` plays it louder than it came in.
+    bool heardLouder(const char* device, int16_t amplitude) {
+        std::vector<int16_t> pcm(640U);
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            pcm[i] = static_cast<int16_t>(amplitude * sin(6.283185307 * i / 32.0));
+        }
+        for (int i = 0; i < 400; ++i) {
+            sink.onAudioPcm(call, fmt, &pcm[0], pcm.size(), 1U, 0U);
+            {
+                plat::LockGuard lock(mockState().mu);
+                for (size_t h = 0; h < mockState().handles.size(); ++h) {
+                    const std::vector<int16_t>& w = mockState().handles[h]->written_samples;
+                    if (mockState().handles[h]->name == device && !w.empty() &&
+                        *std::max_element(w.begin(), w.end()) > 2 * amplitude) {
+                        return true;
+                    }
+                }
+            }
+            sleepMillis(5);
+        }
+        return false;
+    }
     bool end() {
         sink.stop();
         return routes.shutdown(2000U) && hasActiveOpensZero(NULL);
+    }
+};
+
+/// Keeps the per-call summary lines.
+struct CallLog {
+    plat::Mutex mu;
+    std::vector<std::string> lines;
+
+    CallLog() { plat::setLogSink(&CallLog::add, this); }
+    ~CallLog() { plat::setLogSink(NULL, NULL); }
+    static void add(void* ctx, plat::LogLevel, const char*, const char* message) {
+        CallLog* self = static_cast<CallLog*>(ctx);
+        if (strncmp(message, "call sound:", 11U) == 0) {
+            plat::LockGuard lock(self->mu);
+            self->lines.push_back(message);
+        }
+    }
+    static bool hasLine(void* ctx) {
+        CallLog* self = static_cast<CallLog*>(ctx);
+        plat::LockGuard lock(self->mu);
+        return !self->lines.empty();
+    }
+};
+
+bool hasStreamOpened(void* ctx) {
+    const plat::EvoAudioSink* sink = static_cast<const plat::EvoAudioSink*>(ctx);
+    return sink->stats().streams_opened >= 1U;
+}
+
+// 16 kHz stereo media stream with a 500 ms prebuffer (8000 frames = 16000 samples).
+struct PrebufferRig {
+    plat::EvoAudioConfig cfg;
+    plat::EvoAudioSink sink;
+    plat::AudioStreamId id;
+    audio::AudioFormat fmt;
+    std::vector<int16_t> pcm;
+
+    static plat::EvoAudioConfig makeCfg() {
+        plat::EvoAudioConfig c;
+        c.media_prebuffer_ms = 500U;
+        return c;
+    }
+    PrebufferRig() : cfg(makeCfg()), sink(makeMockApi(), cfg), id(100, "media") {
+        fmt.codec = audio::kCodecLpcm;
+        fmt.sample_rate = 16000U;
+        fmt.channels = 2U;
+        pcm.assign(32000U, 1000);
+    }
+    // Starts the sink and the stream; waits until its ALSA handle is open.
+    bool begin() {
+        if (!sink.start()) {
+            return false;
+        }
+        sink.onAudioStarted(id, fmt, 0U);
+        return true;
+    }
+    void feedMs(unsigned ms) {
+        sink.onAudioPcm(id, fmt, &pcm[0], static_cast<size_t>(ms) * 16U * 2U, 1U, 0U);
     }
 };
 
@@ -2613,6 +2820,240 @@ TEST_CASE(callReturnsToTheMainSourceWhenTheOtherPcmFails) {
     CHECK(r.end());
 }
 
+TEST_CASE(callGainNeverPassesTheCeiling) {
+    // Full scale square wave, mono and stereo, also beyond the supported gain.
+    const unsigned int gains[3] = {1U, plat::kMaxCallGainDb, 60U};
+    for (size_t g = 0; g < 3U; ++g) {
+        for (unsigned int ch = 1U; ch <= 2U; ++ch) {
+            std::vector<int16_t> pcm(32000U);
+            for (size_t i = 0; i < pcm.size(); ++i) {
+                pcm[i] = static_cast<int16_t>((i / ch) % 64U < 32U ? 32767 : -32768);
+            }
+            plat::CallLevels levels;
+            plat::CallGain gain(gains[g], 32000U, ch);
+            gain.process(&pcm[0], pcm.size(), levels);
+            CHECK(levels.limited_samples > 0U);
+            CHECK_EQ(32768, levels.peak_in);
+            CHECK(levels.peak_out <= plat::kCallLimitCeiling);
+            // 6 ms later (three periods of the wave), same polarity.
+            CHECK_EQ(0, pcm[0]);
+            CHECK(pcm[(192U + 8U) * ch] > 0 && pcm[(192U + 40U) * ch] < 0);
+        }
+    }
+
+    // 0 dB is bit-exact, full scale included.
+    int16_t same[4] = {32767, -32768, 20000, -1};
+    plat::CallLevels unity;
+    plat::CallGain none(0U, 32000U, 1U);
+    none.process(same, 4U, unity);
+    CHECK_EQ(32767, same[0]);
+    CHECK_EQ(-32768, same[1]);
+    CHECK_EQ(20000, same[2]);
+    CHECK_EQ(-1, same[3]);
+    CHECK_EQ(0U, static_cast<unsigned>(unity.limited_samples));
+
+    // Pauses count as played, not as speech.
+    int16_t quiet[4] = {10, -10, 10, -10};
+    plat::CallLevels pause;
+    plat::CallGain nine(9U, 32000U, 1U);
+    nine.process(quiet, 4U, pause);
+    CHECK_EQ(4U, static_cast<unsigned>(pause.samples));
+    CHECK_EQ(0U, static_cast<unsigned>(pause.active_samples));
+    CHECK_EQ(-99.0, plat::CallLevels::medianDb(pause.bins_in));
+}
+
+namespace {
+
+/// Speech-like signal: a 120 Hz voice with two formants in 4 Hz syllables, 2 s of talking and 1 s
+/// of pause in turn, over white noise. `rms_db` is the level while talking.
+std::vector<int16_t> speechLike(double rms_db, double noise_db, double seconds) {
+    const double pi = 3.14159265358979323846;
+    std::vector<double> x(static_cast<size_t>(seconds * 32000.0));
+    double sum = 0.0;
+    size_t talking = 0U;
+    for (size_t i = 0; i < x.size(); ++i) {
+        const double t = static_cast<double>(i) / 32000.0;
+        if (fmod(t, 3.0) >= 2.0) {
+            continue;
+        }
+        double v = 0.0;
+        for (int k = 1; k <= 30; ++k) {
+            const double f = 120.0 * k;
+            const double amp = 1.0 / (1.0 + pow((f - 500.0) / 200.0, 2.0)) +
+                               0.3 / (1.0 + pow((f - 1600.0) / 250.0, 2.0));
+            v += amp * cos(2.0 * pi * f * t + pi * k * k / 30.0);
+        }
+        x[i] = v * (0.15 + 0.85 * pow(sin(4.0 * pi * t), 2.0));
+        sum += x[i] * x[i];
+        ++talking;
+    }
+    const double scale = 32768.0 * pow(10.0, rms_db / 20.0) / sqrt(sum / talking);
+    const double noise = 32768.0 * pow(10.0, noise_db / 20.0) * sqrt(3.0);
+    uint32_t seed = 1U;
+    std::vector<int16_t> pcm(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        seed = seed * 1664525U + 1013904223U;
+        const double n = noise * (static_cast<double>(seed >> 8) / 8388608.0 - 1.0);
+        const double v = x[i] * scale + n;
+        pcm[i] = static_cast<int16_t>(v > 32767.0 ? 32767.0 : (v < -32768.0 ? -32768.0 : v));
+    }
+    return pcm;
+}
+
+double rmsDb(const std::vector<int16_t>& pcm, double from_s, double to_s) {
+    const size_t a = static_cast<size_t>(from_s * 32000.0);
+    const size_t b = static_cast<size_t>(to_s * 32000.0);
+    double sum = 0.0;
+    for (size_t i = a; i < b; ++i) {
+        sum += static_cast<double>(pcm[i]) * pcm[i];
+    }
+    return 10.0 * log10(sum / static_cast<double>(b - a) / (32768.0 * 32768.0) + 1e-12);
+}
+
+/// A whole call in blocks as the sink pops them; returns what is played.
+std::vector<int16_t> playCall(const std::vector<int16_t>& pcm, unsigned int gain_db, size_t block,
+                              plat::CallLevels& levels) {
+    std::vector<int16_t> out(pcm);
+    plat::CallGain gain(gain_db, 32000U, 1U);
+    for (size_t i = 0; i < out.size(); i += block) {
+        gain.process(&out[i], std::min(block, out.size() - i), levels);
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE(callGainEvensOutTheCallers) {
+    // -17.8 dBFS is what the calls in the car had; a quiet and a loud caller around it.
+    const double in_db[3] = {-27.0, -17.8, -12.0};
+    double out_db[3];
+    for (size_t c = 0; c < 3U; ++c) {
+        const std::vector<int16_t> pcm = speechLike(in_db[c], -60.0, 12.0);
+        plat::CallLevels levels;
+        const std::vector<int16_t> out = playCall(pcm, 15U, 640U, levels);
+        out_db[c] = rmsDb(out, 9.0, 11.0);
+        printf("  caller %.1f dBFS: played %.1f dBFS, peak %d, gain %.1f..%.1f dB, limited %.1f%%\n",
+               in_db[c], out_db[c], static_cast<int>(levels.peak_out),
+               static_cast<double>(levels.gain_min_db), static_cast<double>(levels.gain_max_db),
+               100.0 * static_cast<double>(levels.limited_samples) /
+                   static_cast<double>(levels.active_samples));
+        CHECK(levels.peak_out <= plat::kCallLimitCeiling);
+        CHECK(out_db[c] > -11.0 && out_db[c] < -5.0);
+    }
+    CHECK(out_db[2] - out_db[0] < 3.0);  // 15 dB apart before
+
+    // A smaller setting is quieter; the block size does not matter.
+    const std::vector<int16_t> pcm = speechLike(-27.0, -60.0, 12.0);
+    plat::CallLevels a;
+    plat::CallLevels b;
+    const std::vector<int16_t> six = playCall(pcm, 6U, 640U, a);
+    CHECK(rmsDb(six, 9.0, 11.0) < out_db[0] - 4.0);
+    CHECK(rmsDb(six, 9.0, 11.0) > rmsDb(pcm, 9.0, 11.0) + 6.0);
+    CHECK(six == playCall(pcm, 6U, 77U, b));
+}
+
+TEST_CASE(callGainDoesNotDistortTheSpeech) {
+    // What the limiter does must be a slow change of volume. In 10 ms pieces the output is then a
+    // scaled copy of the input (same filters, no limiter needed); bent peaks would not be.
+    std::vector<int16_t> quiet = speechLike(-47.0, -90.0, 6.0);
+    std::vector<int16_t> loud = speechLike(-17.0, -60.0, 6.0);
+    plat::CallLevels a;
+    plat::CallLevels b;
+    const std::vector<int16_t> clean = playCall(quiet, 15U, 640U, a);
+    const std::vector<int16_t> out = playCall(loud, 15U, 640U, b);
+    CHECK_EQ(0U, static_cast<unsigned>(a.limited_samples));
+    CHECK(b.limited_samples > 0U);
+    double signal = 0.0;
+    double error = 0.0;
+    for (size_t i = 3200U; i + 320U <= 60000U; i += 320U) {
+        double xy = 0.0;
+        double xx = 1.0;
+        for (size_t k = i; k < i + 320U; ++k) {
+            xy += static_cast<double>(out[k]) * clean[k];
+            xx += static_cast<double>(clean[k]) * clean[k];
+        }
+        for (size_t k = i; k < i + 320U; ++k) {
+            const double e = out[k] - xy / xx * clean[k];
+            signal += static_cast<double>(out[k]) * out[k];
+            error += e * e;
+        }
+    }
+    const double ratio = 10.0 * log10(signal / error);
+    printf("  speech to distortion: %.1f dB\n", ratio);
+    CHECK(ratio > 20.0);
+}
+
+TEST_CASE(callGainDoesNotPumpUpTheNoiseInAPause) {
+    const std::vector<int16_t> pcm = speechLike(-20.0, -42.0, 12.0);
+    plat::CallLevels levels;
+    const std::vector<int16_t> out = playCall(pcm, 15U, 640U, levels);
+    // The gain at the end of a pause is the one at its start.
+    const double start = rmsDb(out, 11.05, 11.25) - rmsDb(pcm, 11.05, 11.25);
+    const double end = rmsDb(out, 11.75, 11.95) - rmsDb(pcm, 11.75, 11.95);
+    CHECK(end < start + 0.5);
+
+    // Nobody speaks at all: background noise is not taken for a quiet caller for long.
+    const std::vector<int16_t> noise = speechLike(-90.0, -38.0, 12.0);
+    plat::CallLevels quiet;
+    const std::vector<int16_t> hiss = playCall(noise, 15U, 640U, quiet);
+    CHECK(rmsDb(hiss, 11.0, 12.0) < -38.0 + 15.0 + 9.0 + 4.0);
+
+    // Silence stays silence, and a click comes out 6 ms after it went in.
+    std::vector<int16_t> click(6400U, 0);
+    click[3000] = 8000;
+    plat::CallLevels l;
+    const std::vector<int16_t> played = playCall(click, 15U, 640U, l);
+    CHECK_EQ(0, played[3000 + 191]);
+    CHECK(played[3000 + 192] > 16000);
+    CHECK_EQ(0, played[6399]);
+}
+
+TEST_CASE(callGainRaisesOnlyTheCall) {
+    CallLog log;
+    CallAudioRig r(9U);
+    REQUIRE(r.start());
+    r.sink.noteCarVolume(true, 12U, 63U);
+    const plat::AudioStreamId media(100, "media");
+    const plat::AudioStreamId siri(100, "speechRecognition");
+    const plat::AudioStreamId alert(100, "alert");
+    const plat::AudioStreamId prompt(101, "default");
+    const audio::AudioFormat stereo = lpcmFormat(44100U, 2U);
+    r.sink.onAudioStarted(media, stereo, 0U);
+    CHECK(r.heardOn("entertainment", media, stereo, 1000));
+    r.sink.onAudioStarted(prompt, stereo, 0U);
+    CHECK(r.heardOn("carplay_alt", prompt, stereo, 1001));
+    r.sink.onAudioStopped(prompt);
+    r.sink.onAudioStarted(siri, r.fmt, 0U);
+    CHECK(r.heardOn("entertainment", siri, r.fmt, 1002));
+    r.sink.onAudioStopped(siri);
+    r.sink.onAudioStarted(alert, r.fmt, 0U);
+    CHECK(r.heardOn("entertainment", alert, r.fmt, 1003));
+    r.sink.onAudioStopped(alert);
+    CHECK(!CallLog::hasLine(&log));  // none of these is a call
+
+    r.sink.onAudioStarted(r.call, r.fmt, 0U);
+    CHECK(r.heardLouder("entertainment", 3000));
+    // The same loudness when the car moves the call to the other source.
+    r.sink.onRoutePaused(plat::kAudioRouteMedia);
+    CHECK(r.heardLouder("carplay_alt", 3000));
+    r.sink.onRouteResumed(plat::kAudioRouteMedia);
+    r.sink.noteCarVolume(true, 25U, 63U);
+    r.sink.onAudioStopped(r.call);
+    CHECK(waitForCondition(&CallLog::hasLine, &log));
+
+    // Music after the call is what it was before.
+    CHECK(r.heardOn("entertainment", media, stereo, 1004));
+    CHECK(r.end());
+    REQUIRE(log.lines.size() == 1U);
+    const std::string& line = log.lines[0];
+    CHECK(line.find("type 100, 32000 Hz, 1 ch -> ALSA carplay_alt (1 ch, route 0x31a)") !=
+          std::string::npos);
+    CHECK(line.find("gain 9 dB (applied ") != std::string::npos);
+    CHECK(line.find("in peak -20.8 rms -23.8 median -23 dBFS, out peak -") != std::string::npos);
+    CHECK(line.find("music before rms -30.3 dBFS") != std::string::npos);
+    CHECK(line.find("car volume 12 -> 25 of 63, other unknown") != std::string::npos);
+}
+
 TEST_CASE(noRouteManagerKeepsVisit10Behaviour) {
     mockState().reset();
     plat::EvoAudioSink sink(makeMockApi(), plat::EvoAudioConfig());
@@ -2628,6 +3069,57 @@ TEST_CASE(noRouteManagerKeepsVisit10Behaviour) {
     sink.stop();
     CHECK_EQ(0U, static_cast<unsigned>(sink.stats().route_releases));
     CHECK_EQ(0U, static_cast<unsigned>(sink.stats().route_open_retries));
+}
+
+TEST_CASE(prebufferingWorkerSleepsAndPlaysOnceFull) {
+    mockState().reset();
+    PrebufferRig rig;
+    REQUIRE(rig.begin());
+    rig.feedMs(100U);  // 3200 samples, below the 16000-sample prebuffer
+    REQUIRE(waitForCondition(&hasStreamOpened, &rig.sink));
+
+    const clock_t cpu0 = clock();
+    sleepMillis(300);
+    const clock_t cpu1 = clock();
+    // A spinning worker uses ~300 ms of CPU here; a sleeping one almost none.
+    const long cpu_ms = static_cast<long>((cpu1 - cpu0) * 1000L / CLOCKS_PER_SEC);
+    CHECK(cpu_ms < 100L);
+    CHECK_EQ(mockState().totalWrittenSamples("entertainment"), static_cast<size_t>(0U));
+
+    rig.feedMs(400U);  // 100 + 400 ms = 500 ms: threshold reached (queue cap is 500 ms)
+    WrittenCountCtx all = {"entertainment", 16000U};
+    CHECK(waitForCondition(&hasWrittenSamples, &all, 1000));
+    rig.sink.stop();
+}
+
+TEST_CASE(prebufferingShortSoundPlaysAfterDeadline) {
+    mockState().reset();
+    PrebufferRig rig;
+    REQUIRE(rig.begin());
+    rig.feedMs(100U);  // never reaches 500 ms
+    REQUIRE(waitForCondition(&hasStreamOpened, &rig.sink));
+    const int64_t t0 = plat::monotonicMillis();
+    sleepMillis(300);
+    CHECK_EQ(mockState().totalWrittenSamples("entertainment"), static_cast<size_t>(0U));
+
+    WrittenCountCtx all = {"entertainment", 3200U};
+    CHECK(waitForCondition(&hasWrittenSamples, &all, 1000));
+    // Deadline is prebuffer + margin after the PCM was queued: not earlier than the prebuffer.
+    CHECK(plat::monotonicMillis() - t0 >= 400);
+    rig.sink.stop();
+}
+
+TEST_CASE(stopWhilePrebufferingReturnsPromptly) {
+    mockState().reset();
+    PrebufferRig rig;
+    REQUIRE(rig.begin());
+    rig.feedMs(100U);
+    REQUIRE(waitForCondition(&hasStreamOpened, &rig.sink));
+    sleepMillis(50);
+    const int64_t t0 = plat::monotonicMillis();
+    rig.sink.stop();
+    CHECK(plat::monotonicMillis() - t0 < 300);
+    CHECK(!rig.sink.running());
 }
 
 int main() { return test_support::runAll("test_evo_audio"); }

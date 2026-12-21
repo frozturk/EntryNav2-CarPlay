@@ -638,13 +638,18 @@ bool testScreenHeaderDecryptAndAnnexB() {
 
     std::vector<uint8_t> plain;
     CHECK(decryptFrame(key, 42ULL, &hdr[0], hdr.size(), &cipher[0], cipher.size(), tag, plain));
-    CHECK(lengthPrefixedToAnnexB(plain));
+    CHECK(lengthPrefixedToAnnexBInPlace(&plain[0], plain.size()));
     CHECK(plain[0] == 0x00 && plain[1] == 0x00 && plain[2] == 0x00 && plain[3] == 0x01);
     CHECK(plain[4] == 0x65 && plain[7] == 0x00 && plain[10] == 0x01 && plain[11] == 0x41);
 
-    // In-place decrypt test on same ciphertext buffer.
-    CHECK(decryptFrameInPlace(key, nonce, &hdr[0], hdr.size(), &cipher[0], cipher.size(), tag));
-    CHECK(std::memcmp(&cipher[0], avcc_nalus, sizeof(avcc_nalus)) == 0);
+    // Production decrypt path: a wrong counter (nonce) or a flipped tag bit must fail and leave no plaintext.
+    std::vector<uint8_t> rejected;
+    CHECK(!decryptFrame(key, 43ULL, &hdr[0], hdr.size(), &cipher[0], cipher.size(), tag, rejected));
+    CHECK(rejected.empty());
+    tag[0] ^= 0x01U;
+    CHECK(!decryptFrame(key, 42ULL, &hdr[0], hdr.size(), &cipher[0], cipher.size(), tag, rejected));
+    CHECK(rejected.empty());
+    tag[0] ^= 0x01U;
 
     // Malformed NALU length must fail safely.
     uint8_t bad_nal[] = {0x00, 0x00, 0x00, 0x20, 0x65};

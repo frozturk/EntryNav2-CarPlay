@@ -246,6 +246,8 @@ public:
     // ---- AirPlay SessionServer notifications (Reactor thread) ----
     void onAirPlaySessionStarted();
     void onAirPlaySessionEnded();
+    /// Asks the phone for route guidance again on the active iAP2 session. False if there is none.
+    bool resubscribeRouteGuidance();
     /// Visit 10: ends an in-progress or active wired session as a failure (normal retry backoff
     /// applies), e.g. when the DDPServer downtime ceiling is reached. No-op otherwise.
     void abandonWiredSession(const std::string& reason);

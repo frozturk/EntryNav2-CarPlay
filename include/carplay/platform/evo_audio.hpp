@@ -36,6 +36,10 @@
 //   * Ducking attenuates main media ("entertainment") streams with a configurable linear per-frame
 //     Q15 gain ramp while leaving "carplay_alt" and "tel_out1" at full unity volume. A parked
 //     "carplay_alt" stream is inaudible and does not count as active for duck_on_alt_stream.
+//   * Call gain: in "Car speakers" mode calls share the car's entertainment volume with music, but
+//     speech is usually much quieter than mastered music. call_gain_db raises audio_type
+//     "telephony" only (not Siri, prompts or music): level control, speech filter and soft
+//     limiter (CallGain). Every call logs one level summary.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -140,6 +144,9 @@ struct EvoAudioConfig {
     bool duck_on_alt_stream;          // default false: auto-duck media when alt stream is active owner
     uint32_t duck_ramp_ms;            // default 15 ms linear per-frame Q15 ramp on duck change (0 = instant)
     bool conceal_packet_loss;         // default false: queue 20 ms silence on onAudioPacketLost
+    /// Gain for audio_type "telephony", 0..kMaxCallGainDb dB (clamped). Default 0 = samples
+    /// untouched; carplayd sets it from `call_gain_db` in "Car speakers" mode only.
+    unsigned int call_gain_db;
 
     /// Visit 10: devices tried in order after `media_device` / `alt_device` fails to open
     /// (conf `audio_main_pcm` / `audio_alt_pcm`, comma lists whose first entry is the primary).
@@ -183,6 +190,91 @@ size_t adaptChannelsS16(const int16_t* samples,
 
 /// Applies Q15 gain (32768 == 1.0) in-place with int16 saturation.
 void applyGainQ15S16(int16_t* samples, size_t sample_count, int32_t gain_q15);
+
+static const unsigned int kMaxCallGainDb = 15U;
+/// The call limiter never exceeds this (-1 dBFS).
+static const int32_t kCallLimitCeiling = 29204;
+/// Speech between these input levels (RMS, dBFS) gets exactly call_gain_db; quieter speech gets
+/// up to kCallExtraGainDb more, louder speech gets less.
+static const float kCallNominalLowDb = -18.0f;
+static const float kCallNominalHighDb = -15.0f;
+static const float kCallExtraGainDb = 9.0f;
+
+/// Level counters of one call. The sums cover only blocks above about -50 dBFS, so that the pauses
+/// in a conversation do not pull the RMS down.
+struct CallLevels {
+    static const unsigned kBins = 25U;  // 2 dB each, from -50 dBFS up
+
+    int32_t peak_in;
+    int32_t peak_out;
+    uint64_t sum_sq_in;
+    uint64_t sum_sq_out;
+    uint64_t samples;          // all samples seen
+    uint64_t active_samples;   // counted in the sums
+    uint64_t limited_samples;  // turned down by the limiter by more than 1 dB
+    uint64_t bins_in[kBins];   // active samples per block level
+    uint64_t bins_out[kBins];
+    float gain_min_db;         // of the active blocks
+    float gain_max_db;
+    double gain_sum_db;        // weighted with the samples
+
+    CallLevels();
+    /// Adds the totals of one block.
+    void addBlock(uint64_t sum_in, uint64_t sum_out, size_t sample_count, float gain_db);
+    /// Level that half of the active blocks exceed (dBFS, 2 dB steps); a ringing tone or a few
+    /// loud words move the RMS but not this. -99 = no active block.
+    static double medianDb(const uint64_t* bins);
+};
+
+/// Gain of one call: speech filter, automatic level control and limiter, in place. The limiter sees
+/// each peak 5 ms ahead and turns the volume down smoothly around it, which delays the call by
+/// 6 ms. (Bending the peaks themselves instead distorted a quarter of the speech audibly.) The level control follows the speech only: in a pause the gain stays where it is,
+/// so the noise between the words is not pumped up. It moves slowly (at most 15 dB/s up), which
+/// also keeps the echo path steady for the phone's echo canceller.
+class CallGain {
+public:
+    /// gain_db is clamped to kMaxCallGainDb; 0 leaves the samples bit-exact.
+    CallGain(unsigned int gain_db, unsigned int sample_rate, unsigned int channels);
+    /// Processes one interleaved block and adds it to `levels`.
+    void process(int16_t* samples, size_t sample_count, CallLevels& levels);
+
+private:
+    struct Biquad {
+        float b0, b1, b2, a1, a2;
+    };
+    static const size_t kLimitAhead = 5U;                     // blocks of 1 ms
+    static const size_t kLimitSlots = kLimitAhead + 1U;
+    static const size_t kLimitMaxBlock = 2U * 48U;            // samples
+
+    void updateGain();
+    void updateLimiter();
+
+    const float base_db_;
+    const unsigned int channels_;
+    const size_t slice_samples_;  // 5 ms
+    Biquad filter_[2];            // high-pass, presence shelf
+    float state_[2][2][2];        // channel, filter, delay
+    float attack_;
+    float release_;
+    float level_;                 // mean square of the speech, full scale = 1
+    float floor_;                 // mean square of the background
+    float gain_db_;
+    float gain_;
+    float gain_step_;             // per sample until the end of the slice
+    float slice_sum_;
+    size_t slice_pos_;
+
+    const size_t limit_block_;       // samples in 1 ms
+    const float limit_release_;
+    float delay_[kLimitSlots][kLimitMaxBlock];
+    float limit_bound_[kLimitSlots];  // highest gain at the next block borders, oldest first
+    float limit_peak_;               // of the block being filled
+    float limit_gain_;
+    float limit_step_;               // per sample until the end of the block
+    float limit_next_;               // gain at the end of the block being played
+    size_t limit_slot_;
+    size_t limit_pos_;
+};
 
 /// Non-blocking ALSA playback sink managing concurrent CarPlay audio streams on a worker thread.
 class EvoAudioSink {
@@ -244,6 +336,9 @@ public:
     /// refuses that one, it stays on the main route as before.
     void onRoutePaused(uint16_t route);
     void onRouteResumed(uint16_t route);
+    /// Car volume as reported by AudioMaster, only for the per-call log line. `main` = the
+    /// entertainment volume (min == 0), otherwise the car's other volume slot.
+    void noteCarVolume(bool main, unsigned value, unsigned max);
 
     /// Starts the playback worker thread. If no AlsaApi was injected, loads libasound.so.2.
     /// Returns false if libasound symbols are unavailable or thread creation fails.

@@ -549,6 +549,40 @@ TEST_CASE(parsesAudioRoutingAndDdpLendBackKeys) {
     removeTempDir(dir);
 }
 
+TEST_CASE(parsesCallGain) {
+    const std::string dir = makeTempDir("safe_mode_call_gain");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    plat::DaemonFileConfig defaults;
+    CHECK_EQ(15U, defaults.call_gain_db);
+    // The file alone changes no sound: main.cpp applies the gain in "Car speakers" mode only.
+    plat::CarPlayDaemonConfig d;
+    plat::applyDaemonFileConfig(defaults, d);
+    CHECK_EQ(0U, d.audio_config.call_gain_db);
+
+    const char* texts[] = {"call_gain_db=0\n",  "call_gain_db=12\n", "call_gain_db=16\n",
+                           "call_gain_db=-3\n", "call_gain_db=6dB\n", "call_gain_db=\n"};
+    for (size_t i = 0; i < sizeof(texts) / sizeof(texts[0]); ++i) {
+        const std::string t = texts[i];
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(t.data()), t.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        CHECK_EQ(i < 2U, plat::loadDaemonConfigFile(conf, f, e));
+        if (i < 2U) {
+            CHECK_EQ(i == 0U ? 0U : 12U, f.call_gain_db);
+        } else {
+            CHECK(e.find("call_gain_db") != std::string::npos);
+        }
+    }
+    CHECK(defaults.echo_cancel);
+    const std::string off = "echo_cancel=0\n";
+    REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(off.data()), off.size()));
+    plat::DaemonFileConfig quiet;
+    std::string why;
+    CHECK(plat::loadDaemonConfigFile(conf, quiet, why));
+    CHECK(!quiet.echo_cancel);
+    removeTempDir(dir);
+}
+
 TEST_CASE(parsesUsbOwnIsolationKeys) {
     // alpha.10 Path A: usb_own_isolate defaults ON (wired works with ddp_handoff=0), rollback 0.
     const std::string dir = makeTempDir("safe_mode_usbown");

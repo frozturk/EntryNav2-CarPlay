@@ -66,6 +66,8 @@ typedef int64_t (*ClockFn)();
 
 class Reactor {
 public:
+    enum CallbackKind { kCallbackSocket = 0, kCallbackTimer = 1, kCallbackTask = 2 };
+
     static const size_t kMaxSockets = 64;
     static const size_t kMaxTimers = 64;
     static const size_t kMaxPostedTasks = 256;
@@ -118,6 +120,11 @@ public:
 
     int64_t now() const { return clock_(); }
 
+    /// Reactor thread only. Longest single callback (one socket handler call, timer or posted
+    /// task, measured with the injected clock) since the previous call; resets the record.
+    /// false if no callback ran since then.
+    bool takeLongestCallback(int64_t& nanos, CallbackKind& kind);
+
 private:
     Reactor(const Reactor&) = delete;
     Reactor& operator=(const Reactor&) = delete;
@@ -148,6 +155,7 @@ private:
     int dispatchSockets(size_t count);
     int runTasks();
     int runTimers();
+    void noteCallback(CallbackKind kind, int64_t started_ns);
 
     ClockFn clock_;
     SocketHandle wake_read_;
@@ -164,6 +172,8 @@ private:
     uint64_t next_timer_seq_;
     bool dispatching_;
     bool slots_dirty_;
+    int64_t longest_ns_;  // -1: no callback since the last takeLongestCallback()
+    CallbackKind longest_kind_;
 
     // Guarded by mutex_ (shared with posting threads).
     mutable Mutex mutex_;

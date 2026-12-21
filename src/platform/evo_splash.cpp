@@ -877,7 +877,13 @@ void EvoSplash::run() {
         p[1].fd = wl_fd;
         p[1].events = POLLIN;
         p[1].revents = 0;
-        const int timeout_ms = cur_visible ? 50 : 100;
+        // With nothing visible and nothing wanted every state change (show, hide, video ready,
+        // stop) writes the wake pipe, so wait without a timeout. A wanted-but-not-yet-shown
+        // splash keeps retrying every 100 ms; a visible one keeps its 50 ms animation/min-show tick.
+        int timeout_ms = cur_visible ? 50 : 100;
+        if (!want && !cur_visible && wake_read_fd_ >= 0) {
+            timeout_ms = -1;
+        }
         const int r = poll(p, wl_fd >= 0 ? 2 : 1, timeout_ms);
         if (r < 0 && errno != EINTR) {
             break;

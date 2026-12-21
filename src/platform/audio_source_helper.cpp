@@ -1,6 +1,7 @@
 #include "carplay/platform/audio_source_helper.hpp"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,8 +21,10 @@
 #include <deque>
 
 #include "carplay/platform/evo_process.hpp"
+#include "carplay/platform/file_util.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
+#include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/vmost_audio_session.hpp"
 
 namespace carplay {
@@ -82,8 +85,9 @@ void helperLog(const std::string& line, void* user) {
 
 class SourceHelper {
 public:
-    SourceHelper(int fd, const VmostApi* api)
-        : fd_(fd), log_(), session_(&helperLog, &log_, &helperStopped), registered_ms_(0) {
+    SourceHelper(int fd, const VmostApi* api, const char* car_source_file)
+        : fd_(fd), log_(), session_(&helperLog, &log_, &helperStopped), registered_ms_(0),
+          car_source_file_(car_source_file), noted_ms_(0) {
         log_.fd = fd;
         log_.lines = 0U;
         g_helper_fd = fd;
@@ -114,6 +118,7 @@ public:
         bool alive = true;
         while (alive) {
             alive = session_.pump(held_.empty() ? 1000 : 200, fd_);
+            noteCarSource();
             if (alive) {
                 watchRoutes();
             }
@@ -126,6 +131,7 @@ public:
                 const uint16_t route = static_cast<uint16_t>((m[1] << 8) | m[2]);
                 const uint8_t r = static_cast<uint8_t>(
                     m[0] == audio_source::kMsgBuild ? build(route) : remove(route));
+                noteCarSource();
                 sendAll(fd_, audio_source::kMsgAnswer, &r, 1U);
             }
         }
@@ -146,6 +152,23 @@ private:
         int64_t quiet_ms;   // since when the source is switched off, 0 = it plays
         Held() : route(0U), previous(0U), source(0U), taken(false), paused(false), quiet_ms(0) {}
     };
+
+    /// The menu plugin needs to know at once, so this does not go through carplayd.
+    void noteCarSource() {
+        const int64_t asked = session_.source().musicAskedMs();
+        if (asked == noted_ms_ || car_source_file_ == NULL) {
+            return;
+        }
+        noted_ms_ = asked;
+        char text[32];
+        const int n = snprintf(text, sizeof(text), "%ld\n", static_cast<long>(asked));
+        const bool ok = writeFileAtomicNoSync(
+            car_source_file_, reinterpret_cast<const uint8_t*>(text), static_cast<size_t>(n));
+        char line[96];
+        snprintf(line, sizeof(line), "the car connects CarPlay's music (at %ld ms)%s",
+                 static_cast<long>(asked), ok ? "" : ", but the menu could not be told");
+        helperLog(line, &log_);
+    }
 
     std::vector<Held>::iterator find(uint16_t route) {
         std::vector<Held>::iterator it = held_.begin();
@@ -273,6 +296,8 @@ private:
     HelperLog log_;
     VmostAudioSession session_;
     int64_t registered_ms_;
+    const char* car_source_file_;
+    int64_t noted_ms_;  // musicAskedMs() already in the file
     std::vector<Held> held_;
 };
 
@@ -284,8 +309,8 @@ struct MutexLock {
 
 }  // namespace
 
-int audioSourceHelperLoop(int fd, const VmostApi* api) {
-    SourceHelper helper(fd, api);
+int audioSourceHelperLoop(int fd, const VmostApi* api, const char* car_source_file) {
+    SourceHelper helper(fd, api, car_source_file);
     return helper.loop();
 }
 
@@ -299,7 +324,7 @@ int audioSourceHelperMain(const char* fd_text) {
     // The socket decides when to leave, so the sound is tidied up when carplayd gets a signal.
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
-    return audioSourceHelperLoop(fd);
+    return audioSourceHelperLoop(fd, NULL, contract::kCarSourceFile);
 }
 
 struct SourceAudioRouteRunner::Impl {
@@ -562,7 +587,7 @@ void SourceAudioRouteRunner::poll(std::vector<AudioRouteEvent>& out) {
 
 #else
 
-int audioSourceHelperLoop(int, const VmostApi*) { return 1; }
+int audioSourceHelperLoop(int, const VmostApi*, const char*) { return 1; }
 int audioSourceHelperMain(const char*) { return 1; }
 
 struct SourceAudioRouteRunner::Impl {};

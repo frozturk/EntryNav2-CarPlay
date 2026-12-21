@@ -14,6 +14,8 @@
 
 #include "carplay/platform/evo_audio.hpp"
 
+#include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <algorithm>
@@ -51,6 +53,55 @@ enum StreamRole {
 const int64_t kTakenPauseMs = 1500;
 const uint32_t kTelephonyRouteHoldMs = 1500U;
 const int64_t kCallAltOpenMs = 3000;  // then the call goes back to the main source
+// A prebuffering stream fed in real time needs about media_prebuffer_ms to fill, so the "play what
+// is queued" deadline is that plus this margin: it only cuts short a sound that never reaches the
+// threshold (shorter than the prebuffer), not a healthy one that is a little slow.
+const int64_t kPrebufferDeadlineMarginMs = 250;
+
+// Mean square of -50 dBFS: quieter blocks count as a pause in the conversation.
+const uint64_t kCallActiveMeanSquare = 10737ULL;
+
+// CallGain. Powers are mean squares with full scale = 1.
+const double kCallHighPassHz = 150.0;
+const double kCallShelfHz = 1500.0;
+const double kCallShelfDb = 2.0;
+const float kCallSliceMs = 5.0f;
+const float kCallAttackMs = 80.0f;
+const float kCallReleaseMs = 400.0f;
+const float kCallGainUpDb = 0.075f;     // per slice: 15 dB/s
+const float kCallGainDownDb = 0.4f;     // per slice: 80 dB/s
+const float kCallGatePower = 3.16e-5f;  // -45 dBFS: anything quieter is not speech
+const float kCallFloorMin = 1e-5f;      // -50 dBFS
+const float kCallFloorRise = 1.00346f;  // per slice: 3 dB/s
+const float kCallOverFloor = 8.0f;      // speech is at least 9 dB above the background
+const double kCallLimitReleaseMs = 60.0;
+const float kLimitedGain = 0.891f;      // -1 dB
+
+// Music level: 20 ms blocks, averaged over about 10 s.
+const unsigned kMusicLevelBlocks = 500U;
+
+float dbToPower(float db) { return powf(10.0f, db / 10.0f); }
+
+float clampDb(float v, float low, float high) { return v < low ? low : (v > high ? high : v); }
+
+unsigned levelBin(uint64_t sum_sq, size_t samples) {
+    const double db = 10.0 * log10((static_cast<double>(sum_sq) + 1.0) /
+                                   (static_cast<double>(samples) * 32768.0 * 32768.0));
+    const int bin = static_cast<int>((db + 50.0) / 2.0);
+    const int last = static_cast<int>(CallLevels::kBins) - 1;
+    return static_cast<unsigned>(bin < 0 ? 0 : (bin > last ? last : bin));
+}
+
+double dbfs(double amplitude) {
+    return amplitude < 1.0 ? -99.0 : 20.0 * log10(amplitude / 32768.0);
+}
+
+double rmsOf(uint64_t sum_sq, uint64_t samples) {
+    return samples == 0U ? 0.0 : sqrt(static_cast<double>(sum_sq) / static_cast<double>(samples));
+}
+
+// A call, not Siri (which shares the telephony role).
+bool isCallStream(const AudioStreamId& id) { return toLowerAscii(id.audio_type) == "telephony"; }
 
 StreamRole classifyStreamRole(const AudioStreamId& id) {
     if (id.type == audio::kStreamTypeAltAudio) {
@@ -377,6 +428,7 @@ EvoAudioConfig::EvoAudioConfig()
       duck_on_alt_stream(false),
       duck_ramp_ms(15U),
       conceal_packet_loss(false),
+      call_gain_db(0U),
       media_fallback_devices(1U, std::string("plug:7ch")),
       alt_fallback_devices(),
       route_open_retry_ms(6000U),
@@ -476,6 +528,222 @@ void applyGainQ15S16(int16_t* samples, size_t sample_count, int32_t gain_q15) {
     }
 }
 
+CallLevels::CallLevels()
+    : peak_in(0),
+      peak_out(0),
+      sum_sq_in(0),
+      sum_sq_out(0),
+      samples(0),
+      active_samples(0),
+      limited_samples(0),
+      gain_min_db(0.0f),
+      gain_max_db(0.0f),
+      gain_sum_db(0.0) {
+    memset(bins_in, 0, sizeof(bins_in));
+    memset(bins_out, 0, sizeof(bins_out));
+}
+
+void CallLevels::addBlock(uint64_t sum_in, uint64_t sum_out, size_t sample_count, float gain_db) {
+    samples += sample_count;
+    if (sample_count == 0U || sum_in < kCallActiveMeanSquare * sample_count) {
+        return;
+    }
+    gain_min_db = active_samples == 0U || gain_db < gain_min_db ? gain_db : gain_min_db;
+    gain_max_db = active_samples == 0U || gain_db > gain_max_db ? gain_db : gain_max_db;
+    gain_sum_db += static_cast<double>(gain_db) * static_cast<double>(sample_count);
+    sum_sq_in += sum_in;
+    sum_sq_out += sum_out;
+    active_samples += sample_count;
+    bins_in[levelBin(sum_in, sample_count)] += sample_count;
+    bins_out[levelBin(sum_out, sample_count)] += sample_count;
+}
+
+double CallLevels::medianDb(const uint64_t* bins) {
+    uint64_t total = 0U;
+    for (unsigned i = 0; i < kBins; ++i) {
+        total += bins[i];
+    }
+    uint64_t seen = 0U;
+    for (unsigned i = 0; i < kBins; ++i) {
+        seen += bins[i];
+        if (total > 0U && seen * 2U >= total) {
+            return -49.0 + 2.0 * i;
+        }
+    }
+    return -99.0;
+}
+
+CallGain::CallGain(unsigned int gain_db, unsigned int sample_rate, unsigned int channels)
+    : base_db_(static_cast<float>(gain_db < kMaxCallGainDb ? gain_db : kMaxCallGainDb)),
+      channels_(channels > 0U ? channels : 1U),
+      slice_samples_((sample_rate >= 8000U ? sample_rate / 200U : 40U) * channels_),
+      attack_(1.0f - expf(-kCallSliceMs / kCallAttackMs)),
+      release_(1.0f - expf(-kCallSliceMs / kCallReleaseMs)),
+      level_(dbToPower(kCallNominalLowDb)),
+      floor_(kCallFloorMin),
+      gain_db_(base_db_),
+      gain_(powf(10.0f, base_db_ / 20.0f)),
+      gain_step_(0.0f),
+      slice_sum_(0.0f),
+      slice_pos_(0U),
+      limit_block_(channels_ <= 2U ? std::max<size_t>(1U, std::min<size_t>(sample_rate / 1000U,
+                                                                          kLimitMaxBlock / 2U)) *
+                                         channels_
+                                   : kLimitMaxBlock / channels_ * channels_),
+      limit_release_(static_cast<float>(exp(1.0 / kCallLimitReleaseMs))),
+      limit_peak_(0.0f),
+      limit_gain_(1.0f),
+      limit_step_(0.0f),
+      limit_next_(1.0f),
+      limit_slot_(0U),
+      limit_pos_(0U) {
+    memset(state_, 0, sizeof(state_));
+    memset(delay_, 0, sizeof(delay_));
+    for (size_t i = 0; i < kLimitSlots; ++i) {
+        limit_bound_[i] = 1.0f;
+    }
+    // Audio EQ Cookbook filters, Q = 1/sqrt(2). Below the high-pass there is no speech worth the
+    // headroom; the shelf raises the consonants, which the ear and the road noise favour.
+    const double rate = sample_rate >= 8000U ? sample_rate : 8000.0;
+    const double pi = 3.14159265358979323846;
+    double w = 2.0 * pi * kCallHighPassHz / rate;
+    double cw = cos(w);
+    double alpha = sin(w) / sqrt(2.0);
+    double a0 = 1.0 + alpha;
+    filter_[0].b0 = static_cast<float>((1.0 + cw) / 2.0 / a0);
+    filter_[0].b1 = static_cast<float>(-(1.0 + cw) / a0);
+    filter_[0].b2 = filter_[0].b0;
+    filter_[0].a1 = static_cast<float>(-2.0 * cw / a0);
+    filter_[0].a2 = static_cast<float>((1.0 - alpha) / a0);
+    const double a = pow(10.0, kCallShelfDb / 40.0);
+    w = 2.0 * pi * kCallShelfHz / rate;
+    cw = cos(w);
+    alpha = sin(w) / sqrt(2.0);
+    const double s = 2.0 * sqrt(a) * alpha;
+    a0 = (a + 1.0) - (a - 1.0) * cw + s;
+    filter_[1].b0 = static_cast<float>(a * ((a + 1.0) + (a - 1.0) * cw + s) / a0);
+    filter_[1].b1 = static_cast<float>(-2.0 * a * ((a - 1.0) + (a + 1.0) * cw) / a0);
+    filter_[1].b2 = static_cast<float>(a * ((a + 1.0) + (a - 1.0) * cw - s) / a0);
+    filter_[1].a1 = static_cast<float>(2.0 * ((a - 1.0) - (a + 1.0) * cw) / a0);
+    filter_[1].a2 = static_cast<float>(((a + 1.0) - (a - 1.0) * cw - s) / a0);
+}
+
+/// One block is complete. `limit_bound_[i]` belongs to the border i blocks after the one that the
+/// output reaches now; the new block lies between the last two borders.
+void CallGain::updateLimiter() {
+    const float ceiling = static_cast<float>(kCallLimitCeiling);
+    const float need = limit_peak_ > ceiling ? ceiling / limit_peak_ : 1.0f;
+    limit_peak_ = 0.0f;
+    if (need < 1.0f) {
+        // The way down to this peak is spread over the blocks before it (evenly in dB).
+        const float need_log = logf(need);
+        for (size_t i = 1U; i < kLimitSlots; ++i) {
+            const float part = static_cast<float>(i) / static_cast<float>(kLimitAhead);
+            const float bound = part >= 1.0f ? need : expf(need_log * part);
+            limit_bound_[i - 1U] = std::min(limit_bound_[i - 1U], bound);
+        }
+        limit_bound_[kLimitSlots - 1U] = need;
+    }
+    limit_gain_ = limit_next_;
+    limit_next_ = std::min(limit_bound_[0], limit_gain_ * limit_release_);
+    limit_step_ = (limit_next_ - limit_gain_) / static_cast<float>(limit_block_);
+    for (size_t i = 1U; i < kLimitSlots; ++i) {
+        limit_bound_[i - 1U] = limit_bound_[i];
+    }
+    limit_bound_[kLimitSlots - 1U] = 1.0f;
+    limit_pos_ = 0U;
+    limit_slot_ = (limit_slot_ + 1U) % kLimitSlots;
+}
+
+void CallGain::updateGain() {
+    const float power = slice_sum_ / (static_cast<float>(slice_samples_) * 32768.0f * 32768.0f);
+    // The background is what remains between the words: down at once, up slowly.
+    if (power < floor_) {
+        floor_ = power > kCallFloorMin ? power : kCallFloorMin;
+    } else {
+        floor_ *= kCallFloorRise;
+    }
+    if (power > kCallGatePower && power > floor_ * kCallOverFloor) {
+        level_ += (power - level_) * (power > level_ ? attack_ : release_);
+    }
+    const float level_db = 10.0f * log10f(level_);
+    // Never more than twice call_gain_db and never an attenuation.
+    const float range = base_db_ < kCallExtraGainDb ? base_db_ : kCallExtraGainDb;
+    float extra = 0.0f;
+    if (level_db < kCallNominalLowDb) {
+        extra = clampDb(kCallNominalLowDb - level_db, 0.0f, range);
+    } else if (level_db > kCallNominalHighDb) {
+        extra = -clampDb(level_db - kCallNominalHighDb, 0.0f, range);
+    }
+    const float change = base_db_ + extra - gain_db_;
+    gain_db_ += clampDb(change, -kCallGainDownDb, kCallGainUpDb);
+    gain_step_ =
+        (powf(10.0f, gain_db_ / 20.0f) - gain_) / static_cast<float>(slice_samples_);
+    slice_sum_ = 0.0f;
+    slice_pos_ = 0U;
+    // Keeps the filters out of denormal numbers in digital silence.
+    for (size_t i = 0; i < sizeof(state_) / sizeof(float); ++i) {
+        float& z = (&state_[0][0][0])[i];
+        if (z < 1e-6f && z > -1e-6f) {
+            z = 0.0f;
+        }
+    }
+}
+
+void CallGain::process(int16_t* samples, size_t sample_count, CallLevels& levels) {
+    if (samples == NULL || sample_count == 0U) {
+        return;
+    }
+    const bool unity = base_db_ <= 0.0f;
+    uint64_t sum_in = 0U;
+    uint64_t sum_out = 0U;
+    for (size_t i = 0; i < sample_count; ++i) {
+        const int32_t in = samples[i];
+        const int32_t mag = in < 0 ? -in : in;
+        int32_t out = mag;
+        if (!unity) {
+            float v = static_cast<float>(in);
+            slice_sum_ += v * v;
+            const size_t ch = slice_pos_ % channels_;
+            if (ch < 2U) {
+                for (size_t f = 0; f < 2U; ++f) {
+                    const Biquad& q = filter_[f];
+                    float* z = state_[ch][f];
+                    const float y = q.b0 * v + z[0];
+                    z[0] = q.b1 * v - q.a1 * y + z[1];
+                    z[1] = q.b2 * v - q.a2 * y;
+                    v = y;
+                }
+            }
+            v *= gain_;
+            gain_ += gain_step_;
+            const float level = v < 0.0f ? -v : v;
+            limit_peak_ = level > limit_peak_ ? level : limit_peak_;
+            float& slot = delay_[limit_slot_][limit_pos_];
+            const float played = slot * limit_gain_;
+            slot = v;
+            if (limit_gain_ < kLimitedGain) {
+                levels.limited_samples += 1U;
+            }
+            limit_gain_ += limit_step_;
+            out = static_cast<int32_t>((played < 0.0f ? -played : played) + 0.5f);
+            out = out > kCallLimitCeiling ? kCallLimitCeiling : out;  // rounding only
+            samples[i] = static_cast<int16_t>(played < 0.0f ? -out : out);
+            if (++limit_pos_ == limit_block_) {
+                updateLimiter();
+            }
+            if (++slice_pos_ == slice_samples_) {
+                updateGain();
+            }
+        }
+        levels.peak_in = mag > levels.peak_in ? mag : levels.peak_in;
+        levels.peak_out = out > levels.peak_out ? out : levels.peak_out;
+        sum_in += static_cast<uint32_t>(mag) * static_cast<uint32_t>(mag);
+        sum_out += static_cast<uint32_t>(out) * static_cast<uint32_t>(out);
+    }
+    levels.addBlock(sum_in, sum_out, sample_count, gain_db_);
+}
+
 // =================================================================================================
 // EvoAudioSink
 // =================================================================================================
@@ -488,6 +756,13 @@ struct EvoAudioSink::Impl {
         kParked,
         kTaken,  // the car plays another source on this stream's route
         kFailed
+    };
+
+    struct CarVolume {
+        bool known;
+        unsigned value;
+        unsigned max;
+        CarVolume() : known(false), value(0U), max(0U) {}
     };
 
     struct StreamEntry {
@@ -521,6 +796,13 @@ struct EvoAudioSink::Impl {
         size_t ramp_total_frames;
         size_t prebuffer_samples;
         bool prebuffering;
+        int64_t prebuffer_deadline_ms;  // 0 = clock not started; set while open and holding PCM
+
+        const bool is_call;             // audio_type "telephony": call gain and level summary
+        const bool is_music;            // audio_type "media": level measured, samples untouched
+        CallGain call_gain;             // worker thread only, new for every call
+        CallLevels levels;              // worker thread only
+        CarVolume volume_start[2];      // main, other
 
         StreamEntry(const AudioStreamId& sid,
                     const audio::AudioFormat& fmt,
@@ -532,7 +814,8 @@ struct EvoAudioSink::Impl {
                     size_t ring_samples,
                     size_t prebuf_samples,
                     uint64_t seq,
-                    int32_t initial_gain_q15)
+                    int32_t initial_gain_q15,
+                    unsigned int call_gain_db)
             : id(sid),
               format(fmt),
               role(r),
@@ -557,7 +840,12 @@ struct EvoAudioSink::Impl {
               ramp_step(0U),
               ramp_total_frames(0U),
               prebuffer_samples(prebuf_samples),
-              prebuffering(prebuf_samples > 0U) {
+              prebuffering(prebuf_samples > 0U),
+              prebuffer_deadline_ms(0),
+              is_call(isCallStream(sid)),
+              is_music(toLowerAscii(sid.audio_type) == "media"),
+              call_gain(call_gain_db, rate, src_ch),
+              levels() {
             ring.reset(ring_samples);
         }
 
@@ -586,6 +874,9 @@ struct EvoAudioSink::Impl {
     std::vector<StreamEntry*> closing_streams;
     std::vector<void*> pending_close_pcms;
     Stats stats;
+    double music_mean_square;  // of the last seconds of music; worker thread only
+    unsigned music_blocks;     // in it, up to kMusicLevelBlocks
+    CarVolume car_volume[2];  // main, other; as last reported by the car
 
     // alpha.9 vMOST routes (non-owning; NULL = none).
     AudioRouteManager* routes;
@@ -605,6 +896,8 @@ struct EvoAudioSink::Impl {
           ducked(false),
           rr_cursor(0),
           next_start_seq(0),
+          music_mean_square(0.0),
+          music_blocks(0U),
           routes(NULL),
           media_route(0U),
           alt_route(0U),
@@ -953,7 +1246,8 @@ struct EvoAudioSink::Impl {
         next_start_seq += 1ULL;
         StreamEntry* entry = new StreamEntry(id, format, role, dev, format.channels, dst_ch,
                                              format.sample_rate, ring_samples, prebuf_samples,
-                                             next_start_seq, init_gain);
+                                             next_start_seq, init_gain,
+                                             config.call_gain_db);
         if (on_alt) {
             entry->on_alt = true;
             entry->route_deadline_ms = monotonicMillis() + kCallAltOpenMs;
@@ -962,8 +1256,74 @@ struct EvoAudioSink::Impl {
         } else if (behind_call) {
             entry->state = kParked;
         }
+        entry->volume_start[0] = car_volume[0];
+        entry->volume_start[1] = car_volume[1];
         active_streams.push_back(entry);
         return entry;
+    }
+
+    // For the call summary only: how loud the music is that the call competes with.
+    void measureMusic(const int16_t* samples, size_t sample_count) {
+        uint64_t sum = 0U;
+        for (size_t i = 0; i < sample_count; ++i) {
+            const int32_t v = samples[i];
+            sum += static_cast<uint32_t>(v * v);
+        }
+        if (sample_count == 0U || sum < kCallActiveMeanSquare * sample_count) {
+            return;
+        }
+        if (music_blocks < kMusicLevelBlocks) {
+            music_blocks += 1U;
+        }
+        const double mean = static_cast<double>(sum) / static_cast<double>(sample_count);
+        music_mean_square += (mean - music_mean_square) / music_blocks;
+    }
+
+    static std::string volumeText(const CarVolume& from, const CarVolume& to) {
+        if (!from.known || !to.known) {
+            return "unknown";
+        }
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%u -> %u of %u", from.value, to.value, to.max);
+        return buf;
+    }
+
+    // One line per call: levels only, nothing about who or what.
+    void logCallSummary(const StreamEntry* e) {
+        CarVolume now[2];
+        uint16_t route = 0U;
+        {
+            ScopedSyncLock lock(sync);
+            now[0] = car_volume[0];
+            now[1] = car_volume[1];
+            route = routeForRole(outputRole(e));
+        }
+        const CallLevels& l = e->levels;
+        const double per_sec = static_cast<double>(e->target_rate) * e->src_channels;
+        const double active =
+            l.active_samples > 0U ? static_cast<double>(l.active_samples) : 1.0;
+        CARPLAY_LOG_INFO(kTag,
+                         "call sound: type %d, %u Hz, %u ch -> ALSA %s (%u ch, route 0x%x), gain "
+                         "%u dB (applied %.1f, %.1f..%.1f), played %.1f s (speech %.1f s); in peak "
+                         "%.1f rms %.1f median %.0f dBFS, out peak %.1f rms %.1f median %.0f dBFS, "
+                         "limited %llu samples (%.1f%%); music before rms %.1f dBFS; car volume "
+                         "%s, other %s",
+                         static_cast<int>(e->id.type), e->target_rate, e->src_channels,
+                         e->device_name.c_str(), e->target_channels, static_cast<unsigned>(route),
+                         config.call_gain_db < kMaxCallGainDb ? config.call_gain_db : kMaxCallGainDb,
+                         l.gain_sum_db / active, static_cast<double>(l.gain_min_db),
+                         static_cast<double>(l.gain_max_db),
+                         static_cast<double>(l.samples) / per_sec,
+                         static_cast<double>(l.active_samples) / per_sec, dbfs(l.peak_in),
+                         dbfs(rmsOf(l.sum_sq_in, l.active_samples)),
+                         CallLevels::medianDb(l.bins_in), dbfs(l.peak_out),
+                         dbfs(rmsOf(l.sum_sq_out, l.active_samples)),
+                         CallLevels::medianDb(l.bins_out),
+                         static_cast<unsigned long long>(l.limited_samples),
+                         100.0 * static_cast<double>(l.limited_samples) / active,
+                         dbfs(sqrt(music_mean_square)),
+                         volumeText(e->volume_start[0], now[0]).c_str(),
+                         volumeText(e->volume_start[1], now[1]).c_str());
     }
 
     void closeAndDeleteList(std::vector<StreamEntry*>& list) {
@@ -975,6 +1335,9 @@ struct EvoAudioSink::Impl {
                 e->pcm = NULL;
                 ScopedSyncLock lock(sync);
                 stats.streams_closed += 1;
+            }
+            if (e->is_call) {
+                logCallSummary(e);
             }
             delete e;
         }
@@ -1060,8 +1423,18 @@ struct EvoAudioSink::Impl {
         }
     }
 
+    // Starts the prebuffer clock of an open stream that holds PCM. Not before kOpen: the route
+    // wait can take tens of seconds and must not use up the deadline.
+    void startPrebufferClockLocked(StreamEntry* e, int64_t now) {
+        if (e->prebuffering && e->state == kOpen && e->prebuffer_deadline_ms == 0 &&
+            !e->ring.empty()) {
+            e->prebuffer_deadline_ms =
+                now + static_cast<int64_t>(config.media_prebuffer_ms) + kPrebufferDeadlineMarginMs;
+        }
+    }
+
     // `next_retry_ms` receives the earliest future retry_at_ms of a stream waiting for its route
-    // (0 = none), so the worker can sleep until then.
+    // or prebuffering (0 = none), so the worker can sleep until then.
     bool hasWorkLocked(int64_t now, int64_t& next_retry_ms) const {
         next_retry_ms = 0;
         if (quit || !closing_streams.empty() || !pending_close_pcms.empty() || release_all_routes) {
@@ -1082,7 +1455,18 @@ struct EvoAudioSink::Impl {
                 continue;
             }
             if (e->state == kOpen && !e->ring.empty()) {
-                return true;
+                if (!e->prebuffering || e->ring.count >= e->prebuffer_samples) {
+                    return true;
+                }
+                // Still filling: sleep until the prebuffer deadline (a new packet wakes us sooner).
+                if (e->prebuffer_deadline_ms != 0) {
+                    if (e->prebuffer_deadline_ms <= now) {
+                        return true;
+                    }
+                    if (next_retry_ms == 0 || e->prebuffer_deadline_ms < next_retry_ms) {
+                        next_retry_ms = e->prebuffer_deadline_ms;
+                    }
+                }
             }
         }
         return false;
@@ -1190,7 +1574,9 @@ struct EvoAudioSink::Impl {
                             const size_t idx = (rr_cursor + off) % n;
                             StreamEntry* e = active_streams[idx];
                             if (e->prebuffering &&
-                                (e->ring.count >= e->prebuffer_samples || e->closing)) {
+                                (e->ring.count >= e->prebuffer_samples || e->closing ||
+                                 (e->prebuffer_deadline_ms != 0 &&
+                                  e->prebuffer_deadline_ms <= now))) {
                                 e->prebuffering = false;
                             }
                             if (!e->closing && e->state == kOpen && e->pcm != NULL &&
@@ -1363,6 +1749,9 @@ struct EvoAudioSink::Impl {
                 } else {
                     to_open->pcm = pcm;
                     to_open->state = kOpen;
+                    // A fresh open: drop any old deadline, then time from now if PCM is queued.
+                    to_open->prebuffer_deadline_ms = 0;
+                    startPrebufferClockLocked(to_open, monotonicMillis());
                     to_open->device_name = open_dev;
                     to_open->target_channels = open_ch;
                     stats.streams_opened += 1;
@@ -1380,6 +1769,12 @@ struct EvoAudioSink::Impl {
             }
 
             if (to_write != NULL && popped_frames > 0) {
+                if (to_write->is_call) {
+                    to_write->call_gain.process(&pop_buf[0], popped_frames * write_src_ch,
+                                                to_write->levels);
+                } else if (to_write->is_music) {
+                    measureMusic(&pop_buf[0], popped_frames * write_src_ch);
+                }
                 const size_t out_frames = adaptChannelsS16(
                     &pop_buf[0], popped_frames, write_src_ch, write_dst_ch, out_buf);
                 if (out_frames > 0) {
@@ -1562,6 +1957,14 @@ void EvoAudioSink::onRouteResumed(uint16_t route) {
     }
 }
 
+void EvoAudioSink::noteCarVolume(bool main, unsigned value, unsigned max) {
+    ScopedSyncLock lock(impl_->sync);
+    Impl::CarVolume& v = impl_->car_volume[main ? 0 : 1];
+    v.known = true;
+    v.value = value;
+    v.max = max;
+}
+
 void EvoAudioSink::setAlsaApi(const AlsaApi& api) {
     ScopedSyncLock lock(impl_->sync);
     impl_->api = api;
@@ -1649,6 +2052,7 @@ void EvoAudioSink::onAudioPcm(const AudioStreamId& id,
     }
     const size_t dropped = e->ring.pushFrames(samples, frame_count, e->src_channels);
     impl_->stats.overrun_frames += static_cast<uint64_t>(dropped);
+    impl_->startPrebufferClockLocked(e, monotonicMillis());
     impl_->sync.signal();
 }
 

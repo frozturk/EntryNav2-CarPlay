@@ -1,6 +1,6 @@
 # EntryNav2-CarPlay Makefile
 # Designed for both Windows/Linux host testing (-std=gnu++0x) and HU_ENTRYNAV2 ARMv7 cross-builds.
-# Valid for GNU Make 3.82 .. 4.4; recipes are POSIX sh.
+# Valid for GNU Make 3.81 .. 4.4; recipes are POSIX sh.
 #
 # Sources and tests are auto-discovered:
 #   * every src/core/*.cpp is compiled into libcarplay_core.a (pure, OS-agnostic)
@@ -92,10 +92,11 @@ HMI_TEXTS_ZIP  := $(BUILD_DIR)/EntryCarPlay_ALL_Texts.zip
 HMI_IMAGES_ZIP := $(BUILD_DIR)/EntryCarPlay_ALL_Images.zip
 
 PUBLIC_HDRS := $(wildcard include/carplay/*.hpp) $(wildcard include/carplay/platform/*.hpp)
-TEST_HDRS   := $(wildcard tests/*.hpp)
 
+TEST_HDRS   := $(wildcard tests/*.hpp)
 TEST_SRCS := $(sort $(wildcard tests/test_*.cpp))
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%$(BIN_EXT),$(TEST_SRCS))
+TEST_OBJS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%.o,$(TEST_SRCS))
 
 .PHONY: all core platform daemon speaker-test hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp
 
@@ -172,13 +173,21 @@ install-layout: $(DAEMON_BIN) $(HMI_PLUGIN_SO) hmiapp/EntryCarPlay.manifest hmia
 	cp $(HMI_IMAGES_ZIP) $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay_ALL_Images.zip
 	cp THIRD_PARTY_NOTICES.md $(STAGE_DIR)/opt/carplay/THIRD_PARTY_NOTICES.md
 
-$(BUILD_DIR)/test_%$(BIN_EXT): tests/test_%.cpp $(PLATFORM_LIB) $(CORE_LIB) $(PUBLIC_HDRS) $(TEST_HDRS) | $(BUILD_DIR)
-	$(CXX) $(TEST_CPPFLAGS) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
+# Tests compile to objects with -MMD dependency files, so touching one header rebuilds only its users.
+# Static pattern rules keep the objects from being treated as deletable intermediates.
+$(TEST_OBJS): $(BUILD_DIR)/%.o: tests/%.cpp | $(BUILD_DIR)
+	$(CXX) $(TEST_CPPFLAGS) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(TEST_BINS): $(BUILD_DIR)/%$(BIN_EXT): $(BUILD_DIR)/%.o $(PLATFORM_LIB) $(CORE_LIB)
+	$(CXX) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
 
 carlib-smoke: $(BUILD_DIR)/carlib_smoke$(BIN_EXT)
 
-$(BUILD_DIR)/carlib_smoke$(BIN_EXT): tests/carlib_smoke.cpp $(PLATFORM_LIB) $(CORE_LIB) $(PUBLIC_HDRS) $(TEST_HDRS) | $(BUILD_DIR)
-	$(CXX) $(TEST_CPPFLAGS) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
+$(BUILD_DIR)/carlib_smoke.o: tests/carlib_smoke.cpp | $(BUILD_DIR)
+	$(CXX) $(TEST_CPPFLAGS) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/carlib_smoke$(BIN_EXT): $(BUILD_DIR)/carlib_smoke.o $(PLATFORM_LIB) $(CORE_LIB)
+	$(CXX) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
 
 test-host: $(TEST_BINS) $(DAEMON_BIN) $(HMI_PLUGIN_SO)
 	@fail=0; \
@@ -220,4 +229,4 @@ fuzz:
 clean:
 	rm -rf build
 
--include $(CORE_OBJS:.o=.d) $(PLATFORM_OBJS:.o=.d)
+-include $(CORE_OBJS:.o=.d) $(PLATFORM_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BUILD_DIR)/carlib_smoke.d

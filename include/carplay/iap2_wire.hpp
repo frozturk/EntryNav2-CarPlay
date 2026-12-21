@@ -339,9 +339,13 @@ bool buildLocationInformation(const std::string& nmea_sentence,
 
 // Standard DiPlay control subscription builders (verified: DiPlay Iap2Messages.kt:278-313).
 bool buildStartNowPlayingUpdates(Frame& frame_out, std::string* error_out = NULL);
+static const uint16_t kRouteGuidanceComponentId = 42U;
 bool buildStartRouteGuidanceUpdates(uint16_t component_id,
                                     Frame& frame_out,
                                     std::string* error_out = NULL);
+bool buildStopRouteGuidanceUpdates(uint16_t component_id,
+                                   Frame& frame_out,
+                                   std::string* error_out = NULL);
 bool buildStartPowerUpdates(Frame& frame_out, std::string* error_out = NULL);
 bool buildStartCommunicationsUpdates(Frame& frame_out, std::string* error_out = NULL);
 bool buildStartCallStateUpdates(Frame& frame_out, std::string* error_out = NULL);

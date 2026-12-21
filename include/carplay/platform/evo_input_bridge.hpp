@@ -81,6 +81,8 @@ public:
     bool submitMflTelephone(bool pressed);
     bool submitMflPtt(bool pressed);
     bool submitMflSkip(int direction);
+    bool submitMflRotarySteps(unsigned steps, uint8_t direction);
+    bool submitMflRotaryPress(bool pressed);
     bool submitHardKey(CcsKey key, bool pressed, const char* name);
     bool submitVolumeStep(unsigned steps, uint8_t direction);
     bool submitVolumeLevel(const VolumeLevel& level);
@@ -92,6 +94,8 @@ public:
     void handleMflTelephone(bool pressed);
     void handleMflPtt(bool pressed);
     void handleMflSkip(int direction);
+    void handleMflRotarySteps(unsigned steps, uint8_t direction);
+    void handleMflRotaryPress(bool pressed);
     void handleHardKey(CcsKey key, bool pressed, const char* name);
 
     bool owned() const { return owned_; }
@@ -108,6 +112,7 @@ public:
     // release; a longer hold is left to iDrive (BMW's own long-press use), as factory CarPlay does.
     static const uint32_t kPttLongPressMs = 750U;
     static const uint32_t kSkipLongPressMs = 1000U;
+    static const unsigned kMaxMflRotarySteps = 8U;
     typedef uint64_t (*MonoMsFn)();
     void setClockForTest(MonoMsFn fn) { now_ms_ = fn; }
 
@@ -125,7 +130,9 @@ private:
             kVolumeStep = 5,
             kVolumeLevel = 6,
             kAudioButton = 7,
-            kMflSkip = 8
+            kMflSkip = 8,
+            kMflRotarySteps = 9,
+            kMflRotaryPress = 10
         };
         Type type;
         TouchEventOut touch;
@@ -155,6 +162,8 @@ private:
     static void mflTelThunk(bool pressed, void* user);
     static void mflPttThunk(bool pressed, void* user);
     static void mflSkipThunk(int direction, void* user);
+    static void mflRotaryStepsThunk(unsigned steps, uint8_t direction, void* user);
+    static void mflRotaryPressThunk(bool pressed, void* user);
     static void hardKeyThunk(CcsKey key, bool pressed, const char* name, void* user);
     static void volStepThunk(unsigned steps, uint8_t dir, void* user);
     static void volLevelThunk(const VolumeLevel& level, void* user);
@@ -186,6 +195,8 @@ private:
     bool media_skip_enabled_;
     int mfl_skip_dir_;
     uint64_t mfl_skip_down_ms_;
+    bool mfl_rotary_press_down_;
+    uint64_t mfl_rotary_press_down_ms_;
     MonoMsFn now_ms_;
 
     uint64_t touch_reports_sent_;

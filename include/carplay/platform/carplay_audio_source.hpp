@@ -65,6 +65,8 @@ public:
     bool paused(unsigned source) const;
     /// Number of 0xCE5 questions answered.
     unsigned connectionRequests() const { return connection_requests_; }
+    /// When the car last asked to connect the music (0x315), 0 = never.
+    int64_t musicAskedMs() const { return music_asked_ms_; }
 
 private:
     enum State { kFree = 0, kAllocating, kAllocated, kDeallocating };
@@ -90,6 +92,7 @@ private:
     CarPlayAudioSourcePort& port_;
     Source sources_[kSources];
     unsigned connection_requests_;
+    int64_t music_asked_ms_;
 
     CarPlayAudioSource(const CarPlayAudioSource&);
     CarPlayAudioSource& operator=(const CarPlayAudioSource&);

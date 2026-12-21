@@ -3,11 +3,13 @@
 
 #include "carplay/platform/kombi_most.hpp"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <sstream>
 
+#include "carplay/byte_order.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
@@ -23,6 +25,14 @@ static const size_t kMaxInFlightCalls = 8U;
 static const uint32_t kAnswerTimeoutMs = 10000U;
 static const uint32_t kPolicyRecheckMs = 5000U;
 static const unsigned kMaxConsecutiveTimeouts = 5U;
+static const uint32_t kPauseRetryMs = 30000U;
+// The phone reports "no route" (0) for a moment within a route, and "loading" / "locating" (3, 4) for
+// longer. Hiding and showing the frame again at each of them would bring the navigation page back
+// over the page the driver picked, so the display stays through such a gap.
+static const uint32_t kGuidanceGapMs = 8000U;
+static const uint32_t kGuidanceLoadingMs = 60000U;
+static const uint32_t kStatusLogMs = 60000U;
+static const unsigned kClusterMsgsLoggedLimit = 40U;
 
 // 6WA cluster guidance field creation/adoption constants (verified on F20 6WA without BMW nav,
 // matching EntryNav2-Android-Auto PR #381).
@@ -60,13 +70,34 @@ bool registryHasAnyFblock(const uint8_t* data, size_t len, uint8_t fblock) {
     return false;
 }
 
+std::string hexBytes(const uint8_t* data, size_t len) {
+    std::string out;
+    char buf[4];
+    for (size_t i = 0U; data != NULL && i < len && i < 16U; ++i) {
+        snprintf(buf, sizeof(buf), "%s%02x", i == 0U ? "" : " ", static_cast<unsigned>(data[i]));
+        out += buf;
+    }
+    return out;
+}
+
+// SetVisibility only when it changes, as BMW's navigation does: a text refresh must not ask the
+// cluster to show a field that is already shown.
+void appendTextCalls(uint16_t field,
+                     const std::string& text,
+                     const std::string* prev,
+                     std::vector<MostHudCall>& out) {
+    if (prev != NULL && *prev == text) {
+        return;
+    }
+    out.push_back(makeHudTextCall(field, text));
+    if (prev == NULL || prev->empty() != text.empty()) {
+        out.push_back(makeHudShowCall(field, !text.empty()));
+    }
+}
+
 void pushBe16(std::vector<uint8_t>& out, uint16_t v) {
     out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
     out.push_back(static_cast<uint8_t>(v & 0xFFU));
-}
-
-uint16_t readBe16(const uint8_t* p) {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
 }
 
 // Encodes UTF-8 string into UTF-16BE bytes; code points above U+FFFF become '?'.
@@ -141,6 +172,213 @@ MostHudShape makeTri(uint8_t color,
     return s;
 }
 
+static const double kPi = 3.14159265358979323846;
+static const double kRoadHalf = 8.0;  // half the width of a road
+static const double kHeadHalf = 20.0;
+
+/// Draws in a box 126 units high (one pixel each on a 176x126 picture): x from the middle, positive to
+/// the right, y from the top. Angles are degrees from straight up, positive to the right. `mirror`
+/// swaps left and right. Only convex polygons, and neighbours overlap so that no gap shows.
+class PictureBox {
+public:
+    PictureBox(std::vector<MostHudShape>& shapes, uint16_t w, uint16_t h, bool mirror)
+        : shapes_(shapes), mid_x_(0.0), top_(0.0), scale_(0.0), mirror_(mirror) {
+        // The same right margin as scalePt.
+        const double usable_w = static_cast<double>(w) * 0.88;
+        scale_ = static_cast<double>(h) / 126.0;
+        if (usable_w < 126.0 * scale_) {
+            scale_ = usable_w / 126.0;
+        }
+        mid_x_ = usable_w / 2.0;
+        top_ = (static_cast<double>(h) - 126.0 * scale_) / 2.0;
+    }
+
+    void quad(uint8_t color, double x0, double y0, double x1, double y1,
+              double x2, double y2, double x3, double y3) const {
+        MostHudShape s;
+        s.color = color;
+        add(s, x0, y0);
+        add(s, x1, y1);
+        add(s, x2, y2);
+        add(s, x3, y3);
+        shapes_.push_back(s);
+    }
+
+    void rect(uint8_t color, double x0, double y0, double x1, double y1) const {
+        quad(color, x0, y0, x1, y0, x1, y1, x0, y1);
+    }
+
+    /// A straight road between two points.
+    void band(uint8_t color, double x0, double y0, double x1, double y1) const {
+        const double dx = x1 - x0;
+        const double dy = y1 - y0;
+        const double len = sqrt(dx * dx + dy * dy);
+        const double nx = -dy / len * kRoadHalf;
+        const double ny = dx / len * kRoadHalf;
+        quad(color, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny);
+    }
+
+    void disc(uint8_t color, double x, double y, double r) const {
+        MostHudShape s;
+        s.color = color;
+        for (int i = 0; i < 16; ++i) {
+            const double a = static_cast<double>(i) * kPi / 8.0;
+            add(s, x + r * sin(a), y - r * cos(a));
+        }
+        shapes_.push_back(s);
+    }
+
+    /// An arrow head whose base is centred on (x, y); its length is 1.2 times half its width.
+    void head(double x, double y, double angle, double half = kHeadHalf) const {
+        const double sa = sin(angle * kPi / 180.0);
+        const double ca = cos(angle * kPi / 180.0);
+        MostHudShape s;
+        add(s, x + 1.2 * half * sa, y - 1.2 * half * ca);
+        add(s, x + half * ca, y + half * sa);
+        add(s, x - half * ca, y - half * sa);
+        shapes_.push_back(s);
+    }
+
+    /// A road along a circle, from one angle down to a smaller one.
+    void arc(uint8_t color, double x, double y, double r, double from, double to,
+             double half = kRoadHalf) const {
+        const int n = static_cast<int>(ceil((from - to) / 30.0 - 0.01));
+        for (int i = 0; i < n; ++i) {
+            const double a = (from - (from - to) * i / n) * kPi / 180.0;
+            const double b = (from - (from - to) * (i + 1) / n - (i + 1 < n ? 2.0 : 0.0)) * kPi / 180.0;
+            const double out = r + half;
+            const double in = r - half;
+            quad(color, x + out * sin(a), y - out * cos(a), x + out * sin(b), y - out * cos(b),
+                 x + in * sin(b), y - in * cos(b), x + in * sin(a), y - in * cos(a));
+        }
+    }
+
+private:
+    void add(MostHudShape& s, double x, double y) const {
+        const double px = mid_x_ + (mirror_ ? -x : x) * scale_;
+        const double py = top_ + y * scale_;
+        s.points.push_back(MostHudPoint(static_cast<int16_t>(floor(px + 0.5)),
+                                        static_cast<int16_t>(floor(py + 0.5))));
+    }
+
+    std::vector<MostHudShape>& shapes_;
+    double mid_x_;
+    double top_;
+    double scale_;
+    bool mirror_;
+};
+
+void drawSharpTurn(const PictureBox& box) {  // to the right
+    box.band(kMostHudColorWhite, -20.0, 114.0, -20.0, 30.0);
+    box.disc(kMostHudColorWhite, -20.0, 30.0, kRoadHalf);
+    box.band(kMostHudColorWhite, -20.0, 30.0, 17.0, 67.0);
+    box.head(15.0, 65.0, 135.0);
+}
+
+void drawUTurn(const PictureBox& box) {  // to the left
+    box.band(kMostHudColorWhite, 24.0, 114.0, 24.0, 42.0);
+    box.arc(kMostHudColorWhite, 0.0, 43.0, 24.0, 90.0, -90.0);
+    box.band(kMostHudColorWhite, -24.0, 42.0, -24.0, 72.0);
+    box.head(-24.0, 70.0, 180.0);
+}
+
+void drawFork(const PictureBox& box) {  // the right branch
+    box.band(kMostHudColorGrey, 0.0, 80.0, -34.0, 18.0);
+    box.band(kMostHudColorWhite, 0.0, 114.0, 0.0, 80.0);
+    box.disc(kMostHudColorWhite, 0.0, 80.0, kRoadHalf);
+    box.band(kMostHudColorWhite, 0.0, 80.0, 24.0, 36.2);
+    box.head(23.0, 38.0, 28.7);
+}
+
+void drawExit(const PictureBox& box) {  // off the road to the right
+    box.band(kMostHudColorGrey, -20.0, 90.0, -20.0, 12.0);
+    box.band(kMostHudColorWhite, -20.0, 114.0, -20.0, 84.0);
+    box.disc(kMostHudColorWhite, -20.0, 84.0, kRoadHalf);
+    box.band(kMostHudColorWhite, -20.0, 84.0, 18.0, 46.0);
+    box.head(16.0, 48.0, 45.0);
+}
+
+void drawMerge(const PictureBox& box) {  // onto the road from the right
+    box.band(kMostHudColorGrey, -10.0, 114.0, -10.0, 60.0);
+    box.band(kMostHudColorWhite, 30.0, 114.0, -10.0, 66.0);
+    box.disc(kMostHudColorWhite, -10.0, 66.0, kRoadHalf);
+    box.band(kMostHudColorWhite, -10.0, 66.0, -10.0, 30.0);
+    box.head(-10.0, 32.0, 0.0);
+}
+
+void drawPin(const PictureBox& box, double x) {
+    box.quad(kMostHudColorWhite, x - 24.0, 52.0, x + 24.0, 52.0, x + 1.0, 108.0, x - 1.0, 108.0);
+    box.disc(kMostHudColorWhite, x, 42.0, 26.0);
+    box.disc(kMostHudColorGrey, x, 42.0, 11.0);
+}
+
+void drawFerry(const PictureBox& box) {
+    box.rect(kMostHudColorWhite, -4.0, 22.0, 8.0, 44.0);
+    box.rect(kMostHudColorWhite, -26.0, 42.0, 26.0, 60.0);
+    box.quad(kMostHudColorWhite, -50.0, 64.0, 50.0, 64.0, 34.0, 92.0, -34.0, 92.0);
+    box.rect(kMostHudColorGrey, -54.0, 98.0, 54.0, 106.0);
+}
+
+/// A digit of a seven-segment display, 12 x 22 units, centred on (x, y).
+void drawDigit(const PictureBox& box, unsigned digit, double x, double y) {
+    static const uint8_t kSegments[10] = {
+        0x3FU, 0x06U, 0x5BU, 0x4FU, 0x66U, 0x6DU, 0x7DU, 0x07U, 0x7FU, 0x6FU
+    };
+    static const double kBars[7][4] = {
+        {-6.0, -11.0, 6.0, -7.0}, {2.0, -11.0, 6.0, 1.0}, {2.0, -1.0, 6.0, 11.0},
+        {-6.0, 7.0, 6.0, 11.0}, {-6.0, -1.0, -2.0, 11.0}, {-6.0, -11.0, -2.0, 1.0},
+        {-6.0, -2.0, 6.0, 2.0}
+    };
+    if (digit == 1U) {
+        box.rect(kMostHudColorWhite, x - 2.0, y - 11.0, x + 2.0, y + 11.0);
+        return;
+    }
+    for (unsigned i = 0U; i < 7U; ++i) {
+        if ((kSegments[digit % 10U] & (1U << i)) != 0U) {
+            box.rect(kMostHudColorWhite, x + kBars[i][0], y + kBars[i][1], x + kBars[i][2],
+                     y + kBars[i][3]);
+        }
+    }
+}
+
+/// `box` is mirrored in left-hand traffic, so the way always runs counter-clockwise in it, from the
+/// entry at 180 degrees down to the exit. `plain` is not mirrored: for the exit number.
+void drawRoundabout(const PictureBox& box, const PictureBox& plain, const iap2::KombiRoundabout& r) {
+    static const double kY = 62.0;
+    static const double kRing = 24.0;
+    static const double kRingHalf = 6.0;
+    static const double kHead = 18.0;
+    // The exit road stays this far from the entry, so that the two do not run into each other.
+    static const int kSteepest = 140;
+    int exit = r.left_traffic ? -r.exit_angle : r.exit_angle;
+    if (exit > 175) {
+        exit = -180;  // the way back, whatever its sign
+    }
+    if (exit > kSteepest) {
+        exit = kSteepest;
+    } else if (exit < -kSteepest) {
+        exit = -kSteepest;
+    }
+    const double end = r.has_exit_angle ? static_cast<double>(exit) : -70.0;
+    box.arc(kMostHudColorGrey, 0.0, kY, kRing, end, -180.0, kRingHalf);
+    box.band(kMostHudColorWhite, 0.0, 118.0, 0.0, kY + kRing);
+    box.arc(kMostHudColorWhite, 0.0, kY, kRing, 180.0, end, kRingHalf);
+    const double sa = sin(end * kPi / 180.0);
+    const double ca = cos(end * kPi / 180.0);
+    if (r.has_exit_angle) {
+        box.band(kMostHudColorWhite, kRing * sa, kY - kRing * ca, 40.0 * sa, kY - 40.0 * ca);
+        box.head(38.0 * sa, kY - 38.0 * ca, end, kHead);
+    } else {
+        box.head(kRing * sa, kY - kRing * ca, end - 90.0, kHead);  // exit not known: round the ring
+    }
+    if (r.exit_number >= 10U) {
+        drawDigit(plain, r.exit_number / 10U, -7.0, kY);
+        drawDigit(plain, r.exit_number % 10U, 5.0, kY);
+    } else if (r.exit_number > 0U) {
+        drawDigit(plain, r.exit_number, 0.0, kY);
+    }
+}
+
 bool ethernetKombiPresent(const std::string& ip) {
 #ifdef _WIN32
     (void)ip;
@@ -169,7 +407,7 @@ bool parseMostCentralRegistry(const uint8_t* data,
     }
     for (size_t off = 0U; off + 4U <= len; off += 4U) {
         if (data[off + 2U] == fblock && data[off + 3U] == inst) {
-            addr_out = readBe16(data + off);
+            addr_out = readU16Be(data + off);
             return addr_out != 0U;
         }
     }
@@ -183,9 +421,9 @@ bool parseMostHudFieldSize(const uint8_t* data,
     if (data == NULL || len < 6U) {
         return false;
     }
-    field_out = readBe16(data);
-    size_out.w = readBe16(data + len - 4U);
-    size_out.h = readBe16(data + len - 2U);
+    field_out = readU16Be(data);
+    size_out.w = readU16Be(data + len - 4U);
+    size_out.h = readU16Be(data + len - 2U);
     return field_out >= 1U && field_out <= 6U;
 }
 
@@ -277,7 +515,8 @@ MostHudCall makeHudSizeCall(uint16_t field) {
     return MostHudCall(static_cast<uint16_t>(kMostHudSize), d);
 }
 
-std::vector<MostHudShape> buildKombiArrowShapes(iap2::KombiDirection dir, uint16_t w, uint16_t h) {
+std::vector<MostHudShape> buildKombiArrowShapes(iap2::KombiDirection dir, uint16_t w, uint16_t h,
+                                                const iap2::KombiRoundabout& roundabout) {
     std::vector<MostHudShape> shapes;
     if (dir == iap2::kKombiDirNone || w < 32U || h < 32U) {
         return shapes;
@@ -288,13 +527,19 @@ std::vector<MostHudShape> buildKombiArrowShapes(iap2::KombiDirection dir, uint16
             shapes.push_back(makeTri(kMostHudColorWhite, 0.50, 0.12, 0.72, 0.40, 0.28, 0.40, w, h));
             break;
         case iap2::kKombiDirLeft:
-        case iap2::kKombiDirSharpLeft:
+        case iap2::kKombiDirLeftAtEnd:
+            if (dir == iap2::kKombiDirLeftAtEnd) {
+                shapes.push_back(makeQuad(kMostHudColorGrey, 0.62, 0.36, 0.86, 0.36, 0.86, 0.50, 0.62, 0.50, w, h));
+            }
             shapes.push_back(makeQuad(kMostHudColorWhite, 0.54, 0.36, 0.66, 0.36, 0.66, 0.88, 0.54, 0.88, w, h));
             shapes.push_back(makeQuad(kMostHudColorWhite, 0.34, 0.36, 0.66, 0.36, 0.66, 0.50, 0.34, 0.50, w, h));
             shapes.push_back(makeTri(kMostHudColorWhite, 0.14, 0.43, 0.38, 0.22, 0.38, 0.64, w, h));
             break;
         case iap2::kKombiDirRight:
-        case iap2::kKombiDirSharpRight:
+        case iap2::kKombiDirRightAtEnd:
+            if (dir == iap2::kKombiDirRightAtEnd) {
+                shapes.push_back(makeQuad(kMostHudColorGrey, 0.14, 0.36, 0.38, 0.36, 0.38, 0.50, 0.14, 0.50, w, h));
+            }
             shapes.push_back(makeQuad(kMostHudColorWhite, 0.34, 0.36, 0.46, 0.36, 0.46, 0.88, 0.34, 0.88, w, h));
             shapes.push_back(makeQuad(kMostHudColorWhite, 0.34, 0.36, 0.66, 0.36, 0.66, 0.50, 0.34, 0.50, w, h));
             shapes.push_back(makeTri(kMostHudColorWhite, 0.86, 0.43, 0.62, 0.22, 0.62, 0.64, w, h));
@@ -309,22 +554,42 @@ std::vector<MostHudShape> buildKombiArrowShapes(iap2::KombiDirection dir, uint16
             shapes.push_back(makeQuad(kMostHudColorWhite, 0.58, 0.24, 0.70, 0.28, 0.52, 0.58, 0.40, 0.54, w, h));
             shapes.push_back(makeTri(kMostHudColorWhite, 0.80, 0.16, 0.72, 0.44, 0.52, 0.20, w, h));
             break;
+        case iap2::kKombiDirSharpLeft:
+        case iap2::kKombiDirSharpRight:
+            drawSharpTurn(PictureBox(shapes, w, h, dir == iap2::kKombiDirSharpLeft));
+            break;
         case iap2::kKombiDirUTurnLeft:
         case iap2::kKombiDirUTurnRight:
-            shapes.push_back(makeQuad(kMostHudColorWhite, 0.58, 0.24, 0.70, 0.24, 0.70, 0.88, 0.58, 0.88, w, h));
-            shapes.push_back(makeQuad(kMostHudColorWhite, 0.28, 0.20, 0.70, 0.20, 0.70, 0.34, 0.28, 0.34, w, h));
-            shapes.push_back(makeQuad(kMostHudColorWhite, 0.28, 0.24, 0.40, 0.24, 0.40, 0.56, 0.28, 0.56, w, h));
-            shapes.push_back(makeTri(kMostHudColorWhite, 0.34, 0.76, 0.16, 0.52, 0.52, 0.52, w, h));
+            drawUTurn(PictureBox(shapes, w, h, dir == iap2::kKombiDirUTurnRight));
+            break;
+        case iap2::kKombiDirKeepLeft:
+        case iap2::kKombiDirKeepRight:
+            drawFork(PictureBox(shapes, w, h, dir == iap2::kKombiDirKeepLeft));
+            break;
+        case iap2::kKombiDirExitLeft:
+        case iap2::kKombiDirExitRight:
+            drawExit(PictureBox(shapes, w, h, dir == iap2::kKombiDirExitLeft));
+            break;
+        case iap2::kKombiDirMergeFromLeft:
+        case iap2::kKombiDirMergeFromRight:
+            drawMerge(PictureBox(shapes, w, h, dir == iap2::kKombiDirMergeFromLeft));
             break;
         case iap2::kKombiDirRoundabout:
-            shapes.push_back(makeQuad(kMostHudColorGrey, 0.30, 0.34, 0.70, 0.34, 0.70, 0.44, 0.30, 0.44, w, h));
-            shapes.push_back(makeQuad(kMostHudColorGrey, 0.30, 0.62, 0.70, 0.62, 0.70, 0.72, 0.30, 0.72, w, h));
-            shapes.push_back(makeQuad(kMostHudColorWhite, 0.44, 0.28, 0.56, 0.28, 0.56, 0.88, 0.44, 0.88, w, h));
-            shapes.push_back(makeTri(kMostHudColorWhite, 0.50, 0.10, 0.70, 0.34, 0.30, 0.34, w, h));
+            drawRoundabout(PictureBox(shapes, w, h, roundabout.left_traffic),
+                           PictureBox(shapes, w, h, false), roundabout);
             break;
         case iap2::kKombiDirDestination:
-            shapes.push_back(makeQuad(kMostHudColorWhite, 0.30, 0.24, 0.70, 0.24, 0.70, 0.64, 0.30, 0.64, w, h));
-            shapes.push_back(makeQuad(kMostHudColorGrey, 0.44, 0.64, 0.56, 0.64, 0.56, 0.88, 0.44, 0.88, w, h));
+            drawPin(PictureBox(shapes, w, h, false), 0.0);
+            break;
+        case iap2::kKombiDirDestinationLeft:
+        case iap2::kKombiDirDestinationRight: {
+            const PictureBox box(shapes, w, h, dir == iap2::kKombiDirDestinationLeft);
+            box.band(kMostHudColorGrey, -34.0, 114.0, -34.0, 12.0);
+            drawPin(box, 14.0);
+            break;
+        }
+        case iap2::kKombiDirFerry:
+            drawFerry(PictureBox(shapes, w, h, false));
             break;
         default:
             break;
@@ -374,11 +639,11 @@ void buildHudViewCalls(const MostHudView& view,
                        uint16_t& visible_pic_in_out,
                        std::vector<MostHudCall>& out,
                        const MostHudLayout& layout) {
-    if (prev_shown == NULL || prev_shown->direction != view.direction) {
+    if (prev_shown == NULL || !prev_shown->samePicture(view)) {
         const uint16_t cur_vis = (visible_pic_in_out == layout.pic_b) ? layout.pic_b : layout.pic_a;
         const uint16_t hidden = (cur_vis == layout.pic_a) ? layout.pic_b : layout.pic_a;
         const std::vector<MostHudShape> shapes =
-            buildKombiArrowShapes(view.direction, pic_size.w, pic_size.h);
+            buildKombiArrowShapes(view.direction, pic_size.w, pic_size.h, view.roundabout);
         if (shapes.empty()) {
             out.push_back(makeHudShowCall(layout.pic_a, false));
             out.push_back(makeHudShowCall(layout.pic_b, false));
@@ -389,18 +654,10 @@ void buildHudViewCalls(const MostHudView& view,
             visible_pic_in_out = hidden;
         }
     }
-    if (prev_shown == NULL || prev_shown->street != view.street) {
-        out.push_back(makeHudTextCall(layout.street, view.street));
-        out.push_back(makeHudShowCall(layout.street, !view.street.empty()));
-    }
-    if (prev_shown == NULL || prev_shown->distance != view.distance) {
-        out.push_back(makeHudTextCall(layout.distance, view.distance));
-        out.push_back(makeHudShowCall(layout.distance, !view.distance.empty()));
-    }
-    if (prev_shown == NULL || prev_shown->unit != view.unit) {
-        out.push_back(makeHudTextCall(layout.unit, view.unit));
-        out.push_back(makeHudShowCall(layout.unit, !view.unit.empty()));
-    }
+    appendTextCalls(layout.street, view.street, prev_shown != NULL ? &prev_shown->street : NULL, out);
+    appendTextCalls(layout.distance, view.distance,
+                    prev_shown != NULL ? &prev_shown->distance : NULL, out);
+    appendTextCalls(layout.unit, view.unit, prev_shown != NULL ? &prev_shown->unit : NULL, out);
     if (prev_shown == NULL) {
         out.push_back(makeHudShowCall(layout.frame, true));
     }
@@ -424,6 +681,9 @@ KombiMostHud::KombiMostHud(const KombiMostConfig& cfg)
       pending_view_(),
       input_gen_(0U),
       session_ended_flag_(false),
+      hold_ms_(0U),
+      guidance_msgs_(0U),
+      other_msgs_(0U),
       phase_(kPhaseIdle),
       hud_addr_(0U),
       reg_shadowed_(false),
@@ -439,6 +699,7 @@ KombiMostHud::KombiMostHud(const KombiMostConfig& cfg)
       last_send_ms_(0U),
       last_policy_check_ms_(0U),
       seen_input_gen_(0U),
+      gap_since_ms_(0U),
       consecutive_timeouts_(0U),
       allowed_(true),
       showing_(false),
@@ -446,6 +707,16 @@ KombiMostHud::KombiMostHud(const KombiMostConfig& cfg)
       shown_view_(),
       visible_pic_(layout_.pic_b),
       last_moved_payload_(),
+      status_since_ms_(0U),
+      status_guidance_base_(0U),
+      status_other_base_(0U),
+      status_redraws_(0U),
+      status_shows_(0U),
+      status_calls_(0U),
+      status_answers_(0U),
+      status_timeouts_(0U),
+      status_offers_(0U),
+      cluster_msgs_logged_(0U),
       create_step_(0),
       create_at_ms_(0U),
       create_sent_at_ms_(0U),
@@ -466,6 +737,9 @@ KombiMostHud::KombiMostHud(const KombiMostConfig& cfg)
       releases_ok_(0U),
       releases_refused_(0U),
       retry_after_undo_(false),
+      resume_after_off_(false),
+      paused_by_timeouts_(false),
+      paused_at_ms_(0U),
       create_sent_(false),
       adds_sent_(false),
       channel_(0U),
@@ -486,17 +760,33 @@ KombiMostHud::~KombiMostHud() {}
 
 void KombiMostHud::updateGuidance(const iap2::RouteGuidanceSnapshot& snap) {
     LockGuard lock(input_mu_);
+    ++input_gen_;
+    if (snap.active && snap.direction == iap2::kKombiDirNone && !snap.maneuver_known && has_guidance_) {
+        return;  // the next maneuver is named but its data is still on the way: keep the last one
+    }
     has_guidance_ = snap.active && snap.direction != iap2::kKombiDirNone;
+    if (!has_guidance_) {
+        hold_ms_ = (snap.route_state == 3U || snap.route_state == 4U) ? kGuidanceLoadingMs
+                                                                      : kGuidanceGapMs;
+        return;
+    }
+    hold_ms_ = 0U;
     pending_view_.direction = snap.direction;
+    pending_view_.roundabout = snap.roundabout;
     pending_view_.distance = snap.distance;
     pending_view_.unit = snap.unit;
     pending_view_.street = snap.street;
-    ++input_gen_;
+}
+
+void KombiMostHud::noteIap2Message(bool route_guidance) {
+    LockGuard lock(input_mu_);
+    ++(route_guidance ? guidance_msgs_ : other_msgs_);
 }
 
 void KombiMostHud::onSessionEnded() {
     LockGuard lock(input_mu_);
     has_guidance_ = false;
+    hold_ms_ = 0U;
     pending_view_ = MostHudView();
     session_ended_flag_ = true;
     ++input_gen_;
@@ -524,7 +814,50 @@ bool KombiMostHud::wants(const VmostMsgView& m) const {
         m.fkt == kMostNavMovedFkt) {
         return true;
     }
-    return false;
+    // Whatever else the cluster sends to the 52/00 we registered: read for the log only.
+    return nav_registered_ && m.fblock == kMostNavFblock && m.inst == kMostNavInst &&
+           hud_addr_ != 0U && m.addr == hud_addr_;
+}
+
+void KombiMostHud::logClusterMessage(const char* what, const VmostMsgView& m) {
+    if (cluster_msgs_logged_ >= kClusterMsgsLoggedLimit) {
+        return;
+    }
+    ++cluster_msgs_logged_;
+    CARPLAY_LOG_INFO("kombi", "%s: %02x/%02x fkt=0x%03x op=0x%x len=%u data=[%s]%s", what,
+                     static_cast<unsigned>(m.fblock),
+                     static_cast<unsigned>(m.inst),
+                     static_cast<unsigned>(m.fkt),
+                     static_cast<unsigned>(m.op),
+                     static_cast<unsigned>(m.len),
+                     hexBytes(m.data, m.len).c_str(),
+                     cluster_msgs_logged_ == kClusterMsgsLoggedLimit ? " (suppressing further logs)"
+                                                                     : "");
+}
+
+void KombiMostHud::logStatus(uint32_t now_ms, uint32_t guidance_msgs, uint32_t other_msgs) {
+    if (status_since_ms_ != 0U && static_cast<uint32_t>(now_ms - status_since_ms_) < kStatusLogMs) {
+        return;
+    }
+    if (status_since_ms_ != 0U) {
+        CARPLAY_LOG_INFO("kombi",
+                         "last %u s: phone sent %u guidance / %u other messages; cluster: %u redraws, "
+                         "%u show calls, %u calls sent, %u answers, %u timeouts, %u queued, %u offers",
+                         static_cast<unsigned>((now_ms - status_since_ms_) / 1000U),
+                         static_cast<unsigned>(guidance_msgs - status_guidance_base_),
+                         static_cast<unsigned>(other_msgs - status_other_base_),
+                         status_redraws_, status_shows_, status_calls_, status_answers_,
+                         status_timeouts_, static_cast<unsigned>(send_queue_.size()), status_offers_);
+    }
+    status_since_ms_ = now_ms != 0U ? now_ms : 1U;
+    status_guidance_base_ = guidance_msgs;
+    status_other_base_ = other_msgs;
+    status_redraws_ = 0U;
+    status_shows_ = 0U;
+    status_calls_ = 0U;
+    status_answers_ = 0U;
+    status_timeouts_ = 0U;
+    status_offers_ = 0U;
 }
 
 void KombiMostHud::onMessage(const VmostMsgView& m) {
@@ -549,11 +882,17 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
         return;
     }
 
+    if (m.fblock == kMostNavFblock && m.inst == kMostNavInst && m.fkt != kMostNavMovedFkt) {
+        logClusterMessage("cluster message to our 52/00, not answered", m);
+        return;
+    }
     if (m.fblock == kMostNavFblock && m.inst == kMostNavInst && m.fkt == kMostNavMovedFkt) {
         // Cluster's guidance display offer to our registered 52/00: match cluster address & inst 0 only.
         if (nav_registered_ && m.op == kMostOpStartResult && hud_addr_ != 0U &&
             m.addr == hud_addr_) {
             cff_pending_ = true;
+            ++status_offers_;
+            logClusterMessage("cluster offers its guidance display", m);
             return;
         }
         if (phase_ != kPhaseCreating && hud_addr_ != 0U && m.addr == hud_addr_ &&
@@ -581,13 +920,13 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
 
     // Creation answers (0x200): also processed after undo started so late arrivals get released.
     if (m.fkt == kMostHudCreate && is_answer && create_sent_) {
-        const uint16_t handle = (m.data != NULL && m.len >= 2U) ? readBe16(m.data) : 0U;
+        const uint16_t handle = (m.data != NULL && m.len >= 2U) ? readU16Be(m.data) : 0U;
         for (size_t i = 0U; i < 6U; ++i) {
             if (handle != kCreateHandles[i] || created_state_[i] != kObjSent) {
                 continue;
             }
             if (m.op == kMostOpResultAck && m.data != NULL && m.len >= 4U) {
-                created_id_[i] = readBe16(m.data + 2U);
+                created_id_[i] = readU16Be(m.data + 2U);
                 created_state_[i] = kObjCreated;
             } else if (m.op != kMostOpResultAck) {
                 created_state_[i] = kObjRefused;
@@ -608,8 +947,8 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
                 break;
             }
             if (m.data != NULL && m.len >= 4U &&
-                readBe16(m.data) == created_id_[0] &&
-                readBe16(m.data + 2U) == created_id_[i]) {
+                readU16Be(m.data) == created_id_[0] &&
+                readU16Be(m.data + 2U) == created_id_[i]) {
                 add_state_[i] = kObjCreated;
                 break;
             }
@@ -629,9 +968,14 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
     }
 
     if (is_answer) {
-        if (!in_flight_.empty() && in_flight_.front().call.fkt == m.fkt) {
-            in_flight_.pop_front();
+        // One lost answer must not keep every later call waiting: match the oldest of this function.
+        for (std::deque<PendingCall>::iterator it = in_flight_.begin(); it != in_flight_.end(); ++it) {
+            if (it->call.fkt == m.fkt) {
+                in_flight_.erase(it);
+                break;
+            }
         }
+        ++status_answers_;
         consecutive_timeouts_ = 0U;
 
         if (m.fkt == kMostHudSize && phase_ == kPhaseSizing) {
@@ -665,22 +1009,13 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
         }
 
         if (m.op == kMostOpErrorAck || m.op == kMostOpError) {
-            char hex[64];
-            size_t pos = 0U;
-            const size_t n = (m.data != NULL) ? (m.len < 16U ? m.len : 16U) : 0U;
-            for (size_t i = 0U; i < n && pos + 3U < sizeof(hex); ++i) {
-                pos += static_cast<size_t>(snprintf(hex + pos, sizeof(hex) - pos,
-                                                    "%s%02x", i == 0U ? "" : " ",
-                                                    static_cast<unsigned>(m.data[i])));
-            }
-            hex[pos] = '\0';
             CARPLAY_LOG_WARN("kombi",
                              "HUD_Terminal error: addr=0x%04x fkt=0x%03x op=0x%x len=%u data=[%s]",
                              static_cast<unsigned>(m.addr),
                              static_cast<unsigned>(m.fkt),
                              static_cast<unsigned>(m.op),
                              static_cast<unsigned>(m.len),
-                             hex);
+                             hexBytes(m.data, m.len).c_str());
             // N2: if the cluster refused a drawing call while using fields we created/adopted,
             // undo them so the next session can create or re-adopt cleanly.
             if (fields_created_) {
@@ -704,6 +1039,9 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
             setMarker(false);
             stopWithReason("external navigation active on HUD_Terminal");
         }
+    } else if (m.addr == hud_addr_ && hud_addr_ != 0U && m.op != kMostOpStartResultAck &&
+               m.op != kMostOpProcessingAck) {
+        logClusterMessage("cluster message without a call of ours", m);
     }
 }
 
@@ -864,15 +1202,16 @@ void KombiMostHud::expireTimeouts(uint32_t now_ms) {
     while (!in_flight_.empty() &&
            static_cast<uint32_t>(now_ms - in_flight_.front().sent_ms) >= kAnswerTimeoutMs) {
         in_flight_.pop_front();
+        ++status_timeouts_;
         ++consecutive_timeouts_;
         if (consecutive_timeouts_ >= kMaxConsecutiveTimeouts) {
-            stopWithReason("5 consecutive HUD_Terminal calls timed out");
+            pauseForTimeouts("5 consecutive HUD_Terminal calls timed out", now_ms);
             return;
         }
     }
     if (phase_ == kPhaseLookup &&
         static_cast<uint32_t>(now_ms - phase_since_ms_) >= kAnswerTimeoutMs) {
-        stopWithReason("CentralRegistry lookup timed out");
+        pauseForTimeouts("CentralRegistry lookup timed out", now_ms);
     } else if (phase_ == kPhaseSizing &&
                static_cast<uint32_t>(now_ms - phase_since_ms_) >= kAnswerTimeoutMs) {
         onSizesComplete(now_ms);
@@ -1306,6 +1645,11 @@ void KombiMostHud::flushQueue(uint32_t now_ms, VmostPort& port) {
         pc.call = next;
         pc.sent_ms = now_ms;
         in_flight_.push_back(pc);
+        ++status_calls_;
+        if (next.fkt == static_cast<uint16_t>(kMostHudShow) && next.data.size() == 3U &&
+            next.data[2] != 0U) {
+            ++status_shows_;
+        }
         last_send_ms_ = now_ms;
     } else {
         noteSendFailure("call");
@@ -1316,7 +1660,41 @@ void KombiMostHud::stopWithReason(const char* why) {
     CARPLAY_LOG_INFO("kombi", "MOST HUD_Terminal paused: %s", why != NULL ? why : "");
     send_queue_.clear();
     in_flight_.clear();
+    paused_by_timeouts_ = false;
     phase_ = kPhaseStopped;
+}
+
+void KombiMostHud::pauseForTimeouts(const char* why, uint32_t now_ms) {
+    stopWithReason(why);
+    paused_by_timeouts_ = true;
+    paused_at_ms_ = now_ms;
+}
+
+/// Looks for the cluster again after kombi-off is gone, or some time after missing answers.
+/// Without this the cluster would stay empty until the next CarPlay session.
+void KombiMostHud::resumeAfterPause(uint32_t now_ms, bool want_guidance) {
+    if (phase_ != kPhaseStopped && phase_ != kPhaseAbsent) {
+        resume_after_off_ = false;
+        return;
+    }
+    if (resume_after_off_) {
+        CARPLAY_LOG_INFO("kombi", "cluster navigation switched on again");
+        if (!fields_created_) {
+            create_tried_ = false;
+            create_undone_ = false;
+            layout_ = MostHudLayout();
+        }
+    } else if (phase_ == kPhaseStopped && paused_by_timeouts_ && want_guidance &&
+               static_cast<uint32_t>(now_ms - paused_at_ms_) >= kPauseRetryMs) {
+        CARPLAY_LOG_INFO("kombi", "MOST HUD_Terminal: trying again after the pause");
+    } else {
+        return;
+    }
+    resume_after_off_ = false;
+    paused_by_timeouts_ = false;
+    consecutive_timeouts_ = 0U;
+    has_shown_view_ = false;  // draw everything again
+    phase_ = kPhaseIdle;
 }
 
 void KombiMostHud::deregisterShadows(VmostPort& port) {
@@ -1339,8 +1717,17 @@ void KombiMostHud::tick(uint32_t now_ms, VmostPort& port) {
     bool want_guidance = false;
     MostHudView want_view;
     bool ended = false;
+    uint32_t hold_ms = 0U;
+    uint32_t guidance_msgs = 0U;
+    uint32_t other_msgs = 0U;
     {
         LockGuard lock(input_mu_);
+        hold_ms = hold_ms_;
+        guidance_msgs = guidance_msgs_;
+        other_msgs = other_msgs_;
+        if (input_gen_ != seen_input_gen_) {
+            gap_since_ms_ = now_ms;
+        }
         want_guidance = has_guidance_;
         want_view = pending_view_;
         ended = session_ended_flag_;
@@ -1385,6 +1772,9 @@ void KombiMostHud::tick(uint32_t now_ms, VmostPort& port) {
             in_flight_.clear();
             undoCreate("removed: kombi-off");
             phase_ = kPhaseAbsent;
+            resume_after_off_ = true;
+        } else if (phase_ == kPhaseStopped) {
+            resume_after_off_ = true;
         }
         if (tearing_) {
             stepTeardown(now_ms, port);
@@ -1400,6 +1790,7 @@ void KombiMostHud::tick(uint32_t now_ms, VmostPort& port) {
     }
 
     expireTimeouts(now_ms);
+    resumeAfterPause(now_ms, want_guidance);
 
     const bool stale_marker = !cfg_.marker_file.empty() && pathExists(cfg_.marker_file);
     if (phase_ == kPhaseIdle && (want_guidance || stale_marker)) {
@@ -1418,6 +1809,18 @@ void KombiMostHud::tick(uint32_t now_ms, VmostPort& port) {
     if (phase_ == kPhaseReady) {
         if (want_guidance) {
             if (!has_shown_view_ || shown_view_ != want_view) {
+                const bool first = !has_shown_view_;
+                const bool picture = first || !shown_view_.samePicture(want_view);
+                if (picture) {
+                    // Text-only refreshes are counted in the status line.
+                    CARPLAY_LOG_INFO("kombi", "cluster: %s, direction %d, exit %u, angle %d%s",
+                                     first ? "guidance frame shown" : "new picture",
+                                     static_cast<int>(want_view.direction),
+                                     static_cast<unsigned>(want_view.roundabout.exit_number),
+                                     static_cast<int>(want_view.roundabout.exit_angle),
+                                     want_view.roundabout.left_traffic ? ", left-hand traffic" : "");
+                }
+                ++status_redraws_;
                 std::vector<MostHudCall> calls;
                 buildHudViewCalls(want_view,
                                   has_shown_view_ ? &shown_view_ : NULL,
@@ -1431,13 +1834,21 @@ void KombiMostHud::tick(uint32_t now_ms, VmostPort& port) {
                 showing_ = true;
                 setMarker(true);
             }
+        } else if (showing_ && static_cast<uint32_t>(now_ms - gap_since_ms_) < hold_ms) {
+            // A gap within the route: the cluster keeps what it shows and nothing is sent.
         } else if (showing_ || stale_marker) {
+            CARPLAY_LOG_INFO("kombi", "cluster: guidance frame hidden");
             std::vector<MostHudCall> clear;
             buildHudClearCalls(clear, layout_);
             enqueueCalls(clear);
             showing_ = false;
             has_shown_view_ = false;
             setMarker(false);
+        }
+        if (showing_) {
+            logStatus(now_ms, guidance_msgs, other_msgs);
+        } else {
+            status_since_ms_ = 0U;
         }
     }
 

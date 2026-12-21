@@ -704,6 +704,86 @@ TEST_CASE(cancelPostedDropsQueuedAndInFlightTasks) {
     CHECK_EQ(1, a.executed);
 }
 
+// ------------------------------------------------------------------------------------------------
+// Longest-callback metric
+// ------------------------------------------------------------------------------------------------
+
+namespace {
+
+// Advances the fake clock by `ms` inside the callback (socket: also drains and may unregister itself).
+class SlowHandler : public IoHandler, public TimerHandler {
+public:
+    SlowHandler() : ms(0), reactor(NULL), drain(kInvalidSocket), removes_self(false) {}
+    virtual void onReadable() {
+        g_fake_ns += ms * kMs;
+        if (drain != kInvalidSocket) {
+            wakeDrain(drain);
+        }
+        if (removes_self) {
+            reactor->remove(drain);
+        }
+    }
+    virtual void onError() {}
+    virtual void onTimer(uint32_t) { g_fake_ns += ms * kMs; }
+    int64_t ms;
+    Reactor* reactor;
+    SocketHandle drain;
+    bool removes_self;
+};
+
+void slowTask(void* ctx) { g_fake_ns += *static_cast<int64_t*>(ctx) * kMs; }
+
+}  // namespace
+
+TEST_CASE(longestCallbackIsTrackedPerKindAndReset) {
+    g_fake_ns = 0;
+    Reactor r(&fakeClock);
+    REQUIRE(r.init());
+    int64_t ns = -1;
+    Reactor::CallbackKind kind = Reactor::kCallbackSocket;
+    CHECK(!r.takeLongestCallback(ns, kind));  // nothing ran yet
+
+    SlowHandler timer;
+    timer.ms = 30;
+    REQUIRE(r.startTimer(1, 0, &timer) != Reactor::kNoTimer);
+    int64_t task_ms = 50;
+    REQUIRE(r.post(&slowTask, &task_ms));
+    g_fake_ns += 2 * kMs;
+    CHECK_EQ(2, r.runOnce(0));
+    REQUIRE(r.takeLongestCallback(ns, kind));
+    CHECK_EQ(50 * kMs, ns);
+    CHECK_EQ(static_cast<int>(Reactor::kCallbackTask), static_cast<int>(kind));
+    CHECK(!r.takeLongestCallback(ns, kind));  // reset by the previous call
+
+    // A timer is the longest this time.
+    REQUIRE(r.startTimer(1, 0, &timer) != Reactor::kNoTimer);
+    task_ms = 5;
+    REQUIRE(r.post(&slowTask, &task_ms));
+    g_fake_ns += 2 * kMs;
+    CHECK_EQ(2, r.runOnce(0));
+    REQUIRE(r.takeLongestCallback(ns, kind));
+    CHECK_EQ(30 * kMs, ns);
+    CHECK_EQ(static_cast<int>(Reactor::kCallbackTimer), static_cast<int>(kind));
+
+    // A socket callback that removes its own registration: the record is still made.
+    SocketHandle rd = kInvalidSocket;
+    SocketHandle wr = kInvalidSocket;
+    REQUIRE(wakePairOpen(rd, wr));
+    SlowHandler sock;
+    sock.ms = 70;
+    sock.reactor = &r;
+    sock.drain = rd;
+    sock.removes_self = true;
+    REQUIRE(r.add(rd, &sock, kPollIn));
+    wakeSignal(wr);
+    CHECK_EQ(1, r.runOnce(0));
+    CHECK(!r.contains(rd));
+    REQUIRE(r.takeLongestCallback(ns, kind));
+    CHECK_EQ(70 * kMs, ns);
+    CHECK_EQ(static_cast<int>(Reactor::kCallbackSocket), static_cast<int>(kind));
+    wakePairClose(rd, wr);
+}
+
 TEST_CASE(stopFromAnotherThreadEndsRun) {
     Reactor r;
     REQUIRE(r.init());

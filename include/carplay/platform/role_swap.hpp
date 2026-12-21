@@ -12,8 +12,8 @@
 //
 // Only with the menu setting "Wireless dongle" (<data_dir>/wireless_dongle). A file, not a
 // carplay.conf key: older carplayd builds refuse to start on unknown keys, and going back to one
-// must stay possible. <data_dir>/role_swap.disabled: the head unit restarted during an attempt;
-// ticking the setting again deletes it.
+// must stay possible. <data_dir>/role_swap.disabled: the head unit restarted during two attempts
+// with no stable session in between; ticking the setting again deletes it.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -33,6 +33,7 @@ namespace role_swap {
 static const char* const kOptionsFile = "role_swap";
 static const char* const kTrialFile = "role_swap.trial";
 static const char* const kDisabledFile = "role_swap.disabled";
+static const char* const kResetFile = "role_swap.reset";  // one restart, no stable session since
 static const char* const kLockFile = "/run/entry-carplayd-rswap.lock";
 static const char* const kBootIdFile = "/proc/sys/kernel/random/boot_id";
 // The kernel's device-mode side of the OTG port. Present in host mode too; missing on firmware
@@ -51,9 +52,14 @@ static const uint8_t kDataFailed = 'e';
 
 static const size_t kMaxTransfer = 16384U;
 
-/// True if role swaps are off: the previous attempt ended with a head-unit reset (trial file from another boot); then
-/// the disabled file is written. Also true if it already exists.
+/// True if role swaps are off. A trial file from another boot means that the head unit restarted in
+/// the first minute of a session. The swap is not always the cause (a restart by the driver or a
+/// power cut looks the same), so the first time only kResetFile is written and swaps stay allowed.
+/// A second time without markStable() in between writes the disabled file. Also true if that file
+/// already exists, and at once if a boot id is unknown.
 bool checkDisabled(const std::string& data_dir, const std::string& boot_id);
+/// The session outlived the risky time: deletes the trial file and forgets an earlier restart.
+void markStable(const std::string& data_dir);
 std::string readBootId(const std::string& path = kBootIdFile);
 
 /// USB interface number to identify with in iAP2. The optional options file may contain "iface=N" to try

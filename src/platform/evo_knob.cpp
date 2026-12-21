@@ -101,6 +101,38 @@ int decodePttButton(const VmostMsgView& m) {
     return decodeMflButton(m, kMflPttFkt);
 }
 
+int decodeMflRotarySteps(const VmostMsgView& m, unsigned* steps, uint8_t* direction) {
+    if (m.fblock != kVolumeFblock || m.inst != kVolumeMflInstance ||
+        m.fkt != kMflRotaryStepsFkt || m.op != kMostOpStatus ||
+        m.data == NULL || m.len < 1U) {
+        return 0;
+    }
+    const uint8_t raw = m.data[0];
+    if (raw == 0x7FU || raw == 0xFFU) {
+        return 0;
+    }
+    unsigned n = 0U;
+    uint8_t dir = 0U;
+    if (raw < 0x7FU) {
+        dir = 1U;
+        n = static_cast<unsigned>(0x7FU - raw);
+    } else {
+        dir = 2U;
+        n = static_cast<unsigned>(raw - 0x7FU);
+    }
+    if (steps != NULL) {
+        *steps = n;
+    }
+    if (direction != NULL) {
+        *direction = dir;
+    }
+    return 1;
+}
+
+int decodeMflRotaryPress(const VmostMsgView& m) {
+    return decodeMflButton(m, kMflRotaryPressFkt);
+}
+
 int decodeVolumeButton(const VmostMsgView& m, unsigned* steps, uint8_t* raw_dir) {
     if (m.fblock != kVolumeFblock || m.op != kMostOpStatus || m.data == NULL) {
         return 0;
@@ -174,6 +206,7 @@ EvoKnob::EvoKnob()
       ptt_down_(false),
       ptt_forwarded_(false),
       mfl_skip_state_(0U),
+      rotary_press_down_(false),
       sent_push_(false),
       sent_buttons_(0U),
       hard_key_down_(0U),
@@ -213,6 +246,16 @@ void EvoKnob::setMflPttCallback(MflButtonCallback cb, void* user) {
 void EvoKnob::setMflSkipCallback(MflSkipCallback cb, void* user) {
     detail::EvoStateLock lock(state_sync_);
     mfl_skip_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
+}
+
+void EvoKnob::setMflRotaryStepsCallback(MflRotaryStepsCallback cb, void* user) {
+    detail::EvoStateLock lock(state_sync_);
+    mfl_rotary_steps_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
+}
+
+void EvoKnob::setMflRotaryPressCallback(MflButtonCallback cb, void* user) {
+    detail::EvoStateLock lock(state_sync_);
+    mfl_rotary_press_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
 }
 
 void EvoKnob::setHardKeyCallback(HardKeyCallback cb, void* user) {
@@ -643,6 +686,68 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                 detail::EvoStateLock lock(state_sync_);
                 mfl_skip_slot_.exitLocked(tid, gen, state_sync_);
             }
+            return;
+        }
+
+        unsigned rotary_steps = 0U;
+        uint8_t rotary_dir = 0U;
+        if (decodeMflRotarySteps(m, &rotary_steps, &rotary_dir)) {
+            MflRotaryStepsCallback cb = NULL;
+            void* user = NULL;
+            uint64_t gen = 0U;
+            const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
+            bool entered = false;
+            {
+                detail::EvoStateLock lock(state_sync_);
+                if (mode_ == kInputForward) {
+                    entered = mfl_rotary_steps_slot_.tryEnterLocked(tid, cb, user, gen);
+                }
+            }
+            if (entered) {
+                cb(rotary_steps, rotary_dir, user);
+                detail::EvoStateLock lock(state_sync_);
+                mfl_rotary_steps_slot_.exitLocked(tid, gen, state_sync_);
+            }
+            return;
+        }
+
+        const int rotary_press = decodeMflRotaryPress(m);
+        if (rotary_press == 1 && !rotary_press_down_) {
+            rotary_press_down_ = true;
+            MflButtonCallback cb = NULL;
+            void* user = NULL;
+            uint64_t gen = 0U;
+            const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
+            bool entered = false;
+            {
+                detail::EvoStateLock lock(state_sync_);
+                if (mode_ == kInputForward) {
+                    entered = mfl_rotary_press_slot_.tryEnterLocked(tid, cb, user, gen);
+                }
+            }
+            if (entered) {
+                cb(true, user);
+                detail::EvoStateLock lock(state_sync_);
+                mfl_rotary_press_slot_.exitLocked(tid, gen, state_sync_);
+            }
+        } else if (rotary_press == 0 && rotary_press_down_) {
+            rotary_press_down_ = false;
+            MflButtonCallback cb = NULL;
+            void* user = NULL;
+            uint64_t gen = 0U;
+            const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
+            bool entered = false;
+            {
+                detail::EvoStateLock lock(state_sync_);
+                if (mode_ == kInputForward) {
+                    entered = mfl_rotary_press_slot_.tryEnterLocked(tid, cb, user, gen);
+                }
+            }
+            if (entered) {
+                cb(false, user);
+                detail::EvoStateLock lock(state_sync_);
+                mfl_rotary_press_slot_.exitLocked(tid, gen, state_sync_);
+            }
         }
         return;
     }
@@ -1011,20 +1116,19 @@ void EvoKnob::run() {
                     }
                 }
                 if (vol_inst[i] == kVolumeMflInstance) {
-                    VmostMsgOut tm;
-                    buildVmostGet(tm, kVolumeFblock, kVolumeMflInstance, kMflTelephoneFkt, dummy);
-                    if (vmost_.send(&tm) == 0) {
-                        ++gets_;
-                    }
-                    VmostMsgOut pm;
-                    buildVmostGet(pm, kVolumeFblock, kVolumeMflInstance, kMflPttFkt, dummy);
-                    if (vmost_.send(&pm) == 0) {
-                        ++gets_;
-                    }
-                    VmostMsgOut sm;
-                    buildVmostGet(sm, kVolumeFblock, kVolumeMflInstance, kMflSearchFkt, dummy);
-                    if (vmost_.send(&sm) == 0) {
-                        ++gets_;
+                    static const uint16_t mfl_fkts[] = {
+                        kMflTelephoneFkt,
+                        kMflPttFkt,
+                        kMflSearchFkt,
+                        kMflRotaryStepsFkt,
+                        kMflRotaryPressFkt
+                    };
+                    for (size_t j = 0; j < sizeof(mfl_fkts) / sizeof(mfl_fkts[0]); ++j) {
+                        VmostMsgOut mm;
+                        buildVmostGet(mm, kVolumeFblock, kVolumeMflInstance, mfl_fkts[j], dummy);
+                        if (vmost_.send(&mm) == 0) {
+                            ++gets_;
+                        }
                     }
                 }
             }

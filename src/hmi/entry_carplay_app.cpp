@@ -58,6 +58,7 @@ static const int kSlotOnInit = 22;
 static const int kSlotOnFinalize = 23;
 static const unsigned kStatusPollMs = 1000U;
 static const unsigned kSpinMs = 120U;
+static const unsigned kMenuReturnPollMs = 100U;
 static const long kCopyMessageHoldSec = 15L;
 
 static const long kDefaultStopTermMs = 3000L;
@@ -83,6 +84,7 @@ const char* g_hard_key_file = contract::kHardKeyFile;
 const char* g_day_night_file = contract::kDayNightFile;
 const char* g_media_recall_file = contract::kMediaRecallFile;
 const char* g_settings_restart_file = contract::kSettingsRestartFile;
+const char* g_car_source_file = contract::kCarSourceFile;
 const char* g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
 const char* g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
 const char* g_stop_file = contract::kServiceStop;
@@ -98,6 +100,7 @@ char g_hard_key_file_buf[576] = "";
 char g_day_night_file_buf[576] = "";
 char g_media_recall_file_buf[576] = "";
 char g_settings_restart_file_buf[576] = "";
+char g_car_source_file_buf[576] = "";
 char g_ddp_needs_reboot_file_buf[576] = "";
 char g_usbcfg_hold_file_buf[576] = "";
 char g_stop_file_buf[576] = "";
@@ -202,6 +205,8 @@ bool g_call_line[2] = {false, false};
 int g_last_gear = kGearUnknown;
 int g_last_pdc = kPdcUnknown;
 int g_last_screen = -1000;
+const int kMediaScreen = 20;     // visibleContext of Media/Radio
+bool g_from_media = false;  // the Media/Radio screen was the last one before our menu
 int g_last_day_night = -1000;
 int g_last_drive_mode[2] = {-1000, -1000};
 long g_drive_mode_sub_at = -1;
@@ -209,6 +214,8 @@ long g_drive_mode_sub_at = -1;
 AppRunnable g_status_runnable;
 AppRunnable g_sub_runnable;
 AppRunnable g_spin_runnable;
+AppRunnable g_menu_return_runnable;
+bool g_menu_return_posted = false;
 AppRunnable g_home_bar_runnable;
 
 #ifndef _WIN32
@@ -255,6 +262,26 @@ void appLog(const char* fmt, ...) {
     if (!f) {
         return;
     }
+#ifndef _WIN32
+    // Bounded like carplayd.log (kept_log.hpp): over the cap -> app.old.log, then a new app.log.
+    // Runs inside HmiMain3D, possibly on several threads: stack buffers and plain syscalls only,
+    // every failure is ignored. Only the file this call opened (same inode) is ever renamed.
+    struct stat open_st;
+    if (fstat(fileno(f), &open_st) == 0 && open_st.st_size > kKeptLogMaxBytes) {
+        char old_path[576];
+        const int m = snprintf(old_path, sizeof(old_path), "%s/app.old.log", g_data_dir);
+        struct stat path_st;
+        if (m > 0 && static_cast<size_t>(m) < sizeof(old_path) && stat(log_path, &path_st) == 0 &&
+            path_st.st_dev == open_st.st_dev && path_st.st_ino == open_st.st_ino) {
+            rename(log_path, old_path);
+        }
+        FILE* fresh = fopen(log_path, "a");
+        if (fresh) {
+            fclose(f);
+            f = fresh;
+        }
+    }
+#endif
     fprintf(f, "[%ld] ", monoSeconds());
     va_list ap;
     va_start(ap, fmt);
@@ -283,6 +310,7 @@ void resetPluginConfigToDefaults() {
     g_day_night_file = contract::kDayNightFile;
     g_media_recall_file = contract::kMediaRecallFile;
     g_settings_restart_file = contract::kSettingsRestartFile;
+    g_car_source_file = contract::kCarSourceFile;
     g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
     g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
     g_stop_file = contract::kServiceStop;
@@ -310,6 +338,7 @@ void resetSessionRuntimeState() {
     clearPendingStop();
     g_restart_after_stop = false;
     g_settings_restart = false;
+    g_menu_return_posted = false;
     g_last_launch_ms = -1;
     g_init_time = 0;
     g_autostart_at = 0;
@@ -353,6 +382,7 @@ void resetSessionRuntimeState() {
     g_last_gear = kGearUnknown;
     g_last_pdc = kPdcUnknown;
     g_last_screen = -1000;
+    g_from_media = false;
     g_last_day_night = -1000;
     g_last_drive_mode[0] = -1000;
     g_last_drive_mode[1] = -1000;
@@ -1089,6 +1119,7 @@ void syncSettingsModels(void* app) {
     g_fw.update_model_bool(app, rhmi::kDongleModel, pathExists(dataPath(contract::kDongleFlagName)));
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
                            pathExists(dataPath(contract::kSpeakersFlagName)));
+    g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
 }
 
 #ifndef _WIN32
@@ -1913,6 +1944,7 @@ bool onStartRow(void*, const BmwParcelStorage&) {
             return true;
         }
         const ServiceState d = readCurrentServiceState();
+        appLog("menu: Start/Open row (service %s, pid %d)", d.state, d.pid);
         if (readyToShow(d)) {
             g_hold.showAndHold("menu Open row", monoSeconds());
         } else if (d.pid == 0) {
@@ -1947,18 +1979,17 @@ bool onStopRow(void*, const BmwParcelStorage&) {
     }
 }
 
-bool onEntryButton(void*, const BmwParcelStorage&) {
-    try {
-        const ServiceState d = readCurrentServiceState();
-        if (entryDirectEnabled() && readyToShow(d)) {
-            g_hold.showAndHold("entry button", monoSeconds());
-        } else if (g_run_app != NULL) {
-            triggerFocusEvent(g_run_app, rhmi::kEvOpenMenu);
-        }
-        return true;
-    } catch (...) {
-        appLog("onEntryButton: caught unexpected exception");
-        return true;
+/// The entry in Media/Radio is an hmiAction: iDrive opens the menu itself. A focusEvent sent from
+/// here can be refused by iDrive, and then nothing opened.
+void menuOpenedFromMedia() {
+    if (!g_from_media) {
+        return;
+    }
+    g_from_media = false;
+    const ServiceState d = readCurrentServiceState();
+    appLog("entry: menu opened from Media/Radio (service %s, pid %d)", d.state, d.pid);
+    if (entryDirectEnabled() && readyToShow(d)) {
+        g_hold.showAndHold("entry button", monoSeconds());
     }
 }
 
@@ -2035,6 +2066,7 @@ bool onDongleToggle(void*, const BmwParcelStorage&) {
             // The dongle hangs on the USB cable, and ticking means "try again" after a reset.
             writeFileAtomic(dataPath("usb"), NULL, 0U);
             removeFile(dataPath(role_swap::kDisabledFile));
+            removeFile(dataPath(role_swap::kResetFile));
         }
         syncSettingsModels(g_run_app);
         return true;
@@ -2054,6 +2086,27 @@ bool onSpeakersToggle(void*, const BmwParcelStorage&) {
         return true;
     } catch (...) {
         appLog("onSpeakersToggle: caught unexpected exception");
+        return true;
+    }
+}
+
+/// carplayd looks at the file every few seconds, so CarPlay need not start again.
+bool onKombiToggle(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) {
+            return true;
+        }
+        const std::string off = dataPath(contract::kKombiOffName);
+        if (pathExists(off)) {
+            removeFile(off);
+        } else {
+            writeFileAtomic(off, NULL, 0U);
+        }
+        appLog("setting cluster navigation: %s", pathExists(off) ? "off" : "on");
+        syncSettingsModels(g_run_app);
+        return true;
+    } catch (...) {
+        appLog("onKombiToggle: caught unexpected exception");
         return true;
     }
 }
@@ -2197,6 +2250,44 @@ void notePageFocus(bool focused) {
 }
 #endif
 
+/// When the car last connected CarPlay's music (monotonic ms), 0 = unknown.
+long carSourceMs() {
+    std::vector<uint8_t> text;
+    if (g_car_source_file == NULL ||
+        readFileBounded(g_car_source_file, 31U, text) != kFileReadOk) {
+        return 0L;
+    }
+    text.push_back('\0');
+    return strtol(reinterpret_cast<const char*>(&text[0]), NULL, 10);
+}
+
+void postMenuReturn() {
+    if (g_run_app != NULL && g_fw.post_runnable != NULL) {
+        g_menu_return_posted = true;
+        g_fw.post_runnable(g_run_app, &g_menu_return_runnable, kMenuReturnPollMs);
+    }
+}
+
+/// When CarPlay starts again, its audio source comes back and iDrive opens Media/Radio for it, in
+/// the middle of our settings. Opens the menu again then, but not when the driver left it.
+void menuReturnRun(void*) {
+    try {
+        g_menu_return_posted = false;
+        const HoldMachine::MenuReturn r =
+            g_hold.returnToMenu(carSourceMs(), static_cast<long>(monotonicMillis()));
+        if (r == HoldMachine::kMenuAskAgain) {
+            postMenuReturn();
+        } else if (r == HoldMachine::kMenuReturned) {
+            g_from_media = false;  // not the entry in Media/Radio: do not open CarPlay
+#if CARPLAY_START_ON_OPEN
+            g_own_page_left_ms = monotonicMillis();  // nor start it
+#endif
+        }
+    } catch (...) {
+        appLog("menuReturnRun: caught unexpected exception");
+    }
+}
+
 bool onMenuFocus(void*, const BmwParcelStorage& p) {
     try {
         const bool focused = parcelBool(p);
@@ -2214,6 +2305,11 @@ bool onMenuFocus(void*, const BmwParcelStorage& p) {
 #endif
         g_hold.menuFocus(rhmi::kMenuState, focused, monoSeconds(),
                          static_cast<long>(monotonicMillis()));
+        if (focused) {
+            menuOpenedFromMedia();
+        } else if (!g_menu_return_posted) {
+            postMenuReturn();
+        }
         return true;
     } catch (...) {
         appLog("onMenuFocus: caught unexpected exception");
@@ -2549,6 +2645,11 @@ bool onScreenChanged(void*, const BmwBasicStringU16& value) {
         const int screen = cdsIntField(text, "visibleContext", -1);
         if (screen != g_last_screen) {
             g_last_screen = screen;
+            if (screen == kMediaScreen) {
+                g_from_media = true;
+            } else if (screen < kOurScreensFrom) {
+                g_from_media = false;  // plugin pages, ours included, keep it until our menu opens
+            }
             appLog("CDS hmi.graphicalContext = '%s'", text);
             g_hold.screenChanged(screen);
         }
@@ -2816,8 +2917,6 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActStart, d);
             d.stub = &onStopRow;
             g_fw.add_action_handler(self, rhmi::kActStop, d);
-            d.stub = &onEntryButton;
-            g_fw.add_action_handler(self, rhmi::kActEntry, d);
             d.stub = &onAutostartToggle;
             g_fw.add_action_handler(self, rhmi::kActAutostart, d);
             d.stub = &onUsbCableToggle;
@@ -2832,6 +2931,8 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActDongle, d);
             d.stub = &onSpeakersToggle;
             g_fw.add_action_handler(self, rhmi::kActSpeakers, d);
+            d.stub = &onKombiToggle;
+            g_fw.add_action_handler(self, rhmi::kActKombi, d);
         }
         if (g_fw.add_state_handler != NULL) {
             BmwActionDelegate d;
@@ -2854,6 +2955,7 @@ bool appOnInit(void* self) {
         writeVehicleCodingFiles();
         syncSettingsModels(self);
         makeRunnable(g_spin_runnable, &spinRun);
+        makeRunnable(g_menu_return_runnable, &menuReturnRun);
         makeRunnable(g_sub_runnable, &subscribeRun);
 #ifndef _WIN32
         makeRunnable(g_home_bar_runnable, &homeBarClickRun);
@@ -3039,6 +3141,9 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
             snprintf(g_settings_restart_file_buf, sizeof(g_settings_restart_file_buf),
                      "%s/settings-restart", g_data_dir);
             g_settings_restart_file = g_settings_restart_file_buf;
+            snprintf(g_car_source_file_buf, sizeof(g_car_source_file_buf),
+                     "%s/car-source", g_data_dir);
+            g_car_source_file = g_car_source_file_buf;
             snprintf(g_ddp_needs_reboot_file_buf, sizeof(g_ddp_needs_reboot_file_buf),
                      "%s/ddp-needs-reboot", g_data_dir);
             g_ddp_needs_reboot_file = g_ddp_needs_reboot_file_buf;

@@ -169,6 +169,12 @@ public:
     virtual bool enumerateDevices(const std::string& sysfs_root,
                                   std::vector<UsbDeviceInfo>& out) = 0;
 
+    /// Cheap presence check for the one open device (same bus/dev/VID/PID). Returns false if the
+    /// check itself could not be done. The default falls back to full enumeration.
+    virtual bool isDevicePresent(const std::string& sysfs_root,
+                                 const UsbDeviceInfo& dev,
+                                 bool& present_out);
+
     virtual bool openDevice(const std::string& dev_path,
                             const std::string& sysfs_path,
                             SocketHandle& fd_out,
@@ -255,6 +261,10 @@ public:
 
     virtual bool enumerateDevices(const std::string& sysfs_root,
                                   std::vector<UsbDeviceInfo>& out);
+
+    virtual bool isDevicePresent(const std::string& sysfs_root,
+                                 const UsbDeviceInfo& dev,
+                                 bool& present_out);
 
     virtual bool openDevice(const std::string& dev_path,
                             const std::string& sysfs_path,

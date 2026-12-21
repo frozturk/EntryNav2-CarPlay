@@ -91,7 +91,14 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       route_guidance_(),
       kombi_hud_(config.kombi_config),
       kombi_attached_(false),
+      guidance_log_window_ms_(-1),
+      guidance_log_lines_(0U),
+      guidance_log_skipped_(0U),
+      guidance_seen_(false),
+      guidance_asks_(0U),
+      guidance_next_ask_ms_(-1),
       last_log_trim_ms_(0),
+      last_stall_report_ms_(-1),
       control_(),
       peek_(),
       volume_state_(),
@@ -328,10 +335,10 @@ bool CarPlayDaemon::start() {
             chain += "," + config_.audio_config.media_fallback_devices[i];
         }
         CARPLAY_LOG_INFO("audio", "audio route: audio_output=carplay: main ALSA chain %s, alt %s, "
-                         "telephony %s, vmost_audio_route=%d", chain.c_str(),
+                         "telephony %s, vmost_audio_route=%d, call_gain_db=%u", chain.c_str(),
                          config_.audio_config.alt_device.c_str(),
                          config_.audio_config.telephony_device.c_str(),
-                         config_.vmost_audio_route ? 1 : 0);
+                         config_.vmost_audio_route ? 1 : 0, config_.audio_config.call_gain_db);
     }
     display_width_ = w;
     display_height_ = h;
@@ -1051,6 +1058,37 @@ void CarPlayDaemon::stepAudioSource() {
     }
 }
 
+/// In some sessions the phone answers nothing to the first route guidance subscription, although a
+/// route is active. Until the first guidance message, the subscription is repeated.
+void CarPlayDaemon::stepGuidanceAsk(int64_t now_ms) {
+    static const int64_t kFirstAskMs = 20000;
+    static const int64_t kSecondAskMs = 40000;
+    static const int64_t kLaterAsksMs = 120000;
+    static const unsigned kAsksLogged = 5U;
+    if (!config_.kombi_config.enabled || session_active_since_ms_ < 0) {
+        guidance_seen_ = false;
+        guidance_asks_ = 0U;
+        guidance_next_ask_ms_ = -1;
+        return;
+    }
+    if (guidance_seen_) {
+        return;
+    }
+    if (guidance_next_ask_ms_ < 0) {
+        guidance_next_ask_ms_ = session_active_since_ms_ + kFirstAskMs;
+    }
+    if (now_ms < guidance_next_ask_ms_) {
+        return;
+    }
+    const bool sent = connectivity_.resubscribeRouteGuidance();
+    ++guidance_asks_;
+    guidance_next_ask_ms_ = now_ms + (guidance_asks_ == 1U ? kSecondAskMs : kLaterAsksMs);
+    if (guidance_asks_ <= kAsksLogged) {
+        CARPLAY_LOG_INFO("kombi", "no route guidance from the phone yet: subscription %s (%u)",
+                         sent ? "repeated" : "not repeated, no iAP2 session", guidance_asks_);
+    }
+}
+
 void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
     stepVisibility();
     stepAudioSource();
@@ -1063,21 +1101,63 @@ void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
     } else {
         session_active_since_ms_ = -1;
     }
+    stepGuidanceAsk(now_ms);
     stepDdp(now_ms);
     if (!started_ || stopping_) {
         return;
     }
 #ifndef _WIN32
-    if (now_ms - last_log_trim_ms_ >= 5000 && !config_.data_dir.empty()) {
+    if (now_ms - last_log_trim_ms_ >= 5000 &&
+        (!config_.data_dir.empty() || !config_.ram_log_path.empty())) {
         last_log_trim_ms_ = now_ms;
-        const std::string kept = config_.data_dir + "/carplayd.log";
-        const std::string kept_old = config_.data_dir + "/carplayd.old.log";
-        rotateKeptLogIfNeeded(STDERR_FILENO, kept.c_str(), kept_old.c_str());
+        KeptLogRotateResult rotated = kKeptLogNotKept;
+        if (!config_.data_dir.empty()) {
+            const std::string kept = config_.data_dir + "/carplayd.log";
+            const std::string kept_old = config_.data_dir + "/carplayd.old.log";
+            rotated = rotateKeptLogIfNeeded(STDERR_FILENO, kept.c_str(), kept_old.c_str(),
+                                            static_cast<off_t>(config_.log_max_bytes));
+        }
+        if (rotated == kKeptLogNotKept && !config_.ram_log_path.empty()) {
+            // stderr is the RAM log only if it is the very file at ram_log_path; a pipe, a
+            // terminal or any other file is left alone (rotateKeptLogIfNeeded checks the inode).
+            const std::string& ram = config_.ram_log_path;
+            const std::string ram_old =
+                (ram.size() > 4U && ram.compare(ram.size() - 4U, 4U, ".log") == 0)
+                    ? ram.substr(0, ram.size() - 4U) + ".old.log"
+                    : ram + ".old";
+            rotateKeptLogIfNeeded(STDERR_FILENO, ram.c_str(), ram_old.c_str(),
+                                  static_cast<off_t>(config_.log_max_bytes));
+        }
     }
 #endif
+    reportReactorStall(now_ms);
     if (st != breadcrumb_state_ || now_ms - breadcrumb_ms_ >= 30000) {
-        writeBreadcrumb(st != breadcrumb_state_ ? "state change" : "periodic");
+        const bool changed = (st != breadcrumb_state_);
+        writeBreadcrumb(changed ? "state change" : "periodic", changed);
     }
+}
+
+void CarPlayDaemon::reportReactorStall(int64_t now_ms) {
+    int64_t ns = 0;
+    Reactor::CallbackKind kind = Reactor::kCallbackSocket;
+    if (last_stall_report_ms_ < 0) {
+        last_stall_report_ms_ = now_ms;
+        reactor_.takeLongestCallback(ns, kind);  // start-up work is not steady-state
+        return;
+    }
+    if (now_ms - last_stall_report_ms_ < config_.stall_report_interval_ms) {
+        return;
+    }
+    const int64_t window_s = (now_ms - last_stall_report_ms_ + 500) / 1000;
+    last_stall_report_ms_ = now_ms;
+    if (!reactor_.takeLongestCallback(ns, kind) || ns < 20LL * 1000000LL) {
+        return;
+    }
+    CARPLAY_LOG_INFO("daemon", "reactor: longest callback %lld ms (%s) in the last %lld s",
+                     static_cast<long long>(ns / 1000000LL),
+                     kind == Reactor::kCallbackSocket ? "socket"
+                                                      : (kind == Reactor::kCallbackTimer ? "timer" : "task"),
+                     static_cast<long long>(window_s));
 }
 
 int64_t CarPlayDaemon::ddpStoppedTotalMs() const {
@@ -1173,7 +1253,7 @@ void CarPlayDaemon::onDdpRestartFinished(bool ok,
     writeBreadcrumb("DDPServer restarted");
 }
 
-void CarPlayDaemon::writeBreadcrumb(const char* note) {
+void CarPlayDaemon::writeBreadcrumb(const char* note, bool durable) {
     if (config_.data_dir.empty()) {
         return;
     }
@@ -1208,8 +1288,13 @@ void CarPlayDaemon::writeBreadcrumb(const char* note) {
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) {
         return;
     }
-    writeFileAtomic(config_.data_dir + "/last_run.txt", reinterpret_cast<const uint8_t*>(buf),
-                    static_cast<size_t>(n));
+    const std::string last_run = config_.data_dir + "/last_run.txt";
+    if (durable) {
+        writeFileAtomic(last_run, reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
+    } else {
+        writeFileAtomicNoSync(last_run, reinterpret_cast<const uint8_t*>(buf),
+                              static_cast<size_t>(n));
+    }
 }
 
 bool CarPlayDaemon::ensureVideoStarted() {
@@ -1435,6 +1520,7 @@ void CarPlayDaemon::onIapMessage(const uint8_t* data, size_t len) {
     connectivity_.onAirPlayIapMessage(data, len);
     if (config_.kombi_config.enabled && data != NULL && len > 0U) {
         if (route_guidance_.feedCsmBytes(data, len)) {
+            guidance_seen_ = true;
             const iap2::RouteGuidanceSnapshot& snap = route_guidance_.snapshot();
             CARPLAY_LOG_INFO("kombi",
                              "route guidance (airplay): active=%d dir=%d dist='%s' unit='%s' street='%s'",
@@ -1533,6 +1619,7 @@ void CarPlayDaemon::onVolumeStep(unsigned /*steps*/, uint8_t /*direction*/) {
 void CarPlayDaemon::onVolumeLevel(const VolumeLevel& level) {
     const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
     const bool ready = pill_.ready();
+    audio_sink_.noteCarVolume(level.min == 0U, level.value, level.max);
     const VolumeState::Shown s = volume_state_.level(level, now_ms);
     if (s.show && peek_.volumeLevel(ready) && picture_shown_) {
         pill_.show(s.level.value, s.level.min, s.level.max);
@@ -1567,14 +1654,52 @@ void CarPlayDaemon::onConnectivityError(const std::string& /*reason*/) {
     }
 }
 
+/// What the phone sent, field by field: at most kBurst lines in each kWindowMs. Maneuvers (0x5202)
+/// come only once each and decide the picture, so they may go on to kManeuverBurst.
+void CarPlayDaemon::logGuidanceFrame(const iap2::Frame& frame, bool changed) {
+    static const int64_t kWindowMs = 10000;
+    static const unsigned kBurst = 6U;
+    static const unsigned kManeuverBurst = 24U;
+    const int64_t now_ms = monotonicMillis();
+    if (guidance_log_window_ms_ < 0 || now_ms - guidance_log_window_ms_ >= kWindowMs) {
+        if (guidance_log_skipped_ > 0U) {
+            CARPLAY_LOG_INFO("kombi", "iap2 guidance: %u more messages not logged",
+                             guidance_log_skipped_);
+        }
+        guidance_log_window_ms_ = now_ms;
+        guidance_log_lines_ = 0U;
+        guidance_log_skipped_ = 0U;
+    }
+    const bool maneuver = frame.message_id == iap2::msg::kRouteGuidanceManeuverUpdate;
+    if (guidance_log_lines_ >= (maneuver ? kManeuverBurst : kBurst)) {
+        ++guidance_log_skipped_;
+        return;
+    }
+    ++guidance_log_lines_;
+    CARPLAY_LOG_INFO("kombi", "iap2 guidance: %s -> maneuver %u%s, %s",
+                     iap2::RouteGuidanceTracker::describeFrame(frame).c_str(),
+                     static_cast<unsigned>(route_guidance_.snapshot().active_maneuver_index),
+                     route_guidance_.snapshot().maneuver_known ? "" : " (no data)",
+                     changed ? "changed" : "no change");
+}
+
 void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
     if (!config_.kombi_config.enabled) {
         return;
     }
-    if (frame.message_id == iap2::msg::kRouteGuidanceUpdate ||
-        frame.message_id == iap2::msg::kRouteGuidanceManeuverUpdate ||
-        frame.message_id == iap2::msg::kStopRouteGuidanceUpdates) {
-        if (route_guidance_.feedFrame(frame)) {
+    const bool guidance = frame.message_id == iap2::msg::kRouteGuidanceUpdate ||
+                          frame.message_id == iap2::msg::kRouteGuidanceManeuverUpdate ||
+                          frame.message_id == iap2::msg::kStopRouteGuidanceUpdates;
+    kombi_hud_.noteIap2Message(guidance);
+    if (guidance) {
+        if (!guidance_seen_) {
+            guidance_seen_ = true;
+            CARPLAY_LOG_INFO("kombi", "first route guidance message, after %u repeated subscriptions",
+                             guidance_asks_);
+        }
+        const bool changed = route_guidance_.feedFrame(frame);
+        logGuidanceFrame(frame, changed);
+        if (changed) {
             const iap2::RouteGuidanceSnapshot& snap = route_guidance_.snapshot();
             CARPLAY_LOG_INFO("kombi",
                              "route guidance (iap2 0x%04x): active=%d dir=%d dist='%s' unit='%s' street='%s'",

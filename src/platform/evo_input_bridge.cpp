@@ -29,6 +29,8 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
       media_skip_enabled_(false),
       mfl_skip_dir_(0),
       mfl_skip_down_ms_(0U),
+      mfl_rotary_press_down_(false),
+      mfl_rotary_press_down_ms_(0U),
       now_ms_(&EvoInputBridge::monoMs),
       touch_reports_sent_(0U),
       knob_reports_sent_(0U),
@@ -53,6 +55,8 @@ void EvoInputBridge::attach(EvoKnob* knob, EvoTouch* touch) {
         knob_->setMflTelephoneCallback(&EvoInputBridge::mflTelThunk, this);
         knob_->setMflPttCallback(&EvoInputBridge::mflPttThunk, this);
         knob_->setMflSkipCallback(&EvoInputBridge::mflSkipThunk, this);
+        knob_->setMflRotaryStepsCallback(&EvoInputBridge::mflRotaryStepsThunk, this);
+        knob_->setMflRotaryPressCallback(&EvoInputBridge::mflRotaryPressThunk, this);
         knob_->setHardKeyCallback(&EvoInputBridge::hardKeyThunk, this);
         knob_->setVolumeCallback(&EvoInputBridge::volStepThunk, this);
         knob_->setVolumeLevelCallback(&EvoInputBridge::volLevelThunk, this);
@@ -75,6 +79,8 @@ void EvoInputBridge::detach() {
         knob_->setMflTelephoneCallback(NULL, NULL);
         knob_->setMflPttCallback(NULL, NULL);
         knob_->setMflSkipCallback(NULL, NULL);
+        knob_->setMflRotaryStepsCallback(NULL, NULL);
+        knob_->setMflRotaryPressCallback(NULL, NULL);
         knob_->setHardKeyCallback(NULL, NULL);
         knob_->setVolumeCallback(NULL, NULL);
         knob_->setVolumeLevelCallback(NULL, NULL);
@@ -130,6 +136,7 @@ void EvoInputBridge::setMediaSkipEnabled(bool enabled) {
     media_skip_enabled_ = enabled;
     if (!enabled) {
         mfl_skip_dir_ = 0;
+        mfl_rotary_press_down_ = false;
     }
 }
 
@@ -215,6 +222,12 @@ void EvoInputBridge::drainQueue() {
             case QueuedItem::kMflSkip:
                 handleMflSkip(it.skip_dir);
                 break;
+            case QueuedItem::kMflRotarySteps:
+                handleMflRotarySteps(it.vol_steps, it.vol_dir);
+                break;
+            case QueuedItem::kMflRotaryPress:
+                handleMflRotaryPress(it.pressed);
+                break;
             case QueuedItem::kHardKey:
                 handleHardKey(it.key, it.pressed, it.name);
                 break;
@@ -269,6 +282,21 @@ bool EvoInputBridge::submitMflSkip(int direction) {
     QueuedItem it;
     it.type = QueuedItem::kMflSkip;
     it.skip_dir = direction;
+    return enqueue(it);
+}
+
+bool EvoInputBridge::submitMflRotarySteps(unsigned steps, uint8_t direction) {
+    QueuedItem it;
+    it.type = QueuedItem::kMflRotarySteps;
+    it.vol_steps = steps;
+    it.vol_dir = direction;
+    return enqueue(it);
+}
+
+bool EvoInputBridge::submitMflRotaryPress(bool pressed) {
+    QueuedItem it;
+    it.type = QueuedItem::kMflRotaryPress;
+    it.pressed = pressed;
     return enqueue(it);
 }
 
@@ -440,6 +468,7 @@ void EvoInputBridge::handleMflPtt(bool pressed) {
 }
 
 const uint32_t EvoInputBridge::kSkipLongPressMs;
+const unsigned EvoInputBridge::kMaxMflRotarySteps;
 
 void EvoInputBridge::handleMflSkip(int direction) {
     if (!media_skip_enabled_ || config_.phone_to_idrive) {
@@ -463,6 +492,48 @@ void EvoInputBridge::handleMflSkip(int direction) {
             if (server_.sendHidReports(hid::kUidMedia, seq)) {
                 media_reports_sent_ += seq.size();
             }
+        }
+    }
+}
+
+void EvoInputBridge::handleMflRotarySteps(unsigned steps, uint8_t direction) {
+    if (!media_skip_enabled_ || config_.phone_to_idrive) {
+        return;
+    }
+    if (steps == 0U || (direction != 1U && direction != 2U)) {
+        return;
+    }
+    const hid::MediaIndex key = (direction == 1U) ? hid::MEDIA_PREVIOUS : hid::MEDIA_NEXT;
+    const unsigned clamped = steps > kMaxMflRotarySteps ? kMaxMflRotarySteps : steps;
+    for (unsigned i = 0U; i < clamped; ++i) {
+        const hid::ReportSequence seq = hid::mediaPressReports(key);
+        if (server_.sendHidReports(hid::kUidMedia, seq)) {
+            media_reports_sent_ += seq.size();
+        }
+    }
+}
+
+void EvoInputBridge::handleMflRotaryPress(bool pressed) {
+    if (!media_skip_enabled_ || config_.phone_to_idrive) {
+        mfl_rotary_press_down_ = false;
+        return;
+    }
+    if (pressed) {
+        if (!mfl_rotary_press_down_) {
+            mfl_rotary_press_down_ = true;
+            mfl_rotary_press_down_ms_ = now_ms_();
+        }
+        return;
+    }
+    if (!mfl_rotary_press_down_) {
+        return;
+    }
+    mfl_rotary_press_down_ = false;
+    const uint64_t held = now_ms_() - mfl_rotary_press_down_ms_;
+    if (held < kSkipLongPressMs) {
+        const hid::ReportSequence seq = hid::mediaPressReports(hid::MEDIA_PLAY_PAUSE);
+        if (server_.sendHidReports(hid::kUidMedia, seq)) {
+            media_reports_sent_ += seq.size();
         }
     }
 }
@@ -491,6 +562,14 @@ void EvoInputBridge::mflPttThunk(bool pressed, void* user) {
 
 void EvoInputBridge::mflSkipThunk(int direction, void* user) {
     static_cast<EvoInputBridge*>(user)->submitMflSkip(direction);
+}
+
+void EvoInputBridge::mflRotaryStepsThunk(unsigned steps, uint8_t direction, void* user) {
+    static_cast<EvoInputBridge*>(user)->submitMflRotarySteps(steps, direction);
+}
+
+void EvoInputBridge::mflRotaryPressThunk(bool pressed, void* user) {
+    static_cast<EvoInputBridge*>(user)->submitMflRotaryPress(pressed);
 }
 
 void EvoInputBridge::hardKeyThunk(CcsKey key, bool pressed, const char* name, void* user) {

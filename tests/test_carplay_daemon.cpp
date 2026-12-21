@@ -1112,6 +1112,42 @@ TEST_CASE(evoSplashIntegrityAndRender) {
     CHECK(!plat::EvoSplash::staysUp(true, true, 0U, 0U));
 }
 
+TEST_CASE(evoSplashRedrawsOnlyTheTitleAtAFixedPace) {
+    // A breathing frame drawn over an older one is the same picture as a whole new frame.
+    const uint32_t sizes[3][2] = {{800U, 480U}, {1280U, 480U}, {320U, 240U}};
+    for (size_t s = 0U; s < 3U; ++s) {
+        const uint32_t w = sizes[s][0];
+        const uint32_t h = sizes[s][1];
+        std::vector<uint32_t> cached(w * h, 0x12345678U);
+        std::vector<uint32_t> whole(w * h, 0U);
+        plat::EvoSplash::renderFrame(&cached[0], w, h, 256U, 256U);
+        const uint32_t levels[4] = {106U, 200U, 0U, 256U};
+        for (size_t i = 0U; i < 4U; ++i) {
+            plat::EvoSplash::repaintTitle(&cached[0], w, h, levels[i]);
+            plat::EvoSplash::renderFrame(&whole[0], w, h, levels[i], 256U);
+            CHECK(cached == whole);
+        }
+        const plat::EvoSplash::Area area = plat::EvoSplash::titleArea(w, h);
+        CHECK(area.w > 0U && area.h > 0U);
+        CHECK(area.x + area.w <= w && area.y + area.h <= h);
+        CHECK(s == 2U || area.w * area.h < w * h / 8U);
+    }
+
+    // The next frame keeps the clock's pace; frames missed while busy are left out.
+    CHECK_EQ(1040ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1000U)));
+    CHECK_EQ(1040ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1015U)));
+    CHECK_EQ(1540ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1500U)));
+    CHECK_EQ(1540ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(0U, 1500U)));
+
+    // Never a buffer the compositor still reads.
+    CHECK_EQ(0, plat::EvoSplash::freeBuffer(false, false, 0));
+    CHECK_EQ(1, plat::EvoSplash::freeBuffer(false, false, 1));
+    CHECK_EQ(1, plat::EvoSplash::freeBuffer(true, false, 0));
+    CHECK_EQ(0, plat::EvoSplash::freeBuffer(false, true, 1));
+    CHECK_EQ(-1, plat::EvoSplash::freeBuffer(true, true, 0));
+    CHECK_EQ(-1, plat::EvoSplash::freeBuffer(true, true, 1));
+}
+
 // =================================================================================================
 // 5. HMI Plugin Shared Library (libEntryCarPlay.so) ABI, Guards & Mock Framework Lifecycle
 // =================================================================================================

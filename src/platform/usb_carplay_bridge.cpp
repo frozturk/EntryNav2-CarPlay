@@ -1053,8 +1053,20 @@ void UsbCarPlayBridge::pumpNcmOut() {
                                     ? build_opts.max_datagrams
                                     : ncm_tx_frames_.size();
         batch_input.reserve(max_take);
+        // Only collect enough frames to fill one NTB: each packed datagram occupies at least its own
+        // size, so once the collected bytes exceed the NTB limit the packer must stop inside this
+        // batch and the result equals packing from the full queue.
+        const size_t ntb_limit = (build_opts.max_ntb_size == 0U ||
+                                  build_opts.max_ntb_size > ncm::kMaxNtb16BlockSize)
+                                     ? ncm::kMaxNtb16BlockSize
+                                     : build_opts.max_ntb_size;
+        size_t collected_bytes = 0;
         for (size_t i = 0; i < max_take; ++i) {
             batch_input.push_back(ncm_tx_frames_[i]);
+            collected_bytes += ncm_tx_frames_[i].size();
+            if (collected_bytes > ntb_limit) {
+                break;
+            }
         }
 
         std::vector<uint8_t> ntb_bytes;

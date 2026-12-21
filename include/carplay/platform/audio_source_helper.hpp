@@ -54,7 +54,9 @@ struct AudioRouteEvent {
 };
 
 /// Serves `fd` (SOCK_SEQPACKET) until it closes. `api` NULL = the real libvmostclient.
-int audioSourceHelperLoop(int fd, const VmostApi* api = NULL);
+/// `car_source_file` (NULL = none) gets the time whenever the car connects CarPlay's music. iDrive
+/// then opens Media/Radio, and it does so by itself when the source comes back after a restart.
+int audioSourceHelperLoop(int fd, const VmostApi* api = NULL, const char* car_source_file = NULL);
 /// `carplayd --audio-source FD`.
 int audioSourceHelperMain(const char* fd_text);
 

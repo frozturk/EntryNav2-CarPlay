@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -120,7 +121,7 @@ struct EvoVideoConfig {
     float fps;
     unsigned pool_count;
     uint32_t pool_buf_size;
-    int acquire_timeout_ms;
+    int acquire_timeout_ms;  // how often the submit thread re-checks a decoder with no free buffer
     std::string title;
     std::string xsv_lib_path;
     std::string drm_lib_path;
@@ -165,8 +166,22 @@ struct EvoVideoConfig {
     }
 };
 
+// Threads: posting and all control methods belong to one caller thread (the daemon's reactor).
+// A submit thread owns pacing, the wait for a free dma-buf, the copy and
+// xsv_decode_video_frame(); an event thread reads libxsvideo events. Neither calls back out, and
+// mu_ is never held across a libxsvideo, LayerManager or join call.
 class EvoVideo {
 public:
+    /// Bounds of the frame queue: about 1 s at 60 fps, so a Wi-Fi burst does not overflow it.
+    static const size_t kMaxQueuedFrames = 64U;
+    static const size_t kMaxQueuedBytes = 4U << 20;
+    /// Frames are paced only while at most this many are queued.
+    static const size_t kPacedQueueFrames = 2U;
+    /// After an overflow, frames are discarded for at most this long while waiting for an IDR.
+    static const uint32_t kIdrWaitMs = 500U;
+    /// A loss no IDR has repaired yet is reported again this often (the daemon limits requests).
+    static const uint32_t kLossRepeatMs = 1000U;
+
     EvoVideo();
     ~EvoVideo();
 
@@ -198,12 +213,14 @@ public:
 
     /// Caches SPS/PPS Annex-B bytes and marks them to be prepended to the next IDR frame.
     void postCodecConfig(const uint8_t* data, size_t len);
-    /// Submits one Annex-B H.264 access unit via a free dma-buf and reports detailed fate.
+    /// Queues one Annex-B H.264 access unit for the submit thread; never waits for pacing or a
+    /// buffer. kFrameDecoding means accepted. What happens later on the submit thread is returned
+    /// by the next call: kFrameStalled once per stall, kFrameLost for a frame lost since.
     VideoFrameFate postVideoFrameDetailed(const uint8_t* data, size_t len, uint64_t pts = 0);
-    /// Submits one Annex-B H.264 access unit via a free dma-buf.
+    /// Queues one Annex-B H.264 access unit; true if postVideoFrameDetailed() is kFrameDecoding.
     bool postVideoFrame(const uint8_t* data, size_t len, uint64_t pts = 0);
 
-    /// Scans an Annex-B bitstream for an H.264 IDR slice (NAL unit type 5).
+    /// True if the first picture slice (NAL unit type 1 to 5) of an Annex-B access unit is an IDR.
     static bool isIdr(const uint8_t* data, size_t len);
 
     uint64_t framesReceived() const;
@@ -246,6 +263,30 @@ private:
     bool isRunning() const;
     bool reconfigureStream(uint32_t new_width, uint32_t new_height);
 
+    struct QueuedFrame {
+        std::vector<uint8_t> data;
+        std::vector<uint8_t> next_cfg;  // SPS/PPS that arrived after this frame
+        bool idr;
+        uint32_t queued_ms;
+        QueuedFrame() : idr(false), queued_ms(0U) {}
+    };
+
+    void resetQueueStateLocked();
+    void popFrontLocked(std::vector<uint8_t>* data);
+    size_t clearQueueLocked();
+#ifndef _WIN32
+    static void submitStub(void* self);
+    void submitLoop();
+    void submitFrontLocked(int bi);
+    void waitMsLocked(uint32_t ms);
+    uint32_t paceWaitLocked(uint32_t now_ms) const;
+    void noteStarvedLocked(uint32_t now_ms);
+    void noteLossLocked();
+    bool fitsLocked(size_t len) const;
+    bool makeRoomLocked(size_t len, bool idr, uint32_t now_ms);
+    VideoFrameFate enqueueLocked(const uint8_t* data, size_t len, bool idr, uint32_t now_ms);
+#endif
+
     EvoVideoConfig cfg_;
     EvoIlm ilm_;
     DmaBufPool pool_;
@@ -256,6 +297,7 @@ private:
     xsv_handle h_;
 
     Thread ev_thread_;
+    Thread submit_thread_;
 
 #ifdef _WIN32
     mutable Mutex mu_;
@@ -281,6 +323,20 @@ private:
     uint64_t frames_at_start_;
     DecoderStall stall_;
     WirelessFramePacer pacer_;
+
+    std::deque<QueuedFrame> queue_;
+    size_t queued_bytes_;
+    bool submitting_;        // the submit thread is using a buffer and h_ without holding mu_
+    bool stall_pending_;     // for the next post: the decoder stalled
+    bool lost_pending_;      // for the next post: an accepted frame was lost
+    bool chain_broken_;      // frames were lost and no IDR has been queued since
+    bool waiting_idr_;       // after an overflow: discard frames until an IDR or kIdrWaitMs
+    uint32_t idr_wait_since_ms_;
+    uint32_t loss_reported_ms_;
+
+    bool show_uncertain_;    // a failed SHOW may still have taken effect; hiding must be sent
+    uint32_t show_backoff_ms_;
+    int64_t next_show_ms_;
 };
 
 /// MediaSink adapter forwarding CarPlay main screen callbacks (default type 110) to EvoVideo.

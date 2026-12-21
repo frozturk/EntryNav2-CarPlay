@@ -10,12 +10,16 @@
 
 #include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/log.hpp"
+#include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/thread.hpp"
 
 namespace carplay {
 namespace platform {
 
 namespace {
+
+// Commands run on the caller's thread (the daemon's reactor), so slow ones are worth knowing.
+static const int64_t kSlowCommandMs = 250;
 
 // Serializes read-modify-write sequences on a layer's render order across threads (video + overlay).
 Mutex& orderMutex() {
@@ -152,7 +156,13 @@ bool EvoIlm::exec(const std::vector<std::string>& args, std::string* out) {
 
     std::string captured;
     CommandReport report;
+    const int64_t begin_ms = monotonicMillis();
     bool ok = runCommand(ctl_, args, captured, 2000, &report);
+    const int64_t took_ms = monotonicMillis() - begin_ms;
+    if (took_ms > kSlowCommandMs) {
+        CARPLAY_LOG_WARN("ilm", "slow command: %lld ms: %s", static_cast<long long>(took_ms),
+                         shown.c_str());
+    }
 
     const std::string status_prefix = "LayerManagerService returned: ";
     const size_t status_pos = captured.find(status_prefix);

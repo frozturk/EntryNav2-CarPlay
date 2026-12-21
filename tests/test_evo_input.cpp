@@ -1252,12 +1252,12 @@ TEST_CASE(testEvoKnobWorkerThreadWithFakeVmost) {
     cfg.api_override = makeFakeVmostApi();
     REQUIRE(knob.start(cfg, &KnobRecord::onCcs, &rec));
 
-    // Wait until filter-opening Gets complete (3 CCS35up + 2 E5.01 + 2 vol + 1 audio btn + 3 MFL + 1 AudioMaster = 12)
+    // Wait until filter-opening Gets complete (3 CCS35up + 2 E5.01 + 2 vol + 1 audio btn + 5 MFL + 1 AudioMaster = 14)
     const int64_t deadline = plat::monotonicMillis() + 2000;
     while (plat::monotonicMillis() < deadline) {
         {
             plat::LockGuard lock(fake.mutex);
-            if (fake.sent_gets.size() >= 12U) {
+            if (fake.sent_gets.size() >= 14U) {
                 break;
             }
         }
@@ -1265,7 +1265,7 @@ TEST_CASE(testEvoKnobWorkerThreadWithFakeVmost) {
     }
     {
         plat::LockGuard lock(fake.mutex);
-        CHECK_EQ(12U, fake.sent_gets.size());
+        CHECK_EQ(14U, fake.sent_gets.size());
         CHECK_EQ(6U, fake.registered.size());
         bool saw_ptt_get = false;
         bool saw_audio_btn_get = false;
@@ -3219,6 +3219,274 @@ TEST_CASE(evoKnobMapStaysAndComReleaseDuringCallAndTouchReleaseOnHide) {
     plat::buildTouchFrame(frame_down, &c, 1, 3U, 30U);
     touch.feedUdpPayload(frame_down, sizeof(frame_down), 0x7F000001U, 40000U, 140U);
     CHECK_EQ(static_cast<size_t>(2U), tr.events.size());
+}
+
+TEST_CASE(evoKnobDecodeMflRotaryStepsAndPress) {
+    unsigned steps = 99U;
+    uint8_t dir = 99U;
+
+    // 0x7E -> 1 step up (direction 1 = previous)
+    const uint8_t up1[1] = {0x7EU};
+    CHECK_EQ(1, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryStepsFkt, plat::kMostOpStatus, up1, 1U),
+                    &steps, &dir));
+    CHECK_EQ(1U, steps);
+    CHECK_EQ(1U, static_cast<unsigned>(dir));
+
+    // 0x7C -> 3 steps up (direction 1 = previous)
+    const uint8_t up3[1] = {0x7CU};
+    CHECK_EQ(1, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryStepsFkt, plat::kMostOpStatus, up3, 1U),
+                    &steps, &dir));
+    CHECK_EQ(3U, steps);
+    CHECK_EQ(1U, static_cast<unsigned>(dir));
+
+    // 0x80 -> 1 step down (direction 2 = next)
+    const uint8_t dn1[1] = {0x80U};
+    CHECK_EQ(1, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryStepsFkt, plat::kMostOpStatus, dn1, 1U),
+                    &steps, &dir));
+    CHECK_EQ(1U, steps);
+    CHECK_EQ(2U, static_cast<unsigned>(dir));
+
+    // 0x82 -> 3 steps down (direction 2 = next)
+    const uint8_t dn3[1] = {0x82U};
+    CHECK_EQ(1, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryStepsFkt, plat::kMostOpStatus, dn3, 1U),
+                    &steps, &dir));
+    CHECK_EQ(3U, steps);
+    CHECK_EQ(2U, static_cast<unsigned>(dir));
+
+    // 0x7F (neutral) and 0xFF (no-info) must be ignored.
+    const uint8_t neutral[1] = {0x7FU};
+    const uint8_t noinfo[1] = {0xFFU};
+    CHECK_EQ(0, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryStepsFkt, plat::kMostOpStatus, neutral, 1U),
+                    &steps, &dir));
+    CHECK_EQ(0, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryStepsFkt, plat::kMostOpStatus, noinfo, 1U),
+                    &steps, &dir));
+
+    // Wrong fblock/inst/fkt/op/len must be ignored.
+    CHECK_EQ(0, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeCsInstance,
+                            plat::kMflRotaryStepsFkt, plat::kMostOpStatus, dn1, 1U),
+                    &steps, &dir));
+    CHECK_EQ(0, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryStepsFkt, 0x01U, dn1, 1U),
+                    &steps, &dir));
+    CHECK_EQ(0, plat::decodeMflRotarySteps(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryStepsFkt, plat::kMostOpStatus, dn1, 0U),
+                    &steps, &dir));
+
+    // CRotaryPress (0xC31): 1=pressed, 0=released, 3=no-info -> -1
+    const uint8_t press1[1] = {1U};
+    const uint8_t press0[1] = {0U};
+    const uint8_t press3[1] = {3U};
+    CHECK_EQ(1, plat::decodeMflRotaryPress(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryPressFkt, plat::kMostOpStatus, press1, 1U)));
+    CHECK_EQ(0, plat::decodeMflRotaryPress(
+                    msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                            plat::kMflRotaryPressFkt, plat::kMostOpStatus, press0, 1U)));
+    CHECK_EQ(-1, plat::decodeMflRotaryPress(
+                     msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                             plat::kMflRotaryPressFkt, plat::kMostOpStatus, press3, 1U)));
+}
+
+TEST_CASE(evoKnobAndBridgeMflRotaryStepsTrackChange) {
+    struct RotaryRec {
+        std::vector<unsigned> steps;
+        std::vector<uint8_t> dirs;
+        static void onSteps(unsigned s, uint8_t d, void* user) {
+            RotaryRec* r = static_cast<RotaryRec*>(user);
+            r->steps.push_back(s);
+            r->dirs.push_back(d);
+        }
+    } rrec;
+
+    plat::EvoKnob knob_obs;
+    knob_obs.attachForTest(plat::kInputObserve, NULL, NULL);
+    knob_obs.setMflRotaryStepsCallback(&RotaryRec::onSteps, &rrec);
+    const uint8_t dn1[1] = {0x80U};
+    knob_obs.onMessage(msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                               plat::kMflRotaryStepsFkt, plat::kMostOpStatus, dn1, 1U));
+    CHECK_EQ(static_cast<size_t>(0U), rrec.steps.size());
+
+    // In kInputForward, callback fires even when owned_ == false (audio-route skip works off-screen).
+    plat::EvoKnob knob_fwd;
+    knob_fwd.attachForTest(plat::kInputForward, NULL, NULL);
+    knob_fwd.setOwned(false);
+    knob_fwd.setMflRotaryStepsCallback(&RotaryRec::onSteps, &rrec);
+    const uint8_t up2[1] = {0x7DU};
+    knob_fwd.onMessage(msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                               plat::kMflRotaryStepsFkt, plat::kMostOpStatus, up2, 1U));
+    knob_fwd.onMessage(msgView(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                               plat::kMflRotaryStepsFkt, plat::kMostOpStatus, dn1, 1U));
+    REQUIRE(rrec.steps.size() == 2U);
+    CHECK_EQ(2U, rrec.steps[0]);
+    CHECK_EQ(1U, static_cast<unsigned>(rrec.dirs[0]));
+    CHECK_EQ(1U, rrec.steps[1]);
+    CHECK_EQ(2U, static_cast<unsigned>(rrec.dirs[1]));
+    knob_fwd.setMflRotaryStepsCallback(NULL, NULL);
+
+    // End-to-end through EvoKnob + FakeVmostState -> EvoInputBridge -> SessionServer HID kUidMedia.
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+
+    plat::Reactor reactor;
+    REQUIRE(reactor.init());
+
+    DetRng rng("evo-mfl-rotary");
+    pairing::Identity identity;
+    REQUIRE(pairing::generateIdentity(rng, identity));
+
+    pairing::InMemoryPairingStore store;
+    LoopbackPhone phone(reactor, "phone-mfl-rotary-ltsk", "11223344-5566-4777-8888-99AABBCCDDEE");
+    phone.acc_id = identity.pairing_id;
+    phone.acc_ltpk.assign(identity.keys.public_key, identity.keys.public_key + 32);
+    REQUIRE(store.save(phone.id, phone.ltsk.public_key));
+
+    session::SessionListener sess_listener;
+    session::MediaHandler media_handler;
+    const info::AirPlayConfig cfg = info::bmwEntryNav2_800x480(true);
+    plat::SessionServerConfig srv_cfg;
+    srv_cfg.control_port = 0;
+    srv_cfg.ntp_request_interval_ms = 0;
+    plat::SessionServer server(reactor, cfg, identity, store, rng, sess_listener, media_handler,
+                               NULL, srv_cfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0)));
+
+    REQUIRE(phone.connectControl(plat::Address::ipv4Loopback(server.controlPort())));
+    REQUIRE(phone.pairVerify());
+
+    plat::UdpSocket phone_timing;
+    REQUIRE(phone_timing.open(plat::Address::ipv4Loopback(0)));
+    int64_t srv_event_port = 0;
+    REQUIRE(phone.setupSession(phone_timing.port(), srv_event_port));
+    REQUIRE(phone.connectEvent(plat::Address::ipv4Loopback(static_cast<uint16_t>(srv_event_port))));
+    REQUIRE(server.hasEventConnection());
+
+    plat::EvoInputBridgeConfig br_cfg;
+    plat::EvoInputBridge bridge(reactor, server, br_cfg);
+    plat::EvoKnob knob;
+    bridge.attach(&knob, NULL);
+
+    plat::EvoKnobConfig kcfg;
+    kcfg.mode = plat::kInputForward;
+    kcfg.query_older_immediately = true;
+    kcfg.use_api_override = true;
+    kcfg.api_override = makeFakeVmostApi();
+    REQUIRE(knob.start(kcfg, NULL, NULL));
+
+    // Wait for EvoKnob init Gets and verify 0x15.02.C30 and 0x15.02.C31 filter-opening Gets were sent.
+    bool saw_get_c30 = false;
+    bool saw_get_c31 = false;
+    const int64_t knob_dl = plat::monotonicMillis() + 2000;
+    while (plat::monotonicMillis() < knob_dl) {
+        {
+            plat::LockGuard lock(fake.mutex);
+            for (size_t i = 0; i < fake.sent_gets.size(); ++i) {
+                if (fake.sent_gets[i].fblock == plat::kVolumeFblock &&
+                    fake.sent_gets[i].inst == plat::kVolumeMflInstance) {
+                    if (fake.sent_gets[i].fkt == plat::kMflRotaryStepsFkt) saw_get_c30 = true;
+                    if (fake.sent_gets[i].fkt == plat::kMflRotaryPressFkt) saw_get_c31 = true;
+                }
+            }
+            if (saw_get_c30 && saw_get_c31) break;
+        }
+        sleepMs(5);
+    }
+    CHECK(saw_get_c30);
+    CHECK(saw_get_c31);
+
+    // Disabled when media_skip_enabled_ == false.
+    bridge.handleMflRotarySteps(1U, 2U);
+    CHECK_EQ(0ULL, bridge.mediaReportsSent());
+
+    // Enabled when media_skip_enabled_ == true even if owned_ == false.
+    bridge.setMediaSkipEnabled(true);
+    bridge.setOwned(false);
+    REQUIRE(fake.inject(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                        plat::kMflRotaryStepsFkt, plat::kMostOpStatus, dn1, 1U));
+
+    std::vector<bplist::Value> cmds;
+    REQUIRE(phone.readEventCommands(2U, cmds, 2000));
+    REQUIRE(cmds.size() == 2U);
+    CHECK_EQ(2ULL, bridge.mediaReportsSent());
+    const bplist::Value* rep_next = cmds[0].find("hidReport");
+    REQUIRE(rep_next != NULL && rep_next->isData());
+    CHECK(rep_next->asData() == hid::mediaReport(hid::MEDIA_NEXT));
+    const bplist::Value* rep_rel = cmds[1].find("hidReport");
+    REQUIRE(rep_rel != NULL && rep_rel->isData());
+    CHECK(rep_rel->asData() == hid::mediaReport(hid::MEDIA_NONE));
+
+    // Scroll up 2 steps -> 2x MEDIA_PREVIOUS (4 HID reports).
+    REQUIRE(fake.inject(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                        plat::kMflRotaryStepsFkt, plat::kMostOpStatus, up2, 1U));
+    std::vector<bplist::Value> cmds_prev;
+    REQUIRE(phone.readEventCommands(4U, cmds_prev, 2000));
+    CHECK_EQ(6ULL, bridge.mediaReportsSent());
+    const bplist::Value* rep_prev = cmds_prev[0].find("hidReport");
+    REQUIRE(rep_prev != NULL && rep_prev->isData());
+    CHECK(rep_prev->asData() == hid::mediaReport(hid::MEDIA_PREVIOUS));
+
+    // Suppressed during active iDrive phone call (phone_to_idrive == true).
+    bridge.setPhoneToIdrive(true);
+    REQUIRE(fake.inject(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                        plat::kMflRotaryStepsFkt, plat::kMostOpStatus, dn1, 1U));
+    reactor.runOnce(50);
+    reactor.runOnce(50);
+    CHECK_EQ(6ULL, bridge.mediaReportsSent());
+
+    // Clamped to kMaxMflRotarySteps.
+    bridge.setPhoneToIdrive(false);
+    bridge.handleMflRotarySteps(50U, 2U);
+    const uint64_t after_clamp = 6ULL + 2ULL * plat::EvoInputBridge::kMaxMflRotarySteps;
+    CHECK_EQ(after_clamp, bridge.mediaReportsSent());
+    std::vector<bplist::Value> cmds_clamped;
+    REQUIRE(phone.readEventCommands(2U * plat::EvoInputBridge::kMaxMflRotarySteps, cmds_clamped, 2000));
+
+    // Short press on thumbwheel (0xC31: 1 then 0) -> MEDIA_PLAY_PAUSE (2 HID reports).
+    const uint8_t press_dn[1] = {1U};
+    const uint8_t press_up[1] = {0U};
+    REQUIRE(fake.inject(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                        plat::kMflRotaryPressFkt, plat::kMostOpStatus, press_dn, 1U));
+    REQUIRE(fake.inject(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                        plat::kMflRotaryPressFkt, plat::kMostOpStatus, press_up, 1U));
+    std::vector<bplist::Value> cmds_pp;
+    REQUIRE(phone.readEventCommands(2U, cmds_pp, 2000));
+    CHECK_EQ(after_clamp + 2ULL, bridge.mediaReportsSent());
+    const bplist::Value* rep_pp = cmds_pp[0].find("hidReport");
+    REQUIRE(rep_pp != NULL && rep_pp->isData());
+    CHECK(rep_pp->asData() == hid::mediaReport(hid::MEDIA_PLAY_PAUSE));
+    const bplist::Value* rep_pp_rel = cmds_pp[1].find("hidReport");
+    REQUIRE(rep_pp_rel != NULL && rep_pp_rel->isData());
+    CHECK(rep_pp_rel->asData() == hid::mediaReport(hid::MEDIA_NONE));
+
+    // Suppressed during active iDrive phone call (phone_to_idrive == true).
+    bridge.setPhoneToIdrive(true);
+    REQUIRE(fake.inject(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                        plat::kMflRotaryPressFkt, plat::kMostOpStatus, press_dn, 1U));
+    REQUIRE(fake.inject(plat::kVolumeFblock, plat::kVolumeMflInstance,
+                        plat::kMflRotaryPressFkt, plat::kMostOpStatus, press_up, 1U));
+    reactor.runOnce(50);
+    reactor.runOnce(50);
+    CHECK_EQ(after_clamp + 2ULL, bridge.mediaReportsSent());
+
+    knob.stop();
+    bridge.detach();
+    server.stop();
+    g_fake_vmost = NULL;
 }
 
 int main() {

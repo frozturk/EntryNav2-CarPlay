@@ -6,6 +6,7 @@
 // GPL-3.0, Copyright (c) DiPlay contributors.
 
 #include "carplay/iap2_wire.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <sstream>
 
@@ -18,25 +19,6 @@ void setError(std::string* err, const std::string& msg) {
     if (err != NULL) {
         *err = msg;
     }
-}
-
-uint16_t readU16Be(const uint8_t* p) {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
-}
-
-uint32_t readU32Be(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) |
-           static_cast<uint32_t>(p[3]);
-}
-
-uint64_t readU64Be(const uint8_t* p) {
-    uint64_t v = 0;
-    for (size_t i = 0; i < 8; ++i) {
-        v = (v << 8) | static_cast<uint64_t>(p[i]);
-    }
-    return v;
 }
 
 void writeU16Be(std::vector<uint8_t>& out, uint16_t v) {
@@ -752,6 +734,14 @@ bool buildStartRouteGuidanceUpdates(uint16_t component_id,
     return Frame::build(msg::kStartRouteGuidanceUpdates, root, frame_out, error_out);
 }
 
+bool buildStopRouteGuidanceUpdates(uint16_t component_id,
+                                   Frame& frame_out,
+                                   std::string* error_out) {
+    ParameterList root;
+    root.addU16(0, component_id);
+    return Frame::build(msg::kStopRouteGuidanceUpdates, root, frame_out, error_out);
+}
+
 bool buildStartPowerUpdates(Frame& frame_out, std::string* error_out) {
     ParameterList root;
     root.addVoid(4);
@@ -784,7 +774,7 @@ bool buildStandardSubscriptions(std::vector<Frame>& frames_out, std::string* err
     Frame f;
     if (!buildStartNowPlayingUpdates(f, error_out)) return false;
     frames_out.push_back(f);
-    if (!buildStartRouteGuidanceUpdates(42U, f, error_out)) return false;
+    if (!buildStartRouteGuidanceUpdates(kRouteGuidanceComponentId, f, error_out)) return false;
     frames_out.push_back(f);
     if (!buildStartPowerUpdates(f, error_out)) return false;
     frames_out.push_back(f);

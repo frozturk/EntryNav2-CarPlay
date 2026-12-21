@@ -1991,6 +1991,168 @@ TEST_CASE(usbHostOwnershipUsbfsRefusalAndIgnoredAntiSpam) {
     host.stop();
 }
 
+namespace {
+
+// Backend with a settable device list that counts full enumerations and single-device probes.
+class MultiDevBackend : public FakeUsbDevfs {
+public:
+    MultiDevBackend() : enumerations(0), probes(0) {}
+    virtual bool enumerateDevices(const std::string&, std::vector<UsbDeviceInfo>& out) {
+        ++enumerations;
+        out = list;
+        return true;
+    }
+    virtual bool isDevicePresent(const std::string&, const UsbDeviceInfo& dev, bool& present_out) {
+        ++probes;
+        present_out = false;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (dev.sameBusDev(list[i])) {
+                present_out = true;
+            }
+        }
+        return true;
+    }
+    std::vector<UsbDeviceInfo> list;
+    int enumerations;
+    int probes;
+};
+
+UsbDeviceInfo makeAppleInfo(const char* name, uint8_t dev_num) {
+    UsbDeviceInfo d;
+    d.sysfs_name = name;
+    d.vendor_id = usb::kAppleVendorId;
+    d.product_id = 0x12a8U;
+    d.bus_num = 1U;
+    d.dev_num = dev_num;
+    d.configuration_value = 4U;
+    return d;
+}
+
+}  // namespace
+
+TEST_CASE(usbHostOpenDevicePollProbesOnlyThatDevice) {
+    Reactor reactor;
+    REQUIRE(reactor.init());
+    MultiDevBackend be;
+    REQUIRE(be.initWakeFd());
+    be.raw_descriptors = buildSyntheticCarPlayBlob(true);
+    be.device_present = true;
+    be.list.push_back(makeAppleInfo("1-1", 7U));
+
+    UsbHostConfig cfg;
+    cfg.hotplug_poll_ms = 0;
+    UsbHost host(cfg, &be);
+    RecordingHostListener hl;
+    REQUIRE(host.start(reactor, &hl));
+    host.pollHotplug();
+    REQUIRE(hl.arrived == 1);
+
+    // Open and nothing ignored: only the probe runs, still present.
+    const int enums = be.enumerations;
+    host.pollHotplug();
+    host.pollHotplug();
+    CHECK_EQ(enums, be.enumerations);
+    CHECK_EQ(2, be.probes);
+    CHECK(host.isDeviceOpen());
+
+    // Fast replug (same port, new devnum) is detected as removal of the open device.
+    be.list.clear();
+    be.list.push_back(makeAppleInfo("1-1", 8U));
+    host.pollHotplug();
+    CHECK_EQ(1, hl.removed);
+    CHECK(!host.isDeviceOpen());
+    host.pollHotplug();
+    CHECK_EQ(2, hl.arrived);
+    CHECK_EQ(8U, host.currentDevice().dev_num);
+
+    // Plain unplug.
+    be.list.clear();
+    host.pollHotplug();
+    CHECK_EQ(2, hl.removed);
+    host.stop();
+}
+
+TEST_CASE(usbHostIgnoredEntryForgottenWhileAnotherDeviceOpen) {
+    Reactor reactor;
+    REQUIRE(reactor.init());
+    MultiDevBackend be;
+    REQUIRE(be.initWakeFd());
+    be.raw_descriptors = buildSyntheticCarPlayBlob(true);
+    be.device_present = true;
+    be.list.push_back(makeAppleInfo("1-1", 7U));
+    be.list.push_back(makeAppleInfo("1-2", 8U));
+
+    UsbHostConfig cfg;
+    cfg.hotplug_poll_ms = 0;
+    UsbHost host(cfg, &be);
+    RecordingHostListener hl;
+    REQUIRE(host.start(reactor, &hl));
+    host.pollHotplug();
+    REQUIRE(hl.arrived == 1);
+    CHECK_EQ(std::string("1-1"), host.currentDevice().sysfs_name);
+    host.ignoreCurrentDevice();
+    host.pollHotplug();  // opens 1-2, skips the ignored 1-1
+    REQUIRE(hl.arrived == 2);
+    CHECK_EQ(std::string("1-2"), host.currentDevice().sysfs_name);
+
+    // 1-1 is unplugged while 1-2 stays open: the ignored entry must still be forgotten, so the
+    // probe fast path is not used while ignored entries exist.
+    const int probes = be.probes;
+    be.list.erase(be.list.begin());
+    host.pollHotplug();
+    CHECK_EQ(probes, be.probes);
+    CHECK(host.isDeviceOpen());
+
+    // 1-1 returns with the same bus/dev numbers after 1-2 goes away: it must be opened again.
+    be.list.clear();
+    be.list.push_back(makeAppleInfo("1-1", 7U));
+    host.pollHotplug();
+    CHECK(!host.isDeviceOpen());
+    host.pollHotplug();
+    CHECK_EQ(3, hl.arrived);
+    CHECK_EQ(std::string("1-1"), host.currentDevice().sysfs_name);
+    host.stop();
+}
+
+TEST_CASE(posixIsDevicePresentReadsOnlyThatDevice) {
+#ifdef __linux__
+    char tmpl[] = "/tmp/carplay_sysfs_XXXXXX";
+    char* root = mkdtemp(tmpl);
+    REQUIRE(root != NULL);
+    const std::string base(root);
+    const std::string dev_dir = base + "/1-1";
+    REQUIRE(mkdir(dev_dir.c_str(), 0700) == 0);
+    REQUIRE(writeTempTextFile(dev_dir + "/idVendor", "05ac\n"));
+    REQUIRE(writeTempTextFile(dev_dir + "/idProduct", "12a8\n"));
+    REQUIRE(writeTempTextFile(dev_dir + "/busnum", "1\n"));
+    REQUIRE(writeTempTextFile(dev_dir + "/devnum", "4\n"));
+
+    PosixUsbDevfs devfs;
+    std::vector<UsbDeviceInfo> list;
+    REQUIRE(devfs.enumerateDevices(base, list));
+    REQUIRE(list.size() == 1U);
+
+    bool present = false;
+    REQUIRE(devfs.isDevicePresent(base, list[0], present));
+    CHECK(present);
+
+    // Replug under a new devnum.
+    REQUIRE(writeTempTextFile(dev_dir + "/devnum", "5\n"));
+    REQUIRE(devfs.isDevicePresent(base, list[0], present));
+    CHECK(!present);
+
+    // Unplug.
+    const char* files[] = {"idVendor", "idProduct", "busnum", "devnum"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        unlink((dev_dir + "/" + files[i]).c_str());
+    }
+    rmdir(dev_dir.c_str());
+    REQUIRE(devfs.isDevicePresent(base, list[0], present));
+    CHECK(!present);
+    rmdir(base.c_str());
+#endif
+}
+
 TEST_CASE(usbHostAppleControlQueriesAndReset) {
     Reactor reactor;
     REQUIRE(reactor.init());
@@ -2226,6 +2388,61 @@ TEST_CASE(bridgeNcmStreamSplitAndPreReadyOutNak) {
     CHECK_BYTES_EQ(in_eth[0], fake_tap.rx_from_usb[0]);
     CHECK_BYTES_EQ(in_eth[1], fake_tap.rx_from_usb[1]);
 
+    bridge.stop();
+}
+
+TEST_CASE(bridgeNcmOutLargeMixedBacklogMatchesFullQueuePacking) {
+    Reactor reactor;
+    REQUIRE(reactor.init());
+
+    FakeUsbHost fake_usb;
+    FakeTapPort fake_tap;
+    UsbCarPlayBridgeConfig cfg;
+    cfg.ncm_max_out_urbs_inflight = 1U;
+    cfg.ncm_pre_ready_max_queue_frames = 0U;
+    UsbCarPlayBridge bridge(fake_usb, fake_tap, cfg);
+    RecordingBridgeListener listener;
+    REQUIRE(bridge.start(reactor, &listener));
+    fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 4U);
+    REQUIRE(bridge.state() == kBridgeActive);
+
+    // First frame occupies the single in-flight OUT URB; the rest queue up behind it.
+    fake_usb.sent_out_.clear();
+    fake_tap.injectFromKernel(makeEthFrame(0x01U, 40U));
+    REQUIRE(fake_usb.sent_out_.size() == 1U);
+    std::vector<std::vector<uint8_t> > queue;
+    for (size_t i = 0; i < 200U; ++i) {
+        const size_t payload = 20U + ((i * 389U) % 1480U);
+        queue.push_back(makeEthFrame(static_cast<uint8_t>(i + 2U), payload));
+        fake_tap.injectFromKernel(queue.back());
+    }
+    CHECK_EQ(1U, fake_usb.sent_out_.size());
+
+    ncm::NtbBuildOptions opts = ncm::NtbBuildOptions::fromParameters(fake_usb.ntb_params_);
+    opts.max_ntb_size = 16384U;
+
+    // Reference: pack the full queue block by block, exactly as the old whole-queue copy did.
+    std::vector<std::vector<uint8_t> > expected;
+    size_t start = 0;
+    uint16_t seq = 1U;
+    while (start < queue.size()) {
+        std::vector<std::vector<uint8_t> > rest(queue.begin() + static_cast<ptrdiff_t>(start),
+                                                queue.end());
+        std::vector<uint8_t> ntb;
+        size_t packed = 0;
+        REQUIRE(ncm::packNtb16Batch(rest, 0U, seq, opts, ntb, packed));
+        REQUIRE(packed > 0U);
+        expected.push_back(ntb);
+        start += packed;
+        ++seq;
+    }
+    CHECK(expected.size() > 1U);
+
+    for (size_t i = 0; i < expected.size(); ++i) {
+        REQUIRE(fake_usb.completeFirstUrbOnEp(0x03U, 0, std::vector<uint8_t>()));
+        REQUIRE(fake_usb.sent_out_.size() == i + 2U);
+        CHECK_BYTES_EQ(expected[i], fake_usb.sent_out_[i + 1U].data);
+    }
     bridge.stop();
 }
 

@@ -393,6 +393,11 @@ private:
     bool closed_;
     bool session_setup_done_;
     size_t unverified_requests_;
+    // Routine POST /feedback (200) is logged first, on a change of body size zero/non-zero, and as
+    // a count every kFeedbackLogEvery requests; non-200 is always logged.
+    bool feedback_seen_;
+    bool feedback_had_body_;
+    size_t feedback_quiet_;
     std::string empty_;
 };
 

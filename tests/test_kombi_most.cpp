@@ -85,7 +85,499 @@ public:
     }
 };
 
+bool feedManeuver(iap2::RouteGuidanceTracker& t, uint16_t index, uint8_t type, const char* road,
+                  uint32_t step_meters) {
+    iap2::ParameterList p;
+    p.addU16(1U, index);
+    p.addU8(3U, type);
+    p.addString(4U, road);
+    p.addU32(5U, step_meters);
+    iap2::Frame f;
+    return iap2::Frame::build(iap2::msg::kRouteGuidanceManeuverUpdate, p, f) && t.feedFrame(f);
+}
+
+bool feedUpdate(iap2::RouteGuidanceTracker& t, const iap2::ParameterList& p) {
+    iap2::Frame f;
+    return iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, p, f) && t.feedFrame(f);
+}
+
+void addList(iap2::ParameterList& p, uint16_t current, uint16_t next) {
+    std::vector<uint16_t> list;
+    list.push_back(current);
+    list.push_back(next);
+    p.addU16List(13U, list);
+}
+
+/// The distance to the destination (parameters 7..9), as the phone sends it next to 10..12.
+void addTotal(iap2::ParameterList& p, uint32_t meters, const char* text) {
+    p.addU32(7U, meters);
+    p.addString(8U, text);
+    p.addU8(9U, 0U);
+}
+
+void addNext(iap2::ParameterList& p, uint32_t meters, const char* text, uint8_t units) {
+    p.addU32(10U, meters);
+    p.addString(11U, text);
+    p.addU8(12U, units);
+}
+
+iap2::RouteGuidanceSnapshot viewSnapshot(iap2::KombiDirection dir, const char* distance) {
+    iap2::RouteGuidanceSnapshot s;
+    s.active = true;
+    s.route_state = 1U;
+    s.maneuver_known = true;
+    s.direction = dir;
+    s.distance = distance;
+    s.unit = "m";
+    s.street = "Main St";
+    return s;
+}
+
+iap2::RouteGuidanceSnapshot gapSnapshot(uint8_t route_state) {
+    iap2::RouteGuidanceSnapshot s;
+    s.route_state = route_state;
+    return s;
+}
+
+plat::VmostMsgView hudAnswer(uint16_t fkt) {
+    plat::VmostMsgView m;
+    m.addr = 0x0101U;
+    m.fblock = plat::kMostHudFblock;
+    m.inst = plat::kMostHudInst;
+    m.fkt = fkt;
+    m.op = plat::kMostOpResultAck;
+    return m;
+}
+
+/// Runs the driver from `now` for `ms`, answering every HUD_Terminal call it sends.
+void runHud(plat::KombiMostHud& hud, MockVmostPort& port, uint32_t& now, uint32_t ms) {
+    const uint32_t end = now + ms;
+    while (now < end) {
+        now += 25U;
+        const size_t before = port.sent.size();
+        hud.tick(now, port);
+        for (size_t i = before; i < port.sent.size(); ++i) {
+            if (port.sent[i].fblock == plat::kMostHudFblock) {
+                hud.onMessage(hudAnswer(port.sent[i].fkt));
+            }
+        }
+    }
+}
+
+/// A cluster that already has its six fields, guidance drawn and every call answered.
+void showGuidance(plat::KombiMostHud& hud, MockVmostPort& port, uint32_t& now,
+                  const iap2::RouteGuidanceSnapshot& snap) {
+    hud.updateGuidance(snap);
+    hud.tick(now, port);
+    const uint8_t reg[] = {0x01U, 0x01U, 0x82U, 0x00U};
+    plat::VmostMsgView rm;
+    rm.fblock = plat::kMostRegistryFblock;
+    rm.inst = plat::kMostRegistryInst;
+    rm.fkt = plat::kMostRegistryFkt;
+    rm.op = plat::kMostOpStatus;
+    rm.data = reg;
+    rm.len = sizeof(reg);
+    hud.onMessage(rm);
+    for (uint8_t f = 1U; f <= 6U; ++f) {
+        now += 30U;
+        hud.tick(now, port);
+        const uint8_t sz[6] = {0x00U, f, 0x00U, 120U, 0x00U, 120U};
+        plat::VmostMsgView m = hudAnswer(plat::kMostHudSize);
+        m.data = sz;
+        m.len = sizeof(sz);
+        hud.onMessage(m);
+    }
+    runHud(hud, port, now, 2000U);
+}
+
+size_t countSent(const MockVmostPort& port, size_t from, uint16_t fkt) {
+    size_t n = 0U;
+    for (size_t i = from; i < port.sent.size(); ++i) {
+        if (port.sent[i].fblock == plat::kMostHudFblock && port.sent[i].fkt == fkt) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+plat::KombiMostConfig plainConfig() {
+    plat::KombiMostConfig cfg;
+    cfg.enabled = true;
+    cfg.off_file = "/tmp/nonexistent-kombi-off-test-file";
+    cfg.marker_file = "";
+    cfg.navigation_file = "";
+    cfg.ethernet_kombi_ip = "";
+    return cfg;
+}
+
 }  // namespace
+
+TEST_CASE(iap2GuidanceFollowsTheNextManeuverNotTheDestination) {
+    // The car log of 2026-12-19: "3,4 km straight ahead" for a whole drive. That was the distance to
+    // the destination and the start marker, the first maneuver the phone sends.
+    iap2::RouteGuidanceTracker t;
+    feedManeuver(t, 0U, 11U, "Start St", 0U);   // start marker
+    feedManeuver(t, 1U, 1U, "First St", 350U);  // left
+    feedManeuver(t, 2U, 2U, "Second St", 800U);  // right
+
+    iap2::ParameterList start;
+    start.addU8(1U, 1U);
+    addTotal(start, 3400U, "3,4");
+    addNext(start, 0U, "0", 2U);
+    addList(start, 0U, 1U);
+    start.addU8(15U, 1U);  // guidance visible in the phone's app: not a maneuver index
+    REQUIRE(feedUpdate(t, start));
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirLeft), static_cast<int>(t.snapshot().direction));
+    CHECK_EQ(std::string("350"), t.snapshot().distance);
+    CHECK_EQ(std::string("m"), t.snapshot().unit);
+    CHECK_EQ(std::string("First St"), t.snapshot().street);
+
+    iap2::ParameterList under_way;
+    addNext(under_way, 300U, "300", 2U);
+    addList(under_way, 1U, 2U);
+    REQUIRE(feedUpdate(t, under_way));
+    CHECK_EQ(std::string("300"), t.snapshot().distance);
+
+    // Partial updates: only the distance, then only the list.
+    iap2::ParameterList closer;
+    closer.addU32(10U, 150U);
+    closer.addString(11U, "150");
+    REQUIRE(feedUpdate(t, closer));
+    CHECK_EQ(std::string("150"), t.snapshot().distance);
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirLeft), static_cast<int>(t.snapshot().direction));
+
+    iap2::ParameterList passed;
+    passed.addU16(13U, 2U);
+    REQUIRE(feedUpdate(t, passed));
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirRight), static_cast<int>(t.snapshot().direction));
+    CHECK_EQ(std::string("Second St"), t.snapshot().street);
+
+    // The destination coming closer changes nothing on the cluster.
+    iap2::ParameterList total;
+    addTotal(total, 2900U, "2,9");
+    CHECK(!feedUpdate(t, total));
+}
+
+TEST_CASE(iap2GuidanceKeepsManeuversThroughAGapAndOnLongRoutes) {
+    iap2::RouteGuidanceTracker t;
+    for (uint16_t i = 0U; i < 60U; ++i) {
+        feedManeuver(t, i, i == 1U ? 1U : 2U, "Any St", 100U);
+    }
+    iap2::ParameterList p;
+    p.addU8(1U, 1U);
+    addList(p, 1U, 2U);
+    p.addU32(10U, 1250U);  // no text from the phone: metres are formatted
+    REQUIRE(feedUpdate(t, p));
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirLeft), static_cast<int>(t.snapshot().direction));
+    CHECK_EQ(std::string("1.3"), t.snapshot().distance);
+    CHECK_EQ(std::string("km"), t.snapshot().unit);
+
+    // "No route" for a moment: the phone does not send the maneuvers again.
+    iap2::ParameterList none;
+    none.addU8(1U, 0U);
+    REQUIRE(feedUpdate(t, none));
+    CHECK(!t.active());
+    iap2::ParameterList again;
+    again.addU8(1U, 1U);
+    REQUIRE(feedUpdate(t, again));
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirLeft), static_cast<int>(t.snapshot().direction));
+
+    // Rerouting is still guiding.
+    iap2::ParameterList reroute;
+    reroute.addU8(1U, 5U);
+    REQUIRE(feedUpdate(t, reroute));
+    CHECK(t.active());
+
+    // A maneuver named before its data: unknown, not another maneuver's arrow.
+    iap2::ParameterList ahead;
+    ahead.addU16(13U, 70U);
+    REQUIRE(feedUpdate(t, ahead));
+    CHECK(!t.snapshot().maneuver_known);
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirNone), static_cast<int>(t.snapshot().direction));
+
+    // The log line has ids and metres, never a name.
+    iap2::ParameterList d;
+    d.addString(4U, "Home");
+    d.addU32(10U, 120U);
+    addList(d, 3U, 4U);
+    iap2::Frame f;
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, d, f));
+    CHECK_EQ(std::string("0x5201 params=4,10,13 next=120m list=3,4"),
+             iap2::RouteGuidanceTracker::describeFrame(f));
+}
+
+TEST_CASE(kombiMostRefreshesTextWithoutShowingFieldsAgain) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    uint32_t now = 1000U;
+    showGuidance(hud, port, now, viewSnapshot(iap2::kKombiDirLeft, "300"));
+    REQUIRE(hud.isShowing());
+    CHECK(countSent(port, 0U, plat::kMostHudShow) > 0U);
+
+    // The driver picked another page; the distance goes on: text only, no SetVisibility, no swap.
+    size_t from = port.sent.size();
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, "250"));
+    runHud(hud, port, now, 1000U);
+    CHECK_EQ(static_cast<size_t>(1U), countSent(port, from, plat::kMostHudText));
+    CHECK_EQ(static_cast<size_t>(1U), port.sent.size() - from);
+
+    // Nothing new from the phone: nothing is sent at all.
+    from = port.sent.size();
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, "250"));
+    runHud(hud, port, now, 70000U);
+    CHECK_EQ(from, port.sent.size());
+
+    // A field that becomes empty is hidden, and shown again when it has text.
+    from = port.sent.size();
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, ""));
+    runHud(hud, port, now, 1000U);
+    CHECK_EQ(static_cast<size_t>(1U), countSent(port, from, plat::kMostHudShow));
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, "90"));
+    runHud(hud, port, now, 1000U);
+    CHECK_EQ(static_cast<size_t>(2U), countSent(port, from, plat::kMostHudShow));
+}
+
+/// The tip of the last arrow head (the only white triangle).
+plat::MostHudPoint arrowTip(const std::vector<plat::MostHudShape>& shapes) {
+    for (size_t i = shapes.size(); i > 0U; --i) {
+        if (shapes[i - 1U].points.size() == 3U) {
+            return shapes[i - 1U].points[0];
+        }
+    }
+    return plat::MostHudPoint(-1, -1);
+}
+
+plat::MostHudPoint roundaboutTip(uint8_t type, bool left_traffic, bool has_angle, int16_t angle) {
+    return arrowTip(plat::buildKombiArrowShapes(
+        iap2::mapIap2ManeuverType(type, left_traffic), 176U, 126U,
+        iap2::makeKombiRoundabout(type, left_traffic, has_angle, angle)));
+}
+
+/// Every polygon inside the field, convex, and of a size the cluster takes.
+bool shapesDrawable(const std::vector<plat::MostHudShape>& shapes, int w, int h) {
+    for (size_t i = 0U; i < shapes.size(); ++i) {
+        const std::vector<plat::MostHudPoint>& p = shapes[i].points;
+        if (p.size() < 3U || p.size() > 32U) {
+            return false;
+        }
+        int sign = 0;
+        for (size_t j = 0U; j < p.size(); ++j) {
+            const plat::MostHudPoint& a = p[j];
+            const plat::MostHudPoint& b = p[(j + 1U) % p.size()];
+            const plat::MostHudPoint& c = p[(j + 2U) % p.size()];
+            if (a.x < 0 || a.y < 0 || a.x >= w || a.y >= h) {
+                return false;
+            }
+            const int cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+            if (cross != 0) {
+                const int s = cross > 0 ? 1 : -1;
+                if (sign != 0 && s != sign) {
+                    return false;
+                }
+                sign = s;
+            }
+        }
+    }
+    return !shapes.empty() && shapes.size() <= 32U;
+}
+
+TEST_CASE(roundaboutExitFollowsTheAngleTheNumberAndTheTrafficSide) {
+    // The car log of 2026-12-21: type 30 with parameters 0,1,2,3,4,8,9,11.
+    iap2::ParameterList p;
+    p.addU16(1U, 2U);
+    p.addU8(3U, 30U);
+    p.addString(4U, "Second St");
+    p.addU8(8U, 0U);
+    p.addU8(9U, 1U);
+    p.addU16(11U, static_cast<uint16_t>(-75));
+    iap2::Frame f;
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceManeuverUpdate, p, f));
+    CHECK_EQ(std::string("0x5202 params=1,3,4,8,9,11 index=2 type=30 side=0 junction=1 exit_angle=-75"),
+             iap2::RouteGuidanceTracker::describeFrame(f));
+    iap2::RouteGuidanceTracker t;
+    t.feedFrame(f);
+    iap2::ParameterList u;
+    u.addU8(1U, 1U);
+    addNext(u, 100U, "100", 2U);
+    addList(u, 2U, 3U);
+    REQUIRE(feedUpdate(t, u));
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirRoundabout), static_cast<int>(t.snapshot().direction));
+    CHECK_EQ(3, static_cast<int>(t.snapshot().roundabout.exit_number));
+    CHECK(t.snapshot().roundabout.has_exit_angle);
+    CHECK_EQ(-75, static_cast<int>(t.snapshot().roundabout.exit_angle));
+    CHECK(!t.snapshot().roundabout.left_traffic);
+
+    // The same maneuver again with another angle is a change.
+    iap2::ParameterList again;
+    again.addU16(1U, 2U);
+    again.addU8(3U, 30U);
+    again.addString(4U, "Second St");
+    again.addU16(11U, static_cast<uint16_t>(-100));
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceManeuverUpdate, again, f));
+    CHECK(t.feedFrame(f));
+
+    // The middle of the picture is x 77 (12 % of its width is kept free at the right).
+    CHECK(roundaboutTip(28U, false, true, 90).x > 120);
+    CHECK(roundaboutTip(30U, false, true, -90).x < 30);
+    CHECK_EQ(77, static_cast<int>(roundaboutTip(30U, false, true, 0).x));
+    // Without an angle (or with 1000, "none"): right, straight on, left; the other way round on the left.
+    CHECK(roundaboutTip(28U, false, false, 0).x > 120);
+    CHECK_EQ(77, static_cast<int>(roundaboutTip(29U, false, true, 1000).x));
+    CHECK(roundaboutTip(30U, false, false, 0).x < 30);
+    CHECK(roundaboutTip(28U, true, false, 0).x < 30);
+    CHECK(roundaboutTip(30U, true, false, 0).x > 120);
+    // The way back is beside the entry, on the side of the oncoming traffic, whatever the sign.
+    CHECK(roundaboutTip(19U, false, false, 0).x < 60);
+    CHECK(roundaboutTip(31U, false, true, 180).x < 60);
+    CHECK(roundaboutTip(31U, true, true, 180).x > 95);
+
+    // A turn has no roundabout data, so the driving side alone never redraws it.
+    CHECK(iap2::makeKombiRoundabout(2U, true, true, 90) == iap2::KombiRoundabout());
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirUTurnRight),
+             static_cast<int>(iap2::mapIap2ManeuverType(4U, true)));
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirExitLeft),
+             static_cast<int>(iap2::mapIap2ManeuverType(8U, true)));
+}
+
+TEST_CASE(everyManeuverPictureIsDrawable) {
+    static const uint16_t kSizes[3][2] = {{176U, 126U}, {120U, 120U}, {64U, 48U}};
+    for (unsigned type = 0U; type <= 53U; ++type) {
+        for (unsigned side = 0U; side < 2U; ++side) {
+            for (int angle = -195; angle <= 180; angle += 15) {  // -195: none
+                const std::vector<plat::MostHudShape> shapes = plat::buildKombiArrowShapes(
+                    iap2::mapIap2ManeuverType(static_cast<uint8_t>(type), side == 1U), 176U, 126U,
+                    iap2::makeKombiRoundabout(static_cast<uint8_t>(type), side == 1U, angle >= -180,
+                                              static_cast<int16_t>(angle)));
+                CHECK(shapesDrawable(shapes, 176, 126));
+            }
+            for (size_t i = 1U; i < 3U; ++i) {
+                const std::vector<plat::MostHudShape> shapes = plat::buildKombiArrowShapes(
+                    iap2::mapIap2ManeuverType(static_cast<uint8_t>(type), side == 1U), kSizes[i][0],
+                    kSizes[i][1],
+                    iap2::makeKombiRoundabout(static_cast<uint8_t>(type), side == 1U, false, 0));
+                CHECK(!shapes.empty());
+            }
+        }
+    }
+}
+
+TEST_CASE(kombiMostRedrawsARoundaboutOnlyWhenItsPictureChanges) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    uint32_t now = 1000U;
+    iap2::RouteGuidanceSnapshot s = viewSnapshot(iap2::kKombiDirRoundabout, "300");
+    s.roundabout = iap2::makeKombiRoundabout(30U, false, true, -90);
+    showGuidance(hud, port, now, s);
+    REQUIRE(hud.isShowing());
+
+    size_t from = port.sent.size();
+    s.distance = "250";
+    hud.updateGuidance(s);
+    runHud(hud, port, now, 2000U);
+    CHECK_EQ(static_cast<size_t>(0U), countSent(port, from, plat::kMostHudPolygon));
+
+    // The next roundabout has the same direction value: another angle, then another number.
+    s.roundabout = iap2::makeKombiRoundabout(30U, false, true, -45);
+    hud.updateGuidance(s);
+    runHud(hud, port, now, 2000U);
+    CHECK_EQ(static_cast<size_t>(1U), countSent(port, from, plat::kMostHudSwap));
+    s.roundabout = iap2::makeKombiRoundabout(29U, false, true, -45);
+    hud.updateGuidance(s);
+    runHud(hud, port, now, 2000U);
+    CHECK_EQ(static_cast<size_t>(2U), countSent(port, from, plat::kMostHudSwap));
+}
+
+TEST_CASE(kombiMostKeepsTheFrameThroughGuidanceGaps) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    uint32_t now = 1000U;
+    const iap2::RouteGuidanceSnapshot left = viewSnapshot(iap2::kKombiDirLeft, "300");
+    showGuidance(hud, port, now, left);
+
+    // Route states 1, 0, 3, 0, 3, 1 within one route: the frame is never hidden and shown again.
+    size_t from = port.sent.size();
+    hud.updateGuidance(gapSnapshot(0U));
+    runHud(hud, port, now, 5000U);
+    hud.updateGuidance(gapSnapshot(3U));
+    runHud(hud, port, now, 20000U);
+    hud.updateGuidance(gapSnapshot(0U));
+    runHud(hud, port, now, 5000U);
+    hud.updateGuidance(left);
+    runHud(hud, port, now, 1000U);
+    CHECK_EQ(from, port.sent.size());
+
+    // The next maneuver is named before its data: keep the last picture.
+    iap2::RouteGuidanceSnapshot unknown = viewSnapshot(iap2::kKombiDirNone, "700");
+    unknown.maneuver_known = false;
+    hud.updateGuidance(unknown);
+    runHud(hud, port, now, 12000U);
+    CHECK_EQ(from, port.sent.size());
+    CHECK(hud.isShowing());
+
+    // The route is over: hidden after the gap time, once.
+    hud.updateGuidance(gapSnapshot(0U));
+    runHud(hud, port, now, 9000U);
+    CHECK(!hud.isShowing());
+    CHECK(port.sent.size() > from);
+    from = port.sent.size();
+    runHud(hud, port, now, 9000U);
+    CHECK_EQ(from, port.sent.size());
+
+    // A session that ends does not wait.
+    hud.updateGuidance(left);
+    runHud(hud, port, now, 2000U);
+    REQUIRE(hud.isShowing());
+    hud.onSessionEnded();
+    runHud(hud, port, now, 100U);
+    CHECK(!hud.isShowing());
+}
+
+TEST_CASE(kombiMostOneLostAnswerDoesNotStopTheUpdates) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    uint32_t now = 1000U;
+    showGuidance(hud, port, now, viewSnapshot(iap2::kKombiDirLeft, "300"));
+
+    // The cluster never answers one text call; the calls after it are answered.
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, "250"));
+    now += 25U;
+    hud.tick(now, port);
+    size_t from = port.sent.size();
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirRight, "900"));
+    runHud(hud, port, now, 2000U);
+    CHECK_EQ(static_cast<size_t>(1U), countSent(port, from, plat::kMostHudSwap));
+    CHECK_EQ(static_cast<size_t>(1U), countSent(port, from, plat::kMostHudText));
+}
+
+TEST_CASE(kombiMostTriesAgainAfterMissingAnswers) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    uint32_t now = 1000U;
+    showGuidance(hud, port, now, viewSnapshot(iap2::kKombiDirLeft, "300"));
+    REQUIRE(hud.isShowing());
+
+    // The cluster goes silent: the driver pauses.
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirRight, "900"));
+    for (unsigned i = 0U; i < 1200U && hud.phase() != plat::KombiMostHud::kPhaseStopped; ++i) {
+        now += 25U;
+        hud.tick(now, port);
+    }
+    REQUIRE(hud.phase() == plat::KombiMostHud::kPhaseStopped);
+    const size_t from = port.sent.size();
+    runHud(hud, port, now, 25000U);
+    CHECK_EQ(from, port.sent.size());
+
+    // Same CarPlay session, cluster back: guidance is drawn again.
+    for (unsigned i = 0U; i < 400U && hud.phase() == plat::KombiMostHud::kPhaseStopped; ++i) {
+        now += 25U;
+        hud.tick(now, port);
+    }
+    REQUIRE(hud.phase() != plat::KombiMostHud::kPhaseStopped);
+    const size_t redraw = port.sent.size();
+    showGuidance(hud, port, now, viewSnapshot(iap2::kKombiDirRight, "900"));
+    CHECK(hud.isShowing());
+    CHECK(countSent(port, redraw, plat::kMostHudShow) > 0U);
+}
 
 TEST_CASE(iap2RouteGuidanceTrackerDecodesCsmStream) {
     iap2::RouteGuidanceTracker tracker;
@@ -101,12 +593,12 @@ TEST_CASE(iap2RouteGuidanceTrackerDecodesCsmStream) {
     std::vector<uint8_t> mbytes;
     REQUIRE(iap2::CsmFramer::encodeFrame(mf, mbytes));
 
-    // Build RouteGuidanceUpdate (0x5201): state=1 (RouteActive), dist="250", unit=2 (m), activeIdx=1.
+    // Build RouteGuidanceUpdate (0x5201): state=1 (RouteActive), next maneuver 1 in "250" m (unit 2).
     iap2::ParameterList gp;
     gp.addU8(1U, 1U);
-    gp.addString(8U, "250");
-    gp.addU8(9U, 2U);
-    gp.addU16(15U, 1U);
+    gp.addString(11U, "250");
+    gp.addU8(12U, 2U);
+    gp.addU16(13U, 1U);
     iap2::Frame gf;
     REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, gp, gf));
     std::vector<uint8_t> gbytes;
@@ -270,16 +762,16 @@ TEST_CASE(kombiMostPausesOnClusterErrorAck) {
     mp.addString(4U, "Bagdat Cd");
     iap2::Frame mf;
     REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceManeuverUpdate, mp, mf));
-    CHECK(tracker.feedFrame(mf));
+    CHECK(!tracker.feedFrame(mf));  // stored; nothing to show before the route is active
 
     iap2::ParameterList gp;
     gp.addU8(1U, 1U);  // Route guidance active
-    gp.addString(8U, "200");
-    gp.addU8(9U, 2U);  // meters
+    gp.addString(11U, "200");
+    gp.addU8(12U, 2U);  // meters
     std::vector<uint16_t> mlist;
     mlist.push_back(1U);
     mlist.push_back(2U);
-    gp.addU16List(15U, mlist);
+    gp.addU16List(13U, mlist);
     iap2::Frame gf;
     REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, gp, gf));
     CHECK(tracker.feedFrame(gf));
@@ -519,7 +1011,8 @@ TEST_CASE(kombiMostCreatesAndAdoptsFieldsWithoutNavigation) {
     {
         plat::KombiMostConfig cfg;
         cfg.enabled = true;
-        cfg.off_file = "/tmp/nonexistent-kombi-off-test-file";
+        cfg.off_file = "/tmp/test-kombi-most-adopt-off";
+        plat::removeFile(cfg.off_file);
         cfg.marker_file = "/tmp/test-kombi-most-adopt-marker";
         cfg.navigation_file = nav_file;
         cfg.ethernet_kombi_ip = "";
@@ -588,6 +1081,23 @@ TEST_CASE(kombiMostCreatesAndAdoptsFieldsWithoutNavigation) {
             }
         }
         CHECK(!sent_create);
+
+        // The menu setting off: our fields go away. On again: the cluster is looked up again.
+        uint32_t now = 2300U;
+        REQUIRE(plat::writeFileAtomic(cfg.off_file, NULL, 0U));
+        for (unsigned i = 0U; i < 1000U; ++i) {
+            now += 25U;
+            hud.tick(now, port);
+        }
+        CHECK(!hud.fieldsCreated());
+        CHECK(!hud.navRegistered());
+        CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseAbsent), static_cast<int>(hud.phase()));
+        plat::removeFile(cfg.off_file);
+        for (unsigned i = 0U; i < 210U; ++i) {
+            now += 25U;
+            hud.tick(now, port);
+        }
+        CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseLookup), static_cast<int>(hud.phase()));
         hud.finish(port);
         CHECK(!hud.navRegistered());
     }

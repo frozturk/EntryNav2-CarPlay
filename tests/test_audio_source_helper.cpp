@@ -251,6 +251,7 @@ struct Rig {
     plat::SourceAudioRouteRunner* runner;
     plat::Thread thread;
     int helper_fd;
+    std::string car_source_file;
 
     explicit Rig(plat::AudioRouteRunner* fallback = NULL) : api(carApi()), runner(NULL), helper_fd(-1) {
         g_car = &car;
@@ -267,7 +268,8 @@ struct Rig {
     }
     static void loop(void* arg) {
         Rig* r = static_cast<Rig*>(arg);
-        plat::audioSourceHelperLoop(r->helper_fd, &r->api);
+        plat::audioSourceHelperLoop(r->helper_fd, &r->api,
+                                    r->car_source_file.empty() ? NULL : r->car_source_file.c_str());
         ::close(r->helper_fd);
     }
     void finish() {
@@ -366,6 +368,41 @@ TEST_CASE(driverPicksRadioAndCarPlayAgain) {
     rig.finish();
     CHECK(rig.car.plays(0x001U));
     CHECK_EQ(std::string("+315"), rig.car.askedText());
+}
+
+TEST_CASE(carConnectingTheMusicIsNoted) {
+    // As in the car: 24.70 is back after a restart, and iDrive connects CarPlay's music unasked.
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/cp-car-source-%d", static_cast<int>(getpid()));
+    ::unlink(path);
+    Rig rig;
+    rig.car_source_file = path;
+    REQUIRE(rig.start());
+    const int64_t end = plat::monotonicMillis() + 6000;
+    while (!rig.car.isRegistered() && plat::monotonicMillis() < end) {
+        ::usleep(10000);
+    }
+    const long before = static_cast<long>(plat::monotonicMillis());
+    {
+        plat::LockGuard lock(rig.car.mu);
+        rig.car.queueLocked(0x24U, 0x70U, 0xCE5U, plat::kMostOpStartResultAck, "a601a51900850800");
+    }
+    ::usleep(300000);
+    CHECK(::access(path, F_OK) != 0);  // another connection
+    {
+        plat::LockGuard lock(rig.car.mu);
+        rig.car.queueLocked(0x24U, 0x70U, 0xCE5U, plat::kMostOpStartResultAck, "a601a519031500");
+    }
+    while (::access(path, F_OK) != 0 && plat::monotonicMillis() < end) {
+        ::usleep(10000);
+    }
+    long at = 0;
+    FILE* f = fopen(path, "r");
+    REQUIRE(f != NULL);
+    CHECK_EQ(1, fscanf(f, "%ld", &at));
+    fclose(f);
+    CHECK(at >= before + 300 && at <= static_cast<long>(plat::monotonicMillis()));
+    ::unlink(path);
 }
 
 TEST_CASE(pauseDuringACallIsReported) {

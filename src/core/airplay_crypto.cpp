@@ -1,4 +1,5 @@
 #include "carplay/airplay_crypto.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <cstring>
 
@@ -274,13 +275,6 @@ inline uint32_t rotr32(uint32_t v, unsigned n) {
     return (v >> n) | (v << (32U - n));
 }
 
-inline uint32_t loadBe32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) |
-           static_cast<uint32_t>(p[3]);
-}
-
 inline void storeBe32(uint8_t* p, uint32_t v) {
     p[0] = static_cast<uint8_t>((v >> 24) & 0xffU);
     p[1] = static_cast<uint8_t>((v >> 16) & 0xffU);
@@ -406,7 +400,7 @@ void aesEncryptBlock128(const uint8_t round_keys[176], const uint8_t in[16], uin
 void sha1Transform(uint32_t state[5], const uint8_t block[64]) {
     uint32_t w[80];
     for (int i = 0; i < 16; ++i) {
-        w[i] = loadBe32(block + i * 4);
+        w[i] = readU32Be(block + i * 4);
     }
     for (int i = 16; i < 80; ++i) {
         w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1U);
@@ -456,7 +450,7 @@ void sha256Transform(uint32_t state[8], const uint8_t block[64]) {
     };
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) {
-        w[i] = loadBe32(block + i * 4);
+        w[i] = readU32Be(block + i * 4);
     }
     for (int i = 16; i < 64; ++i) {
         uint32_t s0 = rotr32(w[i - 15], 7U) ^ rotr32(w[i - 15], 18U) ^ (w[i - 15] >> 3);

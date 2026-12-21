@@ -81,7 +81,7 @@ FileReadResult readFileBounded(const std::string& path, size_t max_bytes, std::v
     return kFileReadOk;
 }
 
-bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
+static bool writeFileAtomicImpl(const std::string& path, const uint8_t* data, size_t len, bool durable) {
     const std::string tmp = path + ".tmp";
     _unlink(tmp.c_str());
     const int fd = _open(tmp.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
@@ -99,15 +99,25 @@ bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
             done += static_cast<size_t>(w);
         }
     }
-    ok = ok && _commit(fd) == 0;  // FlushFileBuffers
+    ok = ok && (!durable || _commit(fd) == 0);  // FlushFileBuffers
     if (_close(fd) != 0) {
         ok = false;
     }
-    ok = ok && MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    ok = ok && MoveFileExA(tmp.c_str(), path.c_str(),
+                           durable ? (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+                                   : MOVEFILE_REPLACE_EXISTING) != 0;
     if (!ok) {
         _unlink(tmp.c_str());
     }
     return ok;
+}
+
+bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
+    return writeFileAtomicImpl(path, data, len, true);
+}
+
+bool writeFileAtomicNoSync(const std::string& path, const uint8_t* data, size_t len) {
+    return writeFileAtomicImpl(path, data, len, false);
 }
 
 bool ensurePrivateDirectory(const std::string& path) {
@@ -196,7 +206,7 @@ FileReadResult readFileBounded(const std::string& path, size_t max_bytes, std::v
     return kFileReadOk;
 }
 
-bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
+static bool writeFileAtomicImpl(const std::string& path, const uint8_t* data, size_t len, bool durable) {
     const std::string tmp = path + ".tmp";
     unlink(tmp.c_str());
     int fd;
@@ -221,7 +231,7 @@ bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
             done += static_cast<size_t>(w);
         }
     }
-    ok = ok && fsync(fd) == 0;
+    ok = ok && (!durable || fsync(fd) == 0);
     if (close(fd) != 0) {
         ok = false;
     }
@@ -229,6 +239,9 @@ bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
     if (!ok) {
         unlink(tmp.c_str());
         return false;
+    }
+    if (!durable) {
+        return true;
     }
     // Make the rename itself durable.
     const std::string dir = parentDirectory(path);
@@ -238,6 +251,14 @@ bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
         close(dfd);
     }
     return true;
+}
+
+bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
+    return writeFileAtomicImpl(path, data, len, true);
+}
+
+bool writeFileAtomicNoSync(const std::string& path, const uint8_t* data, size_t len) {
+    return writeFileAtomicImpl(path, data, len, false);
 }
 
 bool ensurePrivateDirectory(const std::string& path) {

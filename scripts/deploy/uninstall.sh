@@ -88,6 +88,7 @@ keep_logs
 wireless_dongle
 car_speakers
 role_swap.disabled
+role_swap.reset
 role_swap.trial
 role_swap.log
 settings-restart

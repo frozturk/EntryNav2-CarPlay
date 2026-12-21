@@ -8,6 +8,7 @@
 // Two processes: the worker does the work and moves endpoint data, the supervisor undoes everything
 // when the worker ends for any reason (carplayd closed the sockets or died, dongle gone, crash).
 
+#include "carplay/byte_order.hpp"
 #include "carplay/platform/role_swap.hpp"
 
 #include <stdio.h>
@@ -33,15 +34,6 @@ uint64_t fnv1a64(const std::vector<uint8_t>& b) {
     return h;
 }
 
-uint16_t readLe16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U);
-}
-
-uint32_t readLe32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
-           (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
-}
-
 bool sectionRangeValid(size_t off, size_t sz, size_t total) {
     return off <= total && sz <= (total - off);
 }
@@ -64,7 +56,7 @@ std::string elfStringAt(const std::vector<uint8_t>& b, size_t str_off, size_t st
 bool patchGffsModuleBuffer(std::vector<uint8_t>& b, std::string& error_out) {
     error_out.clear();
     if (b.size() == kPinnedKoSize && fnv1a64(b) == kPinnedKoFnv) {
-        const uint32_t w = readLe32(&b[kPinnedKoPatchOffset]);
+        const uint32_t w = readU32Le(&b[kPinnedKoPatchOffset]);
         if (w != kKoWordOld) {
             char msg[80];
             snprintf(msg, sizeof(msg), "unexpected instruction %08x in pinned g_ffs", w);
@@ -82,12 +74,12 @@ bool patchGffsModuleBuffer(std::vector<uint8_t>& b, std::string& error_out) {
         error_out = "not a little-endian ELF32 module";
         return false;
     }
-    const uint16_t e_type = readLe16(&b[16]);
-    const uint16_t e_machine = readLe16(&b[18]);
-    const uint32_t e_shoff = readLe32(&b[32]);
-    const uint16_t e_shentsize = readLe16(&b[46]);
-    const uint16_t e_shnum = readLe16(&b[48]);
-    const uint16_t e_shstrndx = readLe16(&b[50]);
+    const uint16_t e_type = readU16Le(&b[16]);
+    const uint16_t e_machine = readU16Le(&b[18]);
+    const uint32_t e_shoff = readU32Le(&b[32]);
+    const uint16_t e_shentsize = readU16Le(&b[46]);
+    const uint16_t e_shnum = readU16Le(&b[48]);
+    const uint16_t e_shstrndx = readU16Le(&b[50]);
     if (e_type != 1U || e_machine != 40U || e_shentsize < 40U || e_shnum == 0U ||
         e_shnum > 4096U || e_shoff > b.size() ||
         (b.size() - e_shoff) / e_shentsize < e_shnum) {
@@ -100,8 +92,8 @@ bool patchGffsModuleBuffer(std::vector<uint8_t>& b, std::string& error_out) {
     if (e_shstrndx < e_shnum) {
         const size_t sh = static_cast<size_t>(e_shoff) +
                           static_cast<size_t>(e_shstrndx) * e_shentsize;
-        shstr_off = readLe32(&b[sh + 16U]);
-        shstr_sz = readLe32(&b[sh + 20U]);
+        shstr_off = readU32Le(&b[sh + 16U]);
+        shstr_sz = readU32Le(&b[sh + 20U]);
     }
 
     int text_idx = -1;
@@ -109,11 +101,11 @@ bool patchGffsModuleBuffer(std::vector<uint8_t>& b, std::string& error_out) {
     size_t text_sz = 0U;
     for (uint16_t i = 0; i < e_shnum; ++i) {
         const size_t sh = static_cast<size_t>(e_shoff) + static_cast<size_t>(i) * e_shentsize;
-        const uint32_t sh_name = readLe32(&b[sh]);
-        const uint32_t sh_type = readLe32(&b[sh + 4U]);
-        const uint32_t sh_flags = readLe32(&b[sh + 8U]);
-        const uint32_t off = readLe32(&b[sh + 16U]);
-        const uint32_t sz = readLe32(&b[sh + 20U]);
+        const uint32_t sh_name = readU32Le(&b[sh]);
+        const uint32_t sh_type = readU32Le(&b[sh + 4U]);
+        const uint32_t sh_flags = readU32Le(&b[sh + 8U]);
+        const uint32_t off = readU32Le(&b[sh + 16U]);
+        const uint32_t sz = readU32Le(&b[sh + 20U]);
         if (sh_type != 1U || (sh_flags & 0x6U) != 0x6U || !sectionRangeValid(off, sz, b.size())) {
             continue;
         }
@@ -141,25 +133,25 @@ bool patchGffsModuleBuffer(std::vector<uint8_t>& b, std::string& error_out) {
     // Narrow to ffs_do_descs() when .symtab is present.
     for (uint16_t i = 0; i < e_shnum; ++i) {
         const size_t sh = static_cast<size_t>(e_shoff) + static_cast<size_t>(i) * e_shentsize;
-        if (readLe32(&b[sh + 4U]) != 2U) {  // SHT_SYMTAB
+        if (readU32Le(&b[sh + 4U]) != 2U) {  // SHT_SYMTAB
             continue;
         }
-        const uint32_t sym_off = readLe32(&b[sh + 16U]);
-        const uint32_t sym_sz = readLe32(&b[sh + 20U]);
-        const uint32_t str_idx = readLe32(&b[sh + 24U]);  // sh_link
-        const uint32_t entsz = readLe32(&b[sh + 36U]);
+        const uint32_t sym_off = readU32Le(&b[sh + 16U]);
+        const uint32_t sym_sz = readU32Le(&b[sh + 20U]);
+        const uint32_t str_idx = readU32Le(&b[sh + 24U]);  // sh_link
+        const uint32_t entsz = readU32Le(&b[sh + 36U]);
         if (entsz < 16U || str_idx >= e_shnum || !sectionRangeValid(sym_off, sym_sz, b.size())) {
             continue;
         }
         const size_t str_sh = static_cast<size_t>(e_shoff) + static_cast<size_t>(str_idx) * e_shentsize;
-        const size_t str_off = readLe32(&b[str_sh + 16U]);
-        const size_t str_sz = readLe32(&b[str_sh + 20U]);
+        const size_t str_off = readU32Le(&b[str_sh + 16U]);
+        const size_t str_sz = readU32Le(&b[str_sh + 20U]);
         for (size_t s = 0; s + entsz <= sym_sz; s += entsz) {
             const size_t p = sym_off + s;
-            const uint32_t st_name = readLe32(&b[p]);
-            const uint32_t st_value = readLe32(&b[p + 4U]);
-            const uint32_t st_size = readLe32(&b[p + 8U]);
-            const uint16_t st_shndx = readLe16(&b[p + 14U]);
+            const uint32_t st_name = readU32Le(&b[p]);
+            const uint32_t st_value = readU32Le(&b[p + 4U]);
+            const uint32_t st_size = readU32Le(&b[p + 8U]);
+            const uint16_t st_shndx = readU16Le(&b[p + 14U]);
             if (static_cast<int>(st_shndx) == text_idx && st_size >= 4U &&
                 sectionRangeValid(st_value, st_size, text_sz) &&
                 elfStringAt(b, str_off, str_sz, st_name) == "ffs_do_descs") {
@@ -174,7 +166,7 @@ bool patchGffsModuleBuffer(std::vector<uint8_t>& b, std::string& error_out) {
     size_t matches = 0U;
     size_t match_off = 0U;
     for (size_t off = scan_start; off + 4U <= scan_end; off += 4U) {
-        if (readLe32(&b[off]) == kKoWordOld) {
+        if (readU32Le(&b[off]) == kKoWordOld) {
             ++matches;
             match_off = off;
         }
@@ -1054,7 +1046,7 @@ int supervise(const std::string& data_dir, bool local) {
             ready_at = now;
         }
         if (trial_open && ready_at >= 0 && now - ready_at > kTrialStableMs) {
-            removeFile(trial);
+            markStable(data_dir);
             syncDirectory(data_dir);
             trial_open = false;
         }

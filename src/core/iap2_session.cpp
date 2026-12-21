@@ -9,6 +9,7 @@
 // GPL-3.0, Copyright (c) DiPlay contributors.
 
 #include "carplay/iap2_session.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -24,10 +25,6 @@ void setError(std::string* err, const std::string& msg) {
     if (err != NULL) {
         *err = msg;
     }
-}
-
-uint16_t readU16Be(const uint8_t* p) {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
 }
 
 bool containsU16(const std::vector<uint16_t>& vec, uint16_t value) {
@@ -866,6 +863,21 @@ bool Session::sendStandardSubscriptions() {
         listener_.onPowerUpdatesChanged(true);
     }
     return true;
+}
+
+bool Session::resubscribeRouteGuidance() {
+    if (!isReady()) {
+        return false;
+    }
+    Frame stop;
+    Frame start;
+    std::string err;
+    if (!buildStopRouteGuidanceUpdates(kRouteGuidanceComponentId, stop, &err) ||
+        !buildStartRouteGuidanceUpdates(kRouteGuidanceComponentId, start, &err)) {
+        listener_.onError(err);
+        return false;
+    }
+    return sendControlMessage(stop) && sendControlMessage(start);
 }
 
 bool Session::sendStartPowerUpdates() {

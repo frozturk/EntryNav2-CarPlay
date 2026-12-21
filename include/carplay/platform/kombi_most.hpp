@@ -109,13 +109,18 @@ struct MostHudShape {
 
 struct MostHudView {
     iap2::KombiDirection direction;
+    iap2::KombiRoundabout roundabout;
     std::string distance;
     std::string unit;
     std::string street;
 
-    MostHudView() : direction(iap2::kKombiDirNone), distance(), unit(), street() {}
+    MostHudView()
+        : direction(iap2::kKombiDirNone), roundabout(), distance(), unit(), street() {}
+    bool samePicture(const MostHudView& o) const {
+        return direction == o.direction && roundabout == o.roundabout;
+    }
     bool operator==(const MostHudView& o) const {
-        return direction == o.direction && distance == o.distance &&
+        return samePicture(o) && distance == o.distance &&
                unit == o.unit && street == o.street;
     }
     bool operator!=(const MostHudView& o) const { return !(*this == o); }
@@ -140,7 +145,11 @@ MostHudCall makeHudTextCall(uint16_t field, const std::string& utf8);
 MostHudCall makeHudEmptyCall(uint16_t field);
 MostHudCall makeHudSizeCall(uint16_t field);
 
-std::vector<MostHudShape> buildKombiArrowShapes(iap2::KombiDirection dir, uint16_t w, uint16_t h);
+/// The maneuver picture as filled convex polygons, white for the way to take and grey for the other
+/// roads. `roundabout` is used for kKombiDirRoundabout only.
+std::vector<MostHudShape> buildKombiArrowShapes(
+    iap2::KombiDirection dir, uint16_t w, uint16_t h,
+    const iap2::KombiRoundabout& roundabout = iap2::KombiRoundabout());
 void appendPictureDrawCalls(const std::vector<MostHudShape>& shapes,
                             uint16_t buffer_field,
                             std::vector<MostHudCall>& out);
@@ -186,6 +195,8 @@ public:
     /// Thread-safe: called from daemon/session thread when CarPlay iAP2 RouteGuidance updates.
     void updateGuidance(const iap2::RouteGuidanceSnapshot& snap);
     void onSessionEnded();
+    /// Thread-safe, for the status log only: an iAP2 message arrived (route guidance or another one).
+    void noteIap2Message(bool route_guidance);
 
     // VmostPeer (invoked on EvoKnob's vMOST thread)
     virtual bool wants(const VmostMsgView& m) const;
@@ -216,6 +227,8 @@ private:
     void flushQueue(uint32_t now_ms, VmostPort& port);
     void expireTimeouts(uint32_t now_ms);
     void setMarker(bool up);
+    void logStatus(uint32_t now_ms, uint32_t guidance_msgs, uint32_t other_msgs);
+    void logClusterMessage(const char* what, const VmostMsgView& m);
     bool isAllowedNow(uint32_t now_ms);
     bool withoutNavigation() const;
     void loadNavigationVariant();
@@ -223,6 +236,8 @@ private:
     void askAllSizes();
     void onSizesComplete(uint32_t now_ms);
     void stopWithReason(const char* why);
+    void pauseForTimeouts(const char* why, uint32_t now_ms);
+    void resumeAfterPause(uint32_t now_ms, bool want_guidance);
     void deregisterShadows(VmostPort& port);
 
     // Automatic 6WA field creation/adoption for cars coded without BMW navigation (PR #381).
@@ -256,6 +271,9 @@ private:
     MostHudView pending_view_;
     uint32_t input_gen_;
     bool session_ended_flag_;
+    uint32_t hold_ms_;            // how long a gap in the guidance keeps the display
+    uint32_t guidance_msgs_;
+    uint32_t other_msgs_;
 
     Phase phase_;
     uint16_t hud_addr_;
@@ -274,6 +292,7 @@ private:
     uint32_t last_send_ms_;
     uint32_t last_policy_check_ms_;
     uint32_t seen_input_gen_;
+    uint32_t gap_since_ms_;
     unsigned consecutive_timeouts_;
     bool allowed_;
     bool showing_;
@@ -281,6 +300,18 @@ private:
     MostHudView shown_view_;
     uint16_t visible_pic_;
     std::vector<uint8_t> last_moved_payload_;
+
+    // Status log (once a minute while guidance is shown)
+    uint32_t status_since_ms_;
+    uint32_t status_guidance_base_;
+    uint32_t status_other_base_;
+    unsigned status_redraws_;
+    unsigned status_shows_;
+    unsigned status_calls_;
+    unsigned status_answers_;
+    unsigned status_timeouts_;
+    unsigned status_offers_;
+    unsigned cluster_msgs_logged_;
 
     // Creation / adoption / undo state
     int create_step_;
@@ -303,6 +334,9 @@ private:
     unsigned releases_ok_;
     unsigned releases_refused_;
     bool retry_after_undo_;
+    bool resume_after_off_;       // kombi-off removed our fields or met a paused display
+    bool paused_by_timeouts_;     // kPhaseStopped only because answers were missing
+    uint32_t paused_at_ms_;
     bool create_sent_;
     bool adds_sent_;
     uint32_t channel_;

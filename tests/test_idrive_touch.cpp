@@ -451,6 +451,18 @@ TEST_CASE(holdMachineFmRadioAfWinBackAndOwnPopupCleanup) {
         CHECK_EQ(rhmi::kEvHoldCarPlay, io.events.back());
         CHECK(io.sends.empty());  // did NOT send "hide"
 
+        // iDrive audio source switch from FM to CarPlay raises Media/Radio (screen 20) without a key.
+        hm.carPlayVisible(true, 21L);
+        hm.carPlayFocus(true);
+        io.events.clear();
+        hm.carPlayFocus(false);
+        hm.carPlayVisible(false, 22L);
+        hm.screenChanged(kMediaMenuScreen);
+        hm.poll(io.svc, 22L);
+        REQUIRE(!io.events.empty());
+        CHECK_EQ(rhmi::kEvHoldCarPlay, io.events.back());
+        CHECK(io.sends.empty());  // did NOT send "hide"
+
         // If a hard key WAS pressed 2 s ago, radio page is driver's choice -> steps aside.
         hm.carPlayVisible(true, 21L);
         hm.carPlayFocus(true);

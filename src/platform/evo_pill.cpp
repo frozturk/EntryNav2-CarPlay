@@ -628,7 +628,26 @@ void EvoPill::run() {
         p[1].fd = wl_fd;
         p[1].events = POLLIN;
         p[1].revents = 0;
-        const int r = poll(p, wl_fd >= 0 ? 2 : 1, 100);
+        // Sleep without a timeout only when nothing is visible or pending (every state change
+        // writes the wake pipe). A pending show/hide keeps the 100 ms retry; a visible pill sleeps
+        // until its hide time. Without a valid wake descriptor the 100 ms timeout stays.
+        int timeout_ms = 100;
+        if (wake_fd_[0] >= 0) {
+            bool pending = false;
+            {
+                LockGuard lock(mu_);
+                pending = show_pending_ || hide_pending_;
+            }
+            if (!pending) {
+                timeout_ms = -1;
+                if (visible) {
+                    const int32_t left =
+                        static_cast<int32_t>(hide_at - static_cast<uint32_t>(monotonicMillis()));
+                    timeout_ms = left > 0 ? left : 0;
+                }
+            }
+        }
+        const int r = poll(p, wl_fd >= 0 ? 2 : 1, timeout_ms);
         if (r < 0 && errno != EINTR) {
             break;
         }

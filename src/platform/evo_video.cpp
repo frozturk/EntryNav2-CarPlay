@@ -69,7 +69,18 @@ EvoVideo::EvoVideo()
       idr_seen_(0),
       frames_at_start_(0),
       stall_(),
-      pacer_() {
+      pacer_(),
+      queued_bytes_(0U),
+      submitting_(false),
+      stall_pending_(false),
+      lost_pending_(false),
+      chain_broken_(false),
+      waiting_idr_(false),
+      idr_wait_since_ms_(0U),
+      loss_reported_ms_(0U),
+      show_uncertain_(false),
+      show_backoff_ms_(0U),
+      next_show_ms_(0) {
 #ifndef _WIN32
     pthread_mutex_init(&mu_, NULL);
     pthread_condattr_t attr;
@@ -276,6 +287,10 @@ bool EvoVideo::start() {
         stall_.restart();
         pacer_.setIntervalMs(cfg_.frame_pacing_ms);
         pacer_.reset();
+        resetQueueStateLocked();
+        show_uncertain_ = false;
+        show_backoff_ms_ = 0U;
+        next_show_ms_ = 0;
     }
 #else
     pthread_mutex_lock(&mu_);
@@ -292,6 +307,10 @@ bool EvoVideo::start() {
     stall_.restart();
     pacer_.setIntervalMs(cfg_.frame_pacing_ms);
     pacer_.reset();
+    resetQueueStateLocked();
+    show_uncertain_ = false;
+    show_backoff_ms_ = 0U;
+    next_show_ms_ = 0;
     pthread_mutex_unlock(&mu_);
 #endif
 
@@ -300,6 +319,13 @@ bool EvoVideo::start() {
         stop();
         return false;
     }
+#ifndef _WIN32
+    if (!submit_thread_.start(&EvoVideo::submitStub, this)) {
+        CARPLAY_LOG_ERROR("video", "failed to start video submit thread");
+        stop();
+        return false;
+    }
+#endif
 
     const bool inset_overlay =
         (cfg_.dst_x > 0U || cfg_.width < cfg_.display_width || cfg_.height < cfg_.display_height);
@@ -344,6 +370,7 @@ void EvoVideo::stop() {
     pthread_mutex_unlock(&mu_);
 #endif
 
+    submit_thread_.join();  // from here on nothing uses h_ or the pool
     ev_thread_.join();
 
     ilm_.setSurfaceVisibility(cfg_.surface_id, false);
@@ -372,6 +399,7 @@ void EvoVideo::stop() {
     }
 #else
     pthread_mutex_lock(&mu_);
+    clearQueueLocked();  // keeps the newest SPS/PPS for the next start()
     started_ = false;
     visible_ = false;
     ready_ = false;
@@ -396,7 +424,7 @@ void EvoVideo::setVisible(bool visible) {
         if (!started_ || (visible && !ready_)) {
             return;
         }
-        cur_visible = visible_;
+        cur_visible = visible_ || (!visible && show_uncertain_);
     }
 #else
     pthread_mutex_lock(&mu_);
@@ -404,11 +432,19 @@ void EvoVideo::setVisible(bool visible) {
         pthread_mutex_unlock(&mu_);
         return;
     }
-    cur_visible = visible_;
+    cur_visible = visible_ || (!visible && show_uncertain_);
     pthread_mutex_unlock(&mu_);
 #endif
 
+    if (!visible) {
+        // Hiding (reversing camera) is always tried at once, and the next show starts afresh.
+        show_backoff_ms_ = 0U;
+        next_show_ms_ = 0;
+    }
     if (visible == cur_visible) {
+        return;
+    }
+    if (visible && monotonicMillis() < next_show_ms_) {
         return;
     }
     if (visible) {
@@ -425,6 +461,17 @@ void EvoVideo::setVisible(bool visible) {
         visible_ = visible;
         pthread_mutex_unlock(&mu_);
 #endif
+        show_uncertain_ = false;
+        show_backoff_ms_ = 0U;
+        next_show_ms_ = 0;
+    } else if (visible) {
+        // A command that timed out may still have shown the surface.
+        show_uncertain_ = true;
+        show_backoff_ms_ = show_backoff_ms_ == 0U ? 250U : show_backoff_ms_ * 2U;
+        if (show_backoff_ms_ > 2000U) {
+            show_backoff_ms_ = 2000U;
+        }
+        next_show_ms_ = monotonicMillis() + show_backoff_ms_;
     }
 }
 
@@ -631,8 +678,13 @@ void EvoVideo::postCodecConfig(const uint8_t* data, size_t len) {
     }
 #else
     pthread_mutex_lock(&mu_);
-    codec_cfg_.assign(data, data + len);
-    config_sent_ = false;
+    if (queue_.empty()) {
+        codec_cfg_.assign(data, data + len);
+        config_sent_ = false;
+    } else {
+        // Frames still queued belong to the old SPS/PPS; switch when the last of them is gone.
+        queue_.back().next_cfg.assign(data, data + len);
+    }
     pthread_mutex_unlock(&mu_);
 #endif
     CARPLAY_LOG_INFO("video", "codec config (SPS/PPS) %zu B cached", len);
@@ -643,16 +695,13 @@ bool EvoVideo::isIdr(const uint8_t* data, size_t len) {
         return false;
     }
     for (size_t i = 0; i + 3U < len; ++i) {
-        if (data[i] == 0x00U && data[i + 1U] == 0x00U) {
-            size_t j = 0;
-            if (data[i + 2U] == 0x01U) {
-                j = i + 3U;
-            } else if (i + 4U < len && data[i + 2U] == 0x00U && data[i + 3U] == 0x01U) {
-                j = i + 4U;
+        // A 4-byte start code ends in a 3-byte one, so this finds both.
+        if (data[i] == 0x00U && data[i + 1U] == 0x00U && data[i + 2U] == 0x01U) {
+            const unsigned type = data[i + 3U] & 0x1FU;
+            if (type >= 1U && type <= 5U) {
+                return type == 5U;  // the first slice decides for the whole picture
             }
-            if (j != 0U && j < len && (data[j] & 0x1FU) == 5U) {
-                return true;
-            }
+            i += 2U;
         }
     }
     return false;
@@ -669,6 +718,7 @@ VideoFrameFate EvoVideo::postVideoFrameDetailed(const uint8_t* data, size_t len,
     (void)len;
     return kFrameNoStream;
 #else
+    const bool idr = isIdr(data, len);
     pthread_mutex_lock(&mu_);
     if (!running_ || !started_) {
         pthread_mutex_unlock(&mu_);
@@ -689,98 +739,272 @@ VideoFrameFate EvoVideo::postVideoFrameDetailed(const uint8_t* data, size_t len,
     }
 
     const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
-    const bool idr = isIdr(data, len);
-    const uint32_t pace_ms = pacer_.waitBeforeFrameMs(now_ms, idr);
-    if (pace_ms > 0U && running_) {
-        struct timespec pace_until;
-        clock_gettime(CLOCK_MONOTONIC, &pace_until);
-        pace_until.tv_sec += static_cast<time_t>(pace_ms / 1000U);
-        pace_until.tv_nsec += static_cast<long>(pace_ms % 1000U) * 1000000L;
-        if (pace_until.tv_nsec >= 1000000000L) {
-            pace_until.tv_sec += 1;
-            pace_until.tv_nsec -= 1000000000L;
-        }
-        pthread_cond_timedwait(&cv_, &mu_, &pace_until);
-        if (!running_ || !started_) {
-            pthread_mutex_unlock(&mu_);
-            return kFrameNoStream;
-        }
-    }
     if (idr) {
         ++idr_seen_;
     }
-    const bool prepend_cfg = idr && !config_sent_ && !codec_cfg_.empty();
-    const size_t need = len + (prepend_cfg ? codec_cfg_.size() : 0U);
-
-    int bi = pool_.acquireFree();
-    if (bi < 0 && cfg_.acquire_timeout_ms > 0 && !stall_.stuck(now_ms)) {
-        struct timespec deadline;
-        clock_gettime(CLOCK_MONOTONIC, &deadline);
-        const long add_ms = static_cast<long>(cfg_.acquire_timeout_ms);
-        deadline.tv_sec += add_ms / 1000L;
-        deadline.tv_nsec += (add_ms % 1000L) * 1000000L;
-        if (deadline.tv_nsec >= 1000000000L) {
-            deadline.tv_sec += 1;
-            deadline.tv_nsec -= 1000000000L;
+    // Checked here too: after an overflow the queue may be empty while the decoder still holds
+    // every buffer, and then the submit thread has nothing to wait with.
+    if (pool_.acquireFree() < 0) {
+        noteStarvedLocked(now_ms);
+    }
+    VideoFrameFate fate = enqueueLocked(data, len, idr, now_ms);
+    if (stall_pending_) {
+        stall_pending_ = false;
+        if (visible_) {
+            fate = kFrameStalled;
+        } else {
+            stall_.restart();  // hidden meanwhile: never restart the decoder behind the camera
         }
-        while (bi < 0 && running_) {
-            if (pthread_cond_timedwait(&cv_, &mu_, &deadline) == ETIMEDOUT) {
+    }
+    if (fate == kFrameDecoding &&
+        (lost_pending_ ||
+         (chain_broken_ &&
+          static_cast<uint32_t>(now_ms - loss_reported_ms_) >= kLossRepeatMs))) {
+        fate = kFrameLost;
+    }
+    if (fate == kFrameLost) {
+        lost_pending_ = false;
+        loss_reported_ms_ = now_ms;
+    }
+    pthread_cond_broadcast(&cv_);
+    pthread_mutex_unlock(&mu_);
+    return fate;
+#endif
+}
+
+void EvoVideo::resetQueueStateLocked() {
+    stall_pending_ = false;
+    lost_pending_ = false;
+    chain_broken_ = false;
+    waiting_idr_ = false;
+}
+
+// Every frame leaves the queue through here (or hands next_cfg on), so SPS/PPS become current
+// exactly between the frames they arrived between, also when those frames are dropped.
+void EvoVideo::popFrontLocked(std::vector<uint8_t>* data) {
+    QueuedFrame& front = queue_.front();
+    queued_bytes_ -= front.data.size();
+    if (!front.next_cfg.empty()) {
+        codec_cfg_.swap(front.next_cfg);
+        config_sent_ = false;
+    }
+    if (data != NULL) {
+        data->swap(front.data);
+    }
+    queue_.pop_front();
+}
+
+size_t EvoVideo::clearQueueLocked() {
+    const size_t n = queue_.size();
+    while (!queue_.empty()) {
+        popFrontLocked(NULL);
+    }
+    return n;
+}
+
+#ifndef _WIN32
+void EvoVideo::waitMsLocked(uint32_t ms) {
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += static_cast<time_t>(ms / 1000U);
+    until.tv_nsec += static_cast<long>(ms % 1000U) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec += 1;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&cv_, &mu_, &until);
+}
+
+// Smooths bursts without adding lasting delay: 60 fps input is faster than the 25 ms default
+// interval, so pacing is skipped once a backlog forms and never holds a frame for longer than
+// one interval after it arrived.
+uint32_t EvoVideo::paceWaitLocked(uint32_t now_ms) const {
+    if (queue_.size() > kPacedQueueFrames) {
+        return 0U;
+    }
+    const QueuedFrame& front = queue_.front();
+    const uint32_t interval = pacer_.intervalMs();
+    const uint32_t age = static_cast<uint32_t>(now_ms - front.queued_ms);
+    if (age >= interval) {
+        return 0U;
+    }
+    const uint32_t wait = pacer_.waitBeforeFrameMs(now_ms, front.idr);
+    return wait < interval - age ? wait : interval - age;
+}
+
+void EvoVideo::noteStarvedLocked(uint32_t now_ms) {
+    if (stall_.starved(now_ms, visible_)) {
+        stall_pending_ = true;
+        CARPLAY_LOG_ERROR("video",
+                          "no buffer back from decoder for %u ms (all %u out): decoder stalled",
+                          static_cast<unsigned>(DecoderStall::kLimitMs), cfg_.pool_count);
+    }
+}
+
+void EvoVideo::noteLossLocked() {
+    ++frames_dropped_;
+    lost_pending_ = true;
+    for (size_t i = 0; i < queue_.size(); ++i) {
+        if (queue_[i].idr) {
+            return;  // an IDR behind the lost frame already repairs the picture
+        }
+    }
+    chain_broken_ = true;
+}
+
+bool EvoVideo::fitsLocked(size_t len) const {
+    return queue_.size() < kMaxQueuedFrames && queued_bytes_ + len <= kMaxQueuedBytes;
+}
+
+// Overflow: P frames depend on earlier ones, so a single frame cannot be dropped cleanly. Skips
+// ahead to an IDR if there is one; otherwise empties the backlog and waits briefly for a new one.
+bool EvoVideo::makeRoomLocked(size_t len, bool idr, uint32_t now_ms) {
+    if (fitsLocked(len)) {
+        return true;
+    }
+    const size_t before = queue_.size();
+    size_t drop = before;
+    if (!idr) {
+        for (size_t i = before; i > 0U; --i) {
+            if (queue_[i - 1U].idr) {
+                drop = i - 1U;  // the newest queued IDR needs nothing before it
                 break;
             }
-            bi = pool_.acquireFree();
         }
     }
-    if (bi < 0) {
-        ++frames_dropped_;
-        const uint32_t after_ms = static_cast<uint32_t>(monotonicMillis());
-        const bool stalled = stall_.starved(after_ms, visible_);
-        const unsigned pool_n = cfg_.pool_count;
-        pthread_mutex_unlock(&mu_);
-        if (stalled) {
-            CARPLAY_LOG_ERROR("video",
-                              "no buffer back from decoder for %u ms (all %u out): decoder stalled",
-                              DecoderStall::kLimitMs, pool_n);
-            return kFrameStalled;
+    for (; drop > 0U; --drop) {
+        popFrontLocked(NULL);
+    }
+    const bool resumed = idr || (!queue_.empty() && fitsLocked(len));
+    if (!resumed) {
+        while (queue_.size() > 1U) {
+            QueuedFrame& back = queue_.back();
+            queued_bytes_ -= back.data.size();
+            if (!back.next_cfg.empty()) {
+                queue_[queue_.size() - 2U].next_cfg.swap(back.next_cfg);
+            }
+            queue_.pop_back();
         }
+        chain_broken_ = true;
+        waiting_idr_ = true;
+        idr_wait_since_ms_ = now_ms;
+    }
+    const size_t dropped = before - queue_.size();
+    frames_dropped_ += dropped;
+    CARPLAY_LOG_WARN("video", "decoder fell behind: dropped %u queued frames, %s",
+                     static_cast<unsigned>(dropped),
+                     resumed ? "continuing at a keyframe" : "waiting for a keyframe");
+    return resumed;
+}
+
+VideoFrameFate EvoVideo::enqueueLocked(const uint8_t* data, size_t len, bool idr,
+                                       uint32_t now_ms) {
+    if (len > cfg_.pool_buf_size) {
+        noteLossLocked();
+        CARPLAY_LOG_WARN("video", "frame %zu B > dma-buf %u B", len, cfg_.pool_buf_size);
         return kFrameLost;
     }
+    if (waiting_idr_ &&
+        (idr || static_cast<uint32_t>(now_ms - idr_wait_since_ms_) >= kIdrWaitMs)) {
+        // No IDR in time (the daemon limits keyframe requests): a damaged picture that moves is
+        // better than a frozen one.
+        waiting_idr_ = false;
+    }
+    if (waiting_idr_ || !makeRoomLocked(len, idr, now_ms)) {
+        ++frames_dropped_;
+        return kFrameLost;
+    }
+    queue_.push_back(QueuedFrame());
+    QueuedFrame& frame = queue_.back();
+    frame.data.assign(data, data + len);
+    frame.idr = idr;
+    frame.queued_ms = now_ms;
+    queued_bytes_ += len;
+    if (idr) {
+        chain_broken_ = false;
+    }
+    return kFrameDecoding;
+}
+
+void EvoVideo::submitStub(void* self) {
+    static_cast<EvoVideo*>(self)->submitLoop();
+}
+
+// The front frame stays queued while it waits, and everything is checked again after each wakeup,
+// so stop(), reconfigureStream() and an abort can take the queue away at any time.
+void EvoVideo::submitLoop() {
+    pthread_mutex_lock(&mu_);
+    while (running_) {
+        if (queue_.empty() || aborted_) {
+            pthread_cond_wait(&cv_, &mu_);
+            continue;
+        }
+        const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
+        const uint32_t pace_ms = paceWaitLocked(now_ms);
+        if (pace_ms > 0U) {
+            waitMsLocked(pace_ms);
+            continue;
+        }
+        const int bi = pool_.acquireFree();
+        if (bi < 0) {
+            noteStarvedLocked(now_ms);
+            waitMsLocked(cfg_.acquire_timeout_ms > 0
+                             ? static_cast<uint32_t>(cfg_.acquire_timeout_ms)
+                             : 20U);
+            continue;
+        }
+        submitFrontLocked(bi);
+    }
+    pthread_mutex_unlock(&mu_);
+}
+
+// Called and returns with mu_ held, but releases it for the copy and the decoder call.
+void EvoVideo::submitFrontLocked(int bi) {
     stall_.bufferBack();
-
     DmaBufPool::Buf& buf = pool_.at(bi);
-    if (need > buf.size) {
-        ++frames_dropped_;
-        pthread_mutex_unlock(&mu_);
-        CARPLAY_LOG_WARN("video", "frame %zu B > dma-buf %u B", need, buf.size);
-        return kFrameLost;
-    }
-
-    size_t off = 0;
+    const bool idr = queue_.front().idr;
+    const bool prepend_cfg = idr && !config_sent_ && !codec_cfg_.empty();
+    std::vector<uint8_t> cfg;
     if (prepend_cfg) {
-        std::memcpy(buf.map, &codec_cfg_[0], codec_cfg_.size());
-        off = codec_cfg_.size();
+        cfg = codec_cfg_;
+    }
+    const size_t need = queue_.front().data.size() + cfg.size();
+    const bool too_big = need > buf.size;
+    if (prepend_cfg && !too_big) {
         config_sent_ = true;
     }
-    std::memcpy(buf.map + off, data, len);
+    std::vector<uint8_t> data;
+    popFrontLocked(&data);
+    if (too_big) {
+        noteLossLocked();
+        CARPLAY_LOG_WARN("video", "frame %zu B > dma-buf %u B", need, buf.size);
+        return;
+    }
     buf.in_flight = true;
-    const int fd = buf.fd;
+    submitting_ = true;
     ++frames_in_;
     pacer_.noteSubmitted(static_cast<uint32_t>(monotonicMillis()));
     pthread_mutex_unlock(&mu_);
 
-    const int rc = xsv_.xsv_decode_video_frame(h_, fd, static_cast<uint32_t>(need));
+    if (prepend_cfg) {
+        std::memcpy(buf.map, &cfg[0], cfg.size());
+    }
+    std::memcpy(buf.map + cfg.size(), &data[0], data.size());
+    const int rc = xsv_.xsv_decode_video_frame(h_, buf.fd, static_cast<uint32_t>(need));
+
+    pthread_mutex_lock(&mu_);
+    submitting_ = false;
     if (rc < 0) {
-        pthread_mutex_lock(&mu_);
         buf.in_flight = false;
+        stall_.bufferBack();
         if (prepend_cfg) {
             config_sent_ = false;
         }
-        pthread_cond_signal(&cv_);
-        pthread_mutex_unlock(&mu_);
-        return kFrameLost;
+        noteLossLocked();
     }
-    return kFrameDecoding;
-#endif
+    pthread_cond_broadcast(&cv_);
 }
+#endif
 
 bool EvoVideo::postVideoFrame(const uint8_t* data, size_t len, uint64_t pts) {
     return postVideoFrameDetailed(data, len, pts) == kFrameDecoding;
@@ -863,7 +1087,11 @@ void EvoVideo::eventLoop() {
                 if (bi >= 0) {
                     pool_.at(bi).in_flight = false;
                     stall_.bufferBack();
-                    pthread_cond_signal(&cv_);
+                    if (stall_pending_) {
+                        stall_pending_ = false;  // recovered before anyone was told
+                        stall_.restart();
+                    }
+                    pthread_cond_broadcast(&cv_);
                 }
                 pthread_mutex_unlock(&mu_);
 #endif
@@ -887,6 +1115,7 @@ void EvoVideo::eventLoop() {
 #else
                 pthread_mutex_lock(&mu_);
                 aborted_ = true;
+                frames_dropped_ += clearQueueLocked();
                 pthread_cond_broadcast(&cv_);
                 pthread_mutex_unlock(&mu_);
 #endif
@@ -924,6 +1153,13 @@ bool EvoVideo::reconfigureStream(uint32_t new_width, uint32_t new_height) {
     }
 #else
     pthread_mutex_lock(&mu_);
+    // Queued frames have the old resolution too: drop them, and let the submit thread finish the
+    // one it holds, so that it does not use h_ while the stream is configured below.
+    frames_dropped_ += clearQueueLocked();
+    while (submitting_) {
+        pthread_cond_wait(&cv_, &mu_);
+    }
+    resetQueueStateLocked();
     codec_cfg_.clear();
     config_sent_ = false;
     pthread_mutex_unlock(&mu_);

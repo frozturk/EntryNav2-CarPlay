@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "carplay/airplay_crypto.hpp"
+#include "carplay/byte_order.hpp"
 #include "carplay/ntp_timing.hpp"
 #include "carplay/platform/log.hpp"
 
@@ -36,18 +37,6 @@ static const int kMaxDatagramsPerWakeup = 64;
 static const size_t kScreenReadChunkBytes = 64U * 1024U;
 static const size_t kIapReadChunkBytes = 16U * 1024U;  // IapTunnel.kt READ_CHUNK_BYTES
 static const size_t kCompactThresholdBytes = 64U * 1024U;
-
-uint16_t readU16Le(const uint8_t* p) {
-    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
-                                 (static_cast<uint16_t>(p[1]) << 8));
-}
-
-uint32_t readU32Be(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) |
-           static_cast<uint32_t>(p[3]);
-}
 
 std::string toUpperAscii(const std::string& s) {
     std::string out(s);
@@ -1295,6 +1284,10 @@ void MediaEngine::onSessionClosed(session::Session& /*session*/) {
 // leaves its container BEFORE its sink notification, and releaseSlot() defers the delete of a
 // dispatching slot.
 void MediaEngine::closeAllStreams() {
+    if (audio_auth_failures_ != 0U) {
+        CARPLAY_LOG_WARN("media", "closing streams; %llu audio datagram(s) failed authentication so far",
+                         static_cast<unsigned long long>(audio_auth_failures_));
+    }
     IapSlot* iap = iap_stream_;
     iap_stream_ = NULL;
     releaseSlot(iap);

@@ -441,6 +441,23 @@ void UsbDevfsInterface::listDeviceNodeHolders(const std::string& dev_path,
 #endif
 }
 
+bool UsbDevfsInterface::isDevicePresent(const std::string& sysfs_root,
+                                        const UsbDeviceInfo& dev,
+                                        bool& present_out) {
+    present_out = false;
+    std::vector<UsbDeviceInfo> devs;
+    if (!enumerateDevices(sysfs_root, devs)) {
+        return false;
+    }
+    for (size_t i = 0; i < devs.size(); ++i) {
+        if (dev.sameBusDev(devs[i])) {
+            present_out = true;
+            break;
+        }
+    }
+    return true;
+}
+
 void UsbDevfsInterface::sleepForMs(uint32_t ms) { sleepMs(static_cast<int>(ms)); }
 
 // ------------------------------------------------------------------------------------------------
@@ -556,6 +573,31 @@ bool PosixUsbDevfs::enumerateDevices(const std::string& sysfs_root,
         out.push_back(info);
     }
     closedir(dir);
+    return true;
+#endif
+}
+
+bool PosixUsbDevfs::isDevicePresent(const std::string& sysfs_root,
+                                    const UsbDeviceInfo& dev,
+                                    bool& present_out) {
+#ifndef __linux__
+    return UsbDevfsInterface::isDevicePresent(sysfs_root, dev, present_out);
+#else
+    if (dev.sysfs_path.empty()) {
+        return UsbDevfsInterface::isDevicePresent(sysfs_root, dev, present_out);
+    }
+    // Same checks as enumerateDevices() applies to this one directory, without the other files.
+    present_out = false;
+    UsbDeviceInfo cur;
+    std::string s_vid, s_pid, s_bus, s_dev;
+    if (readSmallTextFile(dev.sysfs_path + "/idVendor", s_vid) &&
+        readSmallTextFile(dev.sysfs_path + "/idProduct", s_pid) &&
+        readSmallTextFile(dev.sysfs_path + "/busnum", s_bus) &&
+        readSmallTextFile(dev.sysfs_path + "/devnum", s_dev) &&
+        parseHexU16(s_vid, cur.vendor_id) && parseHexU16(s_pid, cur.product_id) &&
+        parseDecU8(s_bus, cur.bus_num) && parseDecU8(s_dev, cur.dev_num)) {
+        present_out = dev.sameBusDev(cur);
+    }
     return true;
 #endif
 }
@@ -1163,6 +1205,25 @@ void UsbHost::pollHotplug() {
     if (!started_) {
         return;
     }
+    // While a device is open (and nothing is ignored) only that device needs checking. With
+    // ignored entries pending, a full enumeration keeps forgetGoneIgnored() exact, so an ignored
+    // device that is replugged while another one is open cannot stay ignored.
+    if (device_open_ && ignored_devices_.empty()) {
+        bool present = false;
+        if (!backend_->isDevicePresent(config_.sysfs_devices_root, current_info_, present)) {
+            return;
+        }
+        if (!present) {
+            CARPLAY_LOG_INFO("usb", "Apple USB device %04x:%04x (%u/%u) removed from sysfs",
+                             static_cast<unsigned>(current_info_.vendor_id),
+                             static_cast<unsigned>(current_info_.product_id),
+                             static_cast<unsigned>(current_info_.bus_num),
+                             static_cast<unsigned>(current_info_.dev_num));
+            handleUnexpectedDisconnect();
+        }
+        return;
+    }
+
     std::vector<UsbDeviceInfo> devs;
     if (!backend_->enumerateDevices(config_.sysfs_devices_root, devs)) {
         return;

@@ -119,6 +119,13 @@ struct CarPlayDaemonConfig {
     uint16_t test_touch_udp_port;
 
     int64_t tick_interval_ms;
+    /// RAM log (used when "keep logs" is off) bounded by the 5 s log check when stderr is that file;
+    /// its one `.old` generation sits next to it. Empty = do not check.
+    std::string ram_log_path;
+    /// Cap for carplayd.log and the RAM log (kept_log.hpp).
+    int64_t log_max_bytes;
+    /// How often the longest reactor callback is considered for an INFO line (only if over 20 ms).
+    int64_t stall_report_interval_ms;
 
     StorageOptions storage_options;
     EvoVideoConfig video_config;
@@ -184,6 +191,9 @@ struct CarPlayDaemonConfig {
           use_test_touch_udp(false),
           test_touch_udp_port(0U),
           tick_interval_ms(100),
+          ram_log_path(contract::kServiceLog),
+          log_max_bytes(512 * 1024),
+          stall_report_interval_ms(60000),
           storage_options(),
           video_config(),
           audio_config(),
@@ -246,7 +256,9 @@ public:
     void stepVisibility();
     // Visit 9: <data_dir>/last_run.txt survives a head-unit reset, so an unexpected reboot can be
     // timed against carplayd's last state (rewritten every 30 s and on each state change).
-    void writeBreadcrumb(const char* note);
+    // `durable` false (periodic 30 s update): same atomic rename, no fsync on the reactor thread.
+    void writeBreadcrumb(const char* note, bool durable = true);
+    void reportReactorStall(int64_t now_ms);
     // Visit 10: DDPServer lend-back policy (see DdpHandoffConfig::lend_back).
     void stepAudioSource();
     void stepDdp(int64_t now_ms);
@@ -393,10 +405,19 @@ private:
     EvoKnob knob_;
     EvoTouch touch_;
     EvoInputBridge* input_bridge_;
+    void logGuidanceFrame(const iap2::Frame& frame, bool changed);
     iap2::RouteGuidanceTracker route_guidance_;
     KombiMostHud kombi_hud_;
     bool kombi_attached_;
+    int64_t guidance_log_window_ms_;
+    unsigned guidance_log_lines_;
+    unsigned guidance_log_skipped_;
+    void stepGuidanceAsk(int64_t now_ms);
+    bool guidance_seen_;              // the phone sent route guidance in this session
+    unsigned guidance_asks_;          // subscriptions repeated in this session
+    int64_t guidance_next_ask_ms_;
     int64_t last_log_trim_ms_;
+    int64_t last_stall_report_ms_;
 
     EvoControl control_;
     PeekTiming peek_;

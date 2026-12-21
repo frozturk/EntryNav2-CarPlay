@@ -185,6 +185,9 @@ std::vector<LogCopySource> defaultCarPlayLogSources(const std::string& data_dir)
     if (lstat(contract::kServiceLog, &ram) == 0 && S_ISREG(ram.st_mode)) {
         sources.push_back(LogCopySource(contract::kServiceLog, "service-tmp.log", true));
     }
+    if (lstat(contract::kServiceLogOld, &ram) == 0 && S_ISREG(ram.st_mode)) {
+        sources.push_back(LogCopySource(contract::kServiceLogOld, "service-tmp.old.log", true));
+    }
 #endif
     sources.push_back(LogCopySource(base + "/last_run.txt", "last_run.txt", false));
     sources.push_back(LogCopySource(base + "/carplay.conf", "carplay.conf", false));

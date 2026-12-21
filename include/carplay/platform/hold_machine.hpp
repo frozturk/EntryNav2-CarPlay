@@ -43,7 +43,6 @@ static const unsigned kEvOpenMenu = 51U;     // -> state 10 (EntryCarPlay menu)
 static const unsigned kEvHoldCarPlay = 52U;  // -> state 13 (blank hold state)
 static const unsigned kEvOwnPopup = 53U;     // -> popupState 14
 
-static const unsigned kActEntry = 2U;
 static const unsigned kActStart = 21U;
 static const unsigned kActStop = 22U;
 static const unsigned kActAutostart = 24U;
@@ -53,6 +52,7 @@ static const unsigned kActCopyLogs = 28U;
 static const unsigned kActUpdate = 29U;
 static const unsigned kActDongle = 33U;
 static const unsigned kActSpeakers = 49U;
+static const unsigned kActKombi = 54U;
 
 static const unsigned kEntryTextModel = 3U;
 static const unsigned kEntryImageModel = 4U;
@@ -79,6 +79,7 @@ static const unsigned kCopyLogsModel = 43U;
 static const unsigned kUpdateModel = 44U;
 static const unsigned kDongleModel = 45U;
 static const unsigned kSpeakersModel = 47U;
+static const unsigned kKombiModel = 55U;
 static const unsigned kStartButton = 61U;
 static const unsigned kStopButton = 62U;
 
@@ -256,6 +257,8 @@ static const int kScreenUnknown = -1;
 static const int kOurScreensFrom = 50000;
 // hmi.graphicalContext visibleContext of iDrive's FM station page (auto-raised by AF tuner).
 static const int kRadioStationScreen = 523;
+// hmi.graphicalContext visibleContext of iDrive's Media/Radio menu (auto-raised when audio leaves FM).
+static const int kMediaMenuScreen = 20;
 // iDrive's incoming call popup (answer / decline), drawn over our blank state (issue #12).
 static const int kIncomingCallScreen = 510;
 // iDrive's "Active calls" page. While it has the focus a controller press ends the call (issue #24).
@@ -298,6 +301,12 @@ public:
     static const int kPopupAsideS = 115;
     // During a call: how often iDrive is asked to give the controller back to CarPlay.
     static const int kCallReclaims = 3;
+    // iDrive opens Media/Radio this soon after the car connected CarPlay's music (the 8 times in
+    // logs: within about a second); the margin before it covers the two arriving out of order.
+    static const long kSourceJumpMs = 1500;
+    static const long kSourceJumpEarlyMs = 500;
+    // The audio helper may tell about it late, but later than this the menu stays closed.
+    static const long kMenuReturnMs = 2500;
 
     explicit HoldMachine(HoldIo& io);
 
@@ -319,6 +328,15 @@ public:
     void carPlayFocus(bool focused);
     void carPlayVisible(bool visible, long now);
     void menuFocus(unsigned state, bool focused, long now, long now_ms);
+
+    /// Our menu lost the focus: was it iDrive, opening Media/Radio because the car connected
+    /// CarPlay's music at `source_ms` (0 = unknown)? Then the menu is opened again, once.
+    enum MenuReturn {
+        kMenuStays,    // nothing (more) to do
+        kMenuAskAgain, // not known yet
+        kMenuReturned
+    };
+    MenuReturn returnToMenu(long source_ms, long now_ms);
 
     // 1 Hz status poll
     void tellService(const ServiceState& service);
@@ -390,6 +408,8 @@ private:
     int empty_polls_;
     long left_seen_;
     long menu_hold_ms_;
+    long menu_left_ms_;      // when our menu lost the focus, -1 = settled
+    long menu_return_for_;   // source_ms already answered with our menu
 
     bool waiting_;
     bool unheld_;

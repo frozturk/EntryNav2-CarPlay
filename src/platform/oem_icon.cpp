@@ -4,6 +4,7 @@
 
 #include <sstream>
 
+#include "carplay/byte_order.hpp"
 #include "carplay/platform/file_util.hpp"
 
 namespace carplay {
@@ -19,13 +20,6 @@ extern const size_t kDefaultOemIcon256Size;
 }  // namespace detail
 
 namespace {
-
-uint32_t readBe32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) |
-           static_cast<uint32_t>(p[3]);
-}
 
 bool validPngBitDepthAndColor(uint8_t bit_depth, uint8_t color_type) {
     switch (color_type) {
@@ -60,11 +54,11 @@ bool parsePngDimensions(const uint8_t* data,
         return false;
     }
     // First chunk must be 13-byte IHDR.
-    if (readBe32(data + 8U) != 13U || memcmp(data + 12U, "IHDR", 4U) != 0) {
+    if (readU32Be(data + 8U) != 13U || memcmp(data + 12U, "IHDR", 4U) != 0) {
         return false;
     }
-    const uint32_t w = readBe32(data + 16U);
-    const uint32_t h = readBe32(data + 20U);
+    const uint32_t w = readU32Be(data + 16U);
+    const uint32_t h = readU32Be(data + 20U);
     if (w == 0U || h == 0U || w > 0x7FFFFFFFU || h > 0x7FFFFFFFU) {
         return false;
     }
@@ -82,7 +76,7 @@ bool parsePngDimensions(const uint8_t* data,
     size_t pos = 8U;
     bool saw_iend = false;
     while (pos + 12U <= len) {
-        const uint32_t clen = readBe32(data + pos);
+        const uint32_t clen = readU32Be(data + pos);
         const uint8_t* ctype = data + pos + 4U;
         if (static_cast<size_t>(clen) > len - pos - 12U) {
             return false;

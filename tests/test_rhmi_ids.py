@@ -76,6 +76,12 @@ def main():
     if raw != actions:
         errors.append(f"raActions {sorted(raw)} in EntryCarPlay.xml != hold_machine.hpp {sorted(actions)}")
 
+    # iDrive opens the menu from Media/Radio itself: a focusEvent sent by the plugin can be refused.
+    entry = next(root.iter("entryButton"))
+    opens = [a.get("target") for a in root.iter("hmiAction") if a.get("id") == entry.get("action")]
+    if opens != [constants.get("kMenuState")]:
+        errors.append(f"entryButton must use an hmiAction to the menu state, found targets {opens}")
+
     # Ensure Help state title version stays synchronized with VERSION.
     expected_version = VERSION_FILE.read_text(encoding="utf-8").strip()
     help_states = [s for s in root.iter("hmiState") if s.get("id") == "12"]

@@ -771,7 +771,15 @@ void CarPlayConnectivity::maybeEnableRoleSwap() {
     }
     const std::string flag = joinPath(config_.data_dir, contract::kDongleFlagName);
     if (!pathExists(flag)) {
-        return;  // menu "Wireless dongle" is off
+        // Off in the menu. The guard below also unticks it: say so at every later start too.
+        if (pathExists(joinPath(config_.data_dir, role_swap::kDisabledFile))) {
+            CARPLAY_LOG_WARN(kTag,
+                             "USB role swap for wireless CarPlay dongles is still off since the head "
+                             "unit restarted during it (%s/%s). Tick \"Wireless dongle\" in the menu "
+                             "to try again",
+                             config_.data_dir.c_str(), role_swap::kDisabledFile);
+        }
+        return;
     }
     if (role_swap::checkDisabled(config_.data_dir, role_swap::readBootId())) {
         CARPLAY_LOG_WARN(kTag,
@@ -1108,6 +1116,16 @@ void CarPlayConnectivity::abandonWiredSession(const std::string& reason) {
     }
     wired_session_started_ms_ = -1;
     teardownWiredSession(reason, true, true);
+}
+
+bool CarPlayConnectivity::resubscribeRouteGuidance() {
+    iap2::Session* session = NULL;
+    if (active_mode_ == kActiveWired) {
+        session = wired_iap2_session_;
+    } else if (active_mode_ == kActiveWireless) {
+        session = wireless_iap2_session_;
+    }
+    return session != NULL && session->resubscribeRouteGuidance();
 }
 
 void CarPlayConnectivity::onAirPlayIapMessage(const uint8_t* data, size_t len) {

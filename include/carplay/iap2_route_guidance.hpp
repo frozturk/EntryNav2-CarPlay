@@ -27,16 +27,45 @@ enum KombiDirection {
     kKombiDirUTurnLeft = 8,
     kKombiDirUTurnRight = 9,
     kKombiDirRoundabout = 10,
-    kKombiDirDestination = 11
+    kKombiDirDestination = 11,
+    kKombiDirKeepLeft = 12,
+    kKombiDirKeepRight = 13,
+    kKombiDirExitLeft = 14,
+    kKombiDirExitRight = 15,
+    kKombiDirMergeFromLeft = 16,
+    kKombiDirMergeFromRight = 17,
+    kKombiDirLeftAtEnd = 18,
+    kKombiDirRightAtEnd = 19,
+    kKombiDirDestinationLeft = 20,
+    kKombiDirDestinationRight = 21,
+    kKombiDirFerry = 22
+};
+
+/// What the picture of a roundabout needs besides kKombiDirRoundabout; default values otherwise.
+struct KombiRoundabout {
+    bool left_traffic;    ///< Left-hand traffic: the roundabout runs clockwise.
+    uint8_t exit_number;  ///< 1..19; 0 when the phone names no number.
+    bool has_exit_angle;
+    int16_t exit_angle;   ///< Degrees -180..180: 0 straight on, positive to the right.
+
+    KombiRoundabout() : left_traffic(false), exit_number(0U), has_exit_angle(false), exit_angle(0) {}
+    bool operator==(const KombiRoundabout& o) const {
+        return left_traffic == o.left_traffic && exit_number == o.exit_number &&
+               has_exit_angle == o.has_exit_angle && exit_angle == o.exit_angle;
+    }
+    bool operator!=(const KombiRoundabout& o) const { return !(*this == o); }
 };
 
 struct RouteGuidanceManeuver {
     uint16_t index;
     uint8_t iap2_maneuver_type;
     KombiDirection direction;
+    KombiRoundabout roundabout;
     std::string after_road_name;
     std::string description;
-    std::string distance_text;
+    uint32_t step_meters;       ///< Length of the step that ends at this maneuver (parameter 5).
+    bool has_step_meters;
+    std::string distance_text;  ///< The same step length as text (parameter 6).
     uint8_t distance_units;
     bool has_distance_units;
 
@@ -44,8 +73,11 @@ struct RouteGuidanceManeuver {
         : index(0U),
           iap2_maneuver_type(0U),
           direction(kKombiDirNone),
+          roundabout(),
           after_road_name(),
           description(),
+          step_meters(0U),
+          has_step_meters(false),
           distance_text(),
           distance_units(0U),
           has_distance_units(false) {}
@@ -55,7 +87,9 @@ struct RouteGuidanceSnapshot {
     bool active;
     uint8_t route_state;
     uint16_t active_maneuver_index;
+    bool maneuver_known;  ///< False while 0x5201 names a maneuver whose 0x5202 has not arrived.
     KombiDirection direction;
+    KombiRoundabout roundabout;
     std::string distance;
     std::string unit;
     std::string street;
@@ -64,14 +98,22 @@ struct RouteGuidanceSnapshot {
         : active(false),
           route_state(0U),
           active_maneuver_index(0U),
+          maneuver_known(false),
           direction(kKombiDirNone),
+          roundabout(),
           distance(),
           unit(),
           street() {}
 };
 
 /// Maps Apple iAP2 RouteGuidance maneuver type enum (0..53) to KombiDirection.
-KombiDirection mapIap2ManeuverType(uint8_t iap2_type);
+/// The traffic side decides where an unsided ramp, merge or U-turn goes.
+KombiDirection mapIap2ManeuverType(uint8_t iap2_type, bool left_traffic = false);
+
+/// Roundabout picture data of a maneuver: the exit number comes from its type (28..46), the angle and
+/// the traffic side from 0x5202. Default values for a type that is not drawn as a roundabout.
+KombiRoundabout makeKombiRoundabout(uint8_t iap2_type, bool left_traffic, bool has_exit_angle,
+                                    int16_t exit_angle);
 
 /// Maps Apple iAP2 distance display units enum (0=km, 1=mi, 2=m, 3=yd, 4=ft) to short label.
 const char* iap2DistanceUnitText(uint8_t unit_code);
@@ -95,16 +137,23 @@ public:
     const RouteGuidanceSnapshot& snapshot() const { return current_; }
     bool active() const { return current_.active; }
 
+    /// One line for the log about a 0x5201 / 0x5202 frame: the parameter ids present and the values
+    /// that drive the cluster. No names, texts or arrival times.
+    static std::string describeFrame(const Frame& frame);
+
 private:
     bool handleGuidanceUpdate(const ParameterList& params);
     bool handleManeuverUpdate(const ParameterList& params);
     void rebuildSnapshot();
+    const RouteGuidanceManeuver* findManeuver(uint16_t index) const;
 
     CsmFramer framer_;
     bool route_active_;
     uint8_t route_state_;
     bool has_active_index_;
     uint16_t active_index_;
+    bool has_next_index_;
+    uint16_t next_index_;
     std::string current_road_;
     std::string distance_str_;
     uint32_t distance_raw_;

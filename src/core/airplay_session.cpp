@@ -153,6 +153,9 @@ Session::Session(const info::AirPlayConfig& config,
       closed_(false),
       session_setup_done_(false),
       unverified_requests_(0),
+      feedback_seen_(false),
+      feedback_had_body_(false),
+      feedback_quiet_(0),
       empty_() {}
 
 Session::~Session() {
@@ -251,12 +254,28 @@ bool Session::processRequest(const rtsp::Request& request, std::vector<uint8_t>&
         response = rtsp::Response(500);
     }
     {
-        debugLog(std::string("airplay rtsp ") + request.method + " " + request.path + " CSeq " +
-                 request.header("cseq", "-") + " -> " +
-                 rtsp::toDecimal(static_cast<int64_t>(response.status)) + " (" +
-                 rtsp::toDecimal(static_cast<int64_t>(request.body.size())) + "B in, " +
-                 rtsp::toDecimal(static_cast<int64_t>(response.body.size())) + "B out" +
-                 (cipher_.get() != NULL ? ", encrypted)" : ", plaintext)"));
+        bool log_line = true;
+        if (response.status == 200 && routeOf(request) == kRouteFeedback) {
+            // The phone polls /feedback about every 2 s: do not log each success.
+            static const size_t kFeedbackLogEvery = 30;
+            const bool has_body = !response.body.empty();
+            log_line = !feedback_seen_ || has_body != feedback_had_body_;
+            feedback_seen_ = true;
+            feedback_had_body_ = has_body;
+            if (!log_line && ++feedback_quiet_ >= kFeedbackLogEvery) {
+                debugLog("airplay rtsp POST /feedback -> 200: " + rtsp::toDecimal(static_cast<int64_t>(feedback_quiet_)) +
+                         " more requests not logged individually");
+                feedback_quiet_ = 0;
+            }
+        }
+        if (log_line) {
+            debugLog(std::string("airplay rtsp ") + request.method + " " + request.path + " CSeq " +
+                     request.header("cseq", "-") + " -> " +
+                     rtsp::toDecimal(static_cast<int64_t>(response.status)) + " (" +
+                     rtsp::toDecimal(static_cast<int64_t>(request.body.size())) + "B in, " +
+                     rtsp::toDecimal(static_cast<int64_t>(response.body.size())) + "B out" +
+                     (cipher_.get() != NULL ? ", encrypted)" : ", plaintext)"));
+        }
     }
     if (closed_) {
         debugLog("airplay control closing: a callback closed the session while handling " +

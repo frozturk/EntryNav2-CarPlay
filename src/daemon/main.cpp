@@ -579,6 +579,10 @@ int main(int argc, char** argv) {
     if (cli.has_data_dir) {
         cfg.data_dir = cli.data_dir;
     }
+    if (cli.has_runtime_dir) {
+        cfg.ram_log_path =
+            carplay::platform::joinPath(cli.runtime_dir, "entry-carplay-service.log");
+    }
     // iDrive menu "USB cable instead of wireless" checkbox writes <data_dir>/usb.
     // Honor it when explicit CLI --wired/--wireless flags were not supplied.
     if (!cli.has_wired && !cli.has_wireless) {
@@ -592,7 +596,7 @@ int main(int argc, char** argv) {
                              usb_flag.c_str());
         }
     }
-    // iDrive menu "Car speakers (experimental)": CarPlay's own sound, played by the car itself.
+    // iDrive menu "Car speakers": CarPlay's own sound, played by the car itself.
     if (carplay::platform::pathExists(carplay::platform::joinPath(
             cfg.data_dir, carplay::platform::contract::kSpeakersFlagName))) {
         cfg.audio_over_bluetooth = false;
@@ -601,6 +605,10 @@ int main(int argc, char** argv) {
         cfg.audio_config.media_device = "entertainment";
         cfg.audio_config.telephony_device = "entertainment";
         cfg.audio_config.telephony_channels = 2U;
+        // Calls share the music's volume here: raise the quieter speech, not the car's volume.
+        cfg.audio_config.call_gain_db = file_cfg.call_gain_db;
+        // The car's hands-free unit is not in this call: its echo canceller is ours to replace.
+        cfg.mic_config.echo_device = file_cfg.echo_cancel ? "barge_in" : "";
         // Any other output is silent here: wait for the route instead of falling back.
         cfg.audio_config.media_fallback_devices.clear();
         cfg.audio_config.route_open_retry_ms = 45000U;

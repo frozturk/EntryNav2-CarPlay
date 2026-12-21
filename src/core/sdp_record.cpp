@@ -1,4 +1,5 @@
 #include "carplay/sdp_record.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <stdio.h>
 #include <string.h>
@@ -24,18 +25,6 @@ void pushU32Be(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(static_cast<uint8_t>((v >> 16) & 0xffU));
     out.push_back(static_cast<uint8_t>((v >> 8) & 0xffU));
     out.push_back(static_cast<uint8_t>(v & 0xffU));
-}
-
-uint16_t readU16Be(const uint8_t* p) {
-    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) |
-                                 static_cast<uint16_t>(p[1]));
-}
-
-uint32_t readU32Be(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) |
-           static_cast<uint32_t>(p[3]);
 }
 
 int hexNibble(char c) {

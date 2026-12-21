@@ -64,19 +64,9 @@ bool decryptFrame(const uint8_t key[32],
                   const uint8_t tag[16],
                   std::vector<uint8_t>& plaintext_out);
 
-/// Decrypts an encrypted screen frame in-place over `data[0..len)` using `tag[16]`.
-bool decryptFrameInPlace(const uint8_t key[32],
-                         const uint8_t nonce[12],
-                         const uint8_t* aad,
-                         size_t aad_len,
-                         uint8_t* data,
-                         size_t len,
-                         const uint8_t tag[16]);
-
 /// Converts 4-byte big-endian length-prefixed AVCC/HVCC NAL units in-place to Annex B `00 00 00 01`.
 /// Returns false if any NAL unit length is malformed or extends past `len`.
 bool lengthPrefixedToAnnexBInPlace(uint8_t* data, size_t len);
-bool lengthPrefixedToAnnexB(std::vector<uint8_t>& buffer);
 
 /// Detects whether a screen config payload is an ISO/BMFF `avcC`, `hvcC`, or raw Annex B stream.
 VideoCodecType detectConfigCodec(const uint8_t* data, size_t len);

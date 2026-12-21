@@ -631,6 +631,14 @@ TEST_CASE(scriptedWiredCarPlayFlow) {
     CHECK_EQ(iap2::msg::kCarPlayStartSession, phone.rx_frames[0].message_id);
     CHECK_EQ(1U, session.wirelessStatus().carplay_start_sessions_sent);
     CHECK_EQ(iap2::kWirelessStageCarPlayStartSent, session.wirelessStatus().stage);
+    phone.rx_frames.clear();
+
+    // Route guidance again: Stop with the component id, then the same Start as at first.
+    CHECK(session.resubscribeRouteGuidance());
+    phone.exchange(session, sink);
+    REQUIRE(phone.rx_frames.size() == 2U);
+    CHECK_EQ(iap2::msg::kStopRouteGuidanceUpdates, phone.rx_frames[0].message_id);
+    CHECK_EQ(iap2::msg::kStartRouteGuidanceUpdates, phone.rx_frames[1].message_id);
     CHECK(listener.errors.empty());
 }
 

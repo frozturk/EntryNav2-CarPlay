@@ -105,8 +105,9 @@ TEXTS = {
     62: "Busy: try again shortly",
     63: "Installation not recognised",
     64: "Not during a call or in reverse",
-    65: "Wireless dongle (experimental)",
-    66: "Car speakers (experimental)",
+    65: "Wireless dongle",
+    66: "Car speakers",
+    67: "Navigation in instrument cluster",
 }
 
 # Keep all iDrive language packs consistently in English (every language file in

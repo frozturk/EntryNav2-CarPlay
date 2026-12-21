@@ -13,6 +13,7 @@
 #include <string>
 
 #include "carplay/mic_uplink.hpp"
+#include "carplay/platform/echo_canceller.hpp"
 #include "carplay/platform/evo_audio.hpp"
 #include "carplay/platform/media_engine.hpp"
 
@@ -23,6 +24,10 @@ struct EvoMicConfig {
     std::string mic_device;   // default "mic1"
     unsigned int latency_us;  // default 100000 (100 ms)
     int soft_resample;        // default 1
+    /// Microphone + loudspeaker reference (2 channels) for the echo canceller of a call.
+    /// Default "" = calls use mic_device as it is.
+    std::string echo_device;
+    SpeexApi speex;           // default: loaded from the head unit when first needed
 
     EvoMicConfig();
 };
@@ -67,7 +72,8 @@ public:
     bool running() const;
 
     /// Non-blocking capture control (safe from the reactor thread).
-    bool startCapture(const audio::MicStreamParams& params);
+    /// `call`: remove the car's loudspeakers from the signal (see EvoMicConfig::echo_device).
+    bool startCapture(const audio::MicStreamParams& params, bool call = false);
     void stopCapture();
 
     Stats stats() const;

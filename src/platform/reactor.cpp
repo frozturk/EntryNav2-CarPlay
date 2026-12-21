@@ -24,6 +24,8 @@ Reactor::Reactor(ClockFn clock)
       next_timer_seq_(0),
       dispatching_(false),
       slots_dirty_(false),
+      longest_ns_(-1),
+      longest_kind_(kCallbackSocket),
       wake_pending_(false),
       stop_requested_(false) {}
 
@@ -45,6 +47,25 @@ bool Reactor::init() {
     run_tasks_.reserve(kMaxPostedTasks);
     LockGuard lock(mutex_);
     posted_.reserve(kMaxPostedTasks);
+    return true;
+}
+
+void Reactor::noteCallback(CallbackKind kind, int64_t started_ns) {
+    // Touches reactor members only: the handler (or the reactor's owner state) may be gone.
+    const int64_t d = clock_() - started_ns;
+    if (d > longest_ns_) {
+        longest_ns_ = d;
+        longest_kind_ = kind;
+    }
+}
+
+bool Reactor::takeLongestCallback(int64_t& nanos, CallbackKind& kind) {
+    if (longest_ns_ < 0) {
+        return false;
+    }
+    nanos = longest_ns_;
+    kind = longest_kind_;
+    longest_ns_ = -1;
     return true;
 }
 
@@ -265,7 +286,9 @@ int Reactor::runTimers() {
             t.handler = NULL;
         }
         // `t` may dangle after the callback (startTimer can grow timers_).
+        const int64_t started = clock_();
         handler->onTimer(id);
+        noteCallback(kCallbackTimer, started);
         ++fired;
     }
     size_t w = 0;
@@ -370,7 +393,9 @@ int Reactor::runTasks() {
             continue;  // cancelled by cancelPosted() from an earlier task of this batch
         }
         run_tasks_[i].fn = NULL;  // a task that cancels itself must not be counted as dropped
+        const int64_t started = clock_();
         t.fn(t.ctx);
+        noteCallback(kCallbackTask, started);
         ++n;
     }
     run_tasks_.clear();
@@ -397,20 +422,28 @@ int Reactor::dispatchSockets(size_t count) {
             continue;
         }
         if (re & (kPollErr | kPollNval)) {
+            const int64_t started = clock_();
             slots_[idx].handler->onError();
+            noteCallback(kCallbackSocket, started);
             ++calls;
             continue;
         }
         if ((re & kPollIn) || ((re & kPollHup) && (slots_[idx].interest & kPollIn))) {
+            const int64_t started = clock_();
             slots_[idx].handler->onReadable();
+            noteCallback(kCallbackSocket, started);
             ++calls;
         } else if (re & kPollHup) {
+            const int64_t started = clock_();
             slots_[idx].handler->onError();
+            noteCallback(kCallbackSocket, started);
             ++calls;
             continue;
         }
         if ((re & kPollOut) && CARPLAY_SLOT_ALIVE() && (slots_[idx].interest & kPollOut)) {
+            const int64_t started = clock_();
             slots_[idx].handler->onWritable();
+            noteCallback(kCallbackSocket, started);
             ++calls;
         }
 #undef CARPLAY_SLOT_ALIVE

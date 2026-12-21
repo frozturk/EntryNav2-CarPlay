@@ -79,7 +79,7 @@ private:
 // =================================================================================================
 
 EvoMicConfig::EvoMicConfig()
-    : mic_device("mic1"), latency_us(100000U), soft_resample(1) {}
+    : mic_device("mic1"), latency_us(100000U), soft_resample(1), echo_device(), speex() {}
 
 struct EvoMic::Impl {
     EvoMicConfig config;
@@ -92,6 +92,7 @@ struct EvoMic::Impl {
     bool started;
     bool quit;
     bool want_capture;
+    bool want_echo;  // the wanted capture is a call
     uint64_t capture_gen;
     uint32_t sample_rate;
     uint32_t channels;
@@ -108,6 +109,7 @@ struct EvoMic::Impl {
           started(false),
           quit(false),
           want_capture(false),
+          want_echo(false),
           capture_gen(0),
           sample_rate(16000U),
           channels(1U),
@@ -172,13 +174,63 @@ struct EvoMic::Impl {
         }
     }
 
+    int openCapture(const std::string& device, uint32_t channel_count, uint32_t rate, void*& pcm) {
+        pcm = NULL;
+        int err = api.snd_pcm_open(&pcm, device.c_str(), alsa::kStreamCapture, alsa::kOpenBlock);
+        if (err < 0) {
+            pcm = NULL;
+            return err;
+        }
+        err = api.snd_pcm_set_params(pcm, alsa::kFormatS16Le, alsa::kAccessRwInterleaved,
+                                     channel_count, rate, config.soft_resample, config.latency_us);
+        if (err < 0 && pcm != NULL) {
+            api.snd_pcm_close(pcm);
+            pcm = NULL;
+        }
+        return err;
+    }
+
+    /// The canceller of a new call, or NULL (with the reason in the log): the call then goes on
+    /// with the microphone as it is.
+    EchoCanceller* openEcho(uint32_t rate, void*& pcm) {
+        std::string why;
+        if (!config.speex.isComplete() && !loadSpeexApi(config.speex, &why)) {
+            CARPLAY_LOG_WARN(kTag, "call without echo canceller: %s", why.c_str());
+            return NULL;
+        }
+        EchoCanceller* echo = new EchoCanceller(config.speex, rate);
+        if (!echo->ready()) {
+            CARPLAY_LOG_WARN(kTag, "call without echo canceller: libspeexdsp refused %u Hz", rate);
+        } else {
+            const int err = openCapture(config.echo_device, 2U, rate, pcm);
+            if (err >= 0 && pcm != NULL) {
+                return echo;
+            }
+            CARPLAY_LOG_WARN(kTag, "call without echo canceller: cannot open ALSA capture %s: %s",
+                             config.echo_device.c_str(), api.snd_strerror(err));
+        }
+        delete echo;
+        return NULL;
+    }
+
+    static void logEcho(const EchoCanceller& echo) {
+        double seconds = 0.0;
+        double before = 0.0;
+        double after = 0.0;
+        echo.levels(seconds, before, after);
+        CARPLAY_LOG_INFO(kTag, "call echo: the car was heard for %.1f s; microphone in that time "
+                         "rms %.1f dBFS, sent %.1f dBFS", seconds, before, after);
+    }
+
     void workerLoop() {
         std::vector<int16_t> buf;
+        std::vector<int16_t> clean;
         for (;;) {
             uint64_t my_gen = 0;
             uint32_t rate = 0;
             uint32_t ch = 0;
             uint32_t fpr = 0;
+            bool call = false;
             {
                 MicScopedLock lock(sync);
                 while (!quit && !want_capture) {
@@ -191,27 +243,20 @@ struct EvoMic::Impl {
                 rate = sample_rate;
                 ch = channels;
                 fpr = frames_per_read;
+                call = want_echo;
             }
 
             void* pcm = NULL;
-            int err =
-                api.snd_pcm_open(&pcm, config.mic_device.c_str(), alsa::kStreamCapture,
-                                 alsa::kOpenBlock);
-            if (err >= 0) {
-                err = api.snd_pcm_set_params(pcm,
-                                             alsa::kFormatS16Le,
-                                             alsa::kAccessRwInterleaved,
-                                             ch,
-                                             rate,
-                                             config.soft_resample,
-                                             config.latency_us);
-                if (err < 0 && pcm != NULL) {
-                    api.snd_pcm_close(pcm);
-                    pcm = NULL;
-                }
-            } else {
-                pcm = NULL;
+            int err = 0;
+            EchoCanceller* echo = NULL;
+            if (call && ch == 1U && !config.echo_device.empty()) {
+                echo = openEcho(rate, pcm);
             }
+            if (echo == NULL) {
+                err = openCapture(config.mic_device, ch, rate, pcm);
+            }
+            const std::string& device = echo != NULL ? config.echo_device : config.mic_device;
+            const uint32_t read_ch = echo != NULL ? 2U : ch;
 
             if (err < 0 || pcm == NULL) {
                 CARPLAY_LOG_ERROR(kTag, "cannot open ALSA capture %s (%u Hz, %u ch): %s",
@@ -233,6 +278,7 @@ struct EvoMic::Impl {
                     // Cancelled while opening.
                     sync.unlock();
                     api.snd_pcm_close(pcm);
+                    delete echo;
                     sync.lock();
                     continue;
                 }
@@ -240,10 +286,11 @@ struct EvoMic::Impl {
                 stats.capturing = true;
             }
 
-            CARPLAY_LOG_INFO(kTag, "capturing %s (%u Hz, %u ch, %u frames/read)",
-                             config.mic_device.c_str(), rate, ch, fpr);
+            CARPLAY_LOG_INFO(kTag, "capturing %s (%u Hz, %u ch, %u frames/read)%s",
+                             device.c_str(), rate, read_ch, fpr,
+                             echo != NULL ? ", echo canceller on" : "");
 
-            buf.resize(static_cast<size_t>(fpr) * ch);
+            buf.resize(static_cast<size_t>(fpr) * read_ch);
             bool fatal_read_error = false;
             int zero_reads = 0;
 
@@ -260,7 +307,7 @@ struct EvoMic::Impl {
                     const int rec = api.snd_pcm_recover(pcm, rerr, 1);
                     if (rec < 0) {
                         CARPLAY_LOG_ERROR(kTag, "ALSA capture read/recover failed on %s: %s",
-                                          config.mic_device.c_str(), api.snd_strerror(rec));
+                                          device.c_str(), api.snd_strerror(rec));
                         MicScopedLock lock(sync);
                         stats.read_errors += 1;
                         fatal_read_error = true;
@@ -281,6 +328,18 @@ struct EvoMic::Impl {
                 }
                 zero_reads = 0;
 
+                const int16_t* pcm_out = &buf[0];
+                size_t sample_count = static_cast<size_t>(n) * ch;
+                if (echo != NULL) {
+                    clean.clear();
+                    echo->process(&buf[0], static_cast<size_t>(n), clean);
+                    if (clean.empty()) {
+                        continue;
+                    }
+                    pcm_out = &clean[0];
+                    sample_count = clean.size();
+                }
+
                 bool deliver = false;
                 PcmCallback cur_cb = NULL;
                 void* cur_user = NULL;
@@ -296,16 +355,19 @@ struct EvoMic::Impl {
                     }
                 }
                 if (deliver) {
-                    const size_t sample_count = static_cast<size_t>(n) * ch;
                     if (cur_cb != NULL) {
-                        cur_cb(&buf[0], sample_count, cur_user);
+                        cur_cb(pcm_out, sample_count, cur_user);
                     } else if (cur_engine != NULL) {
-                        cur_engine->submitMicrophonePcm(&buf[0], sample_count);
+                        cur_engine->submitMicrophonePcm(pcm_out, sample_count);
                     }
                 }
             }
 
             api.snd_pcm_close(pcm);
+            if (echo != NULL) {
+                logEcho(*echo);
+                delete echo;
+            }
             {
                 MicScopedLock lock(sync);
                 stats.capturing = false;
@@ -361,7 +423,7 @@ bool EvoMic::running() const {
     return impl_->started;
 }
 
-bool EvoMic::startCapture(const audio::MicStreamParams& params) {
+bool EvoMic::startCapture(const audio::MicStreamParams& params, bool call) {
     if (!params.supported || params.format.sample_rate == 0 ||
         (params.format.channels != 1U && params.format.channels != 2U)) {
         return false;
@@ -378,6 +440,7 @@ bool EvoMic::startCapture(const audio::MicStreamParams& params) {
     }
     impl_->frames_per_read = fpr;
     impl_->want_capture = true;
+    impl_->want_echo = call;
     impl_->capture_gen += 1;
     impl_->sync.signal();
     return true;
@@ -498,7 +561,7 @@ void EvoAudioMediaSink::onMicrophoneStarted(const AudioStreamId& id,
                                             const Address& peer_dest) {
     has_active_mic_ = true;
     active_mic_id_ = id;
-    mic_.startCapture(params);
+    mic_.startCapture(params, id.audio_type == "telephony");
     if (delegate_ != NULL) {
         delegate_->onMicrophoneStarted(id, params, peer_dest);
     }

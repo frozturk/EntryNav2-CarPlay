@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "carplay/platform/usb_update.hpp"
+#include "carplay/byte_order.hpp"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -32,17 +33,6 @@ namespace carplay {
 namespace platform {
 
 namespace {
-
-uint16_t readLe16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-
-uint32_t readLe32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
 
 bool isDigitStr(const std::string& s) {
     if (s.empty()) {
@@ -692,12 +682,12 @@ bool checkArm32ElfForEntryNav2(const std::string& bytes,
         error_out = "ELF is not 32-bit little-endian";
         return false;
     }
-    const uint16_t e_type = readLe16(b + 16U);
-    const uint16_t e_machine = readLe16(b + 18U);
-    const uint32_t e_phoff = readLe32(b + 28U);
-    const uint32_t e_flags = readLe32(b + 36U);
-    const uint16_t e_phentsize = readLe16(b + 42U);
-    const uint16_t e_phnum = readLe16(b + 44U);
+    const uint16_t e_type = readU16Le(b + 16U);
+    const uint16_t e_machine = readU16Le(b + 18U);
+    const uint32_t e_phoff = readU32Le(b + 28U);
+    const uint32_t e_flags = readU32Le(b + 36U);
+    const uint16_t e_phentsize = readU16Le(b + 42U);
+    const uint16_t e_phnum = readU16Le(b + 44U);
 
     if (e_machine != 40U) {  // EM_ARM
         error_out = "ELF architecture is not ARM";
@@ -725,9 +715,9 @@ bool checkArm32ElfForEntryNav2(const std::string& bytes,
     bool saw_interp = false;
     for (uint16_t i = 0U; i < e_phnum; ++i) {
         const uint8_t* ph = b + e_phoff + static_cast<size_t>(i) * e_phentsize;
-        const uint32_t p_type = readLe32(ph + 0U);
-        const uint32_t p_offset = readLe32(ph + 4U);
-        const uint32_t p_filesz = readLe32(ph + 16U);
+        const uint32_t p_type = readU32Le(ph + 0U);
+        const uint32_t p_offset = readU32Le(ph + 4U);
+        const uint32_t p_filesz = readU32Le(ph + 16U);
         if (static_cast<size_t>(p_offset) + static_cast<size_t>(p_filesz) > bytes.size()) {
             error_out = "ELF segment extends past end of file";
             return false;

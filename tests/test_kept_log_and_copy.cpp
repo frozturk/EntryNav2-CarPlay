@@ -113,6 +113,107 @@ TEST_CASE(keptLogOpenAndRotationCap) {
 }
 #endif
 
+#ifndef _WIN32
+static std::string readAll(const std::string& path) {
+    std::string out;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f == NULL) return out;
+    char buf[512];
+    size_t n;
+    while ((n = fread(buf, 1U, sizeof(buf), f)) > 0U) out.append(buf, n);
+    fclose(f);
+    return out;
+}
+
+TEST_CASE(ramLogIsBoundedAndNeverFollowsSymlinks) {
+    const std::string dir = makeTempDir("ram_log");
+    const std::string ram = dir + "/service.log";
+    const std::string ram_old = dir + "/service.old.log";
+    const std::string victim = dir + "/victim.txt";
+    const uint8_t keep[4] = {'k', 'e', 'e', 'p'};
+    REQUIRE(plat::writeFileAtomic(victim, keep, sizeof(keep)));
+    // A planted symlink where the rotation writes its temp file must not be written through.
+    REQUIRE(symlink(victim.c_str(), (ram_old + ".tmp").c_str()) == 0);
+
+    const char* chosen = NULL;
+    const int fd = plat::openServiceLogFd((dir + "/no_keep").c_str(), (dir + "/no_maint").c_str(),
+                                          (dir + "/k.log").c_str(), (dir + "/k.old.log").c_str(),
+                                          ram.c_str(), &chosen, 64);
+    REQUIRE(fd >= 0);
+    CHECK_EQ(ram, std::string(chosen));
+    const std::string first(100U, 'A');
+    REQUIRE(write(fd, first.data(), first.size()) == static_cast<ssize_t>(first.size()));
+    CHECK_EQ(static_cast<int>(plat::kKeptLogRotated),
+             static_cast<int>(plat::rotateKeptLogIfNeeded(fd, ram.c_str(), ram_old.c_str(), 64)));
+    CHECK_EQ(first, readAll(ram_old));
+    CHECK_EQ(std::string("keep"), readAll(victim));
+    CHECK_EQ(std::string(""), readAll(ram));
+    // The log keeps working after the truncate and the newest content ends up in the next .old.
+    const std::string second(90U, 'B');
+    REQUIRE(write(fd, second.data(), second.size()) == static_cast<ssize_t>(second.size()));
+    CHECK_EQ(second, readAll(ram));
+    CHECK_EQ(static_cast<int>(plat::kKeptLogRotated),
+             static_cast<int>(plat::rotateKeptLogIfNeeded(fd, ram.c_str(), ram_old.c_str(), 64)));
+    CHECK_EQ(second, readAll(ram_old));
+
+    // Another regular file at the given path (also what a swapped-in symlink target looks like): fd is not that
+    // file any more, nothing is copied from it and nothing is rotated.
+    const std::string other = dir + "/other.log";
+    const std::string other_old = dir + "/other.old.log";
+    REQUIRE(plat::writeFileAtomic(other, reinterpret_cast<const uint8_t*>(first.data()), first.size()));
+    CHECK_EQ(static_cast<int>(plat::kKeptLogNotKept),
+             static_cast<int>(plat::rotateKeptLogIfNeeded(fd, other.c_str(), other_old.c_str(), 64)));
+    CHECK(!plat::pathExists(other_old));
+    close(fd);
+
+    // stderr-like descriptors that are not the log: a pipe and an unrelated regular file.
+    int pfd[2];
+    REQUIRE(pipe(pfd) == 0);
+    CHECK_EQ(static_cast<int>(plat::kKeptLogNotKept),
+             static_cast<int>(plat::rotateKeptLogIfNeeded(pfd[1], ram.c_str(), ram_old.c_str(), 64)));
+    close(pfd[0]);
+    close(pfd[1]);
+    const int ofd = open(other.c_str(), O_WRONLY | O_APPEND);
+    REQUIRE(ofd >= 0);
+    CHECK_EQ(static_cast<int>(plat::kKeptLogNotKept),
+             static_cast<int>(plat::rotateKeptLogIfNeeded(ofd, ram.c_str(), ram_old.c_str(), 64)));
+    close(ofd);
+    removeTempDir(dir);
+}
+
+TEST_CASE(writeFileAtomicNoSyncKeepsModeAndSymlinkSafety) {
+    const std::string dir = makeTempDir("atomic_nosync");
+    const std::string path = dir + "/last_run.txt";
+    const std::string victim = dir + "/victim.txt";
+    const uint8_t keep[4] = {'k', 'e', 'e', 'p'};
+    REQUIRE(plat::writeFileAtomic(victim, keep, sizeof(keep)));
+    REQUIRE(symlink(victim.c_str(), (path + ".tmp").c_str()) == 0);  // planted temp name
+
+    const uint8_t a[3] = {'o', 'n', 'e'};
+    REQUIRE(plat::writeFileAtomicNoSync(path, a, sizeof(a)));
+    CHECK_EQ(std::string("one"), readAll(path));
+    CHECK_EQ(std::string("keep"), readAll(victim));
+    unsigned mode = 0U;
+    REQUIRE(plat::posixMode(path, mode));
+    CHECK_EQ(0600U, mode);
+    CHECK(!plat::pathExists(path + ".tmp"));
+
+    // Replaces an existing file, and a symlink at the final name is replaced, not followed.
+    const uint8_t b[4] = {'t', 'w', 'o', '2'};
+    REQUIRE(plat::writeFileAtomicNoSync(path, b, sizeof(b)));
+    CHECK_EQ(std::string("two2"), readAll(path));
+    REQUIRE(plat::removeFile(path));
+    REQUIRE(symlink(victim.c_str(), path.c_str()) == 0);
+    REQUIRE(plat::writeFileAtomicNoSync(path, a, sizeof(a)));
+    CHECK_EQ(std::string("keep"), readAll(victim));
+    struct stat lst;
+    REQUIRE(lstat(path.c_str(), &lst) == 0);
+    CHECK(S_ISREG(lst.st_mode));
+    CHECK(!plat::writeFileAtomicNoSync(dir + "/missing/x", a, sizeof(a)));
+    removeTempDir(dir);
+}
+#endif
+
 TEST_CASE(usbStickMountParsing) {
     const std::string mounts =
         "/dev/root / ext4 ro,relatime 0 0\n"

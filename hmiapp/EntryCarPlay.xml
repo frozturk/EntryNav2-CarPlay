@@ -6,7 +6,7 @@
       <properties/>
     </entryButton>
     <actions>
-      <raAction id="2"/>
+      <hmiAction id="2" target="10"/>
       <raAction id="21"/>
       <raAction id="22"/>
       <raAction id="24"/>
@@ -16,6 +16,7 @@
       <raAction id="29"/>
       <raAction id="33"/>
       <raAction id="49"/>
+      <raAction id="54"/>
       <hmiAction id="25" target="12"/>
     </actions>
     <models>
@@ -40,6 +41,7 @@
       <raBoolModel id="41"/>
       <raBoolModel id="45"/>
       <raBoolModel id="47"/>
+      <raBoolModel id="55"/>
       <textIdModel id="39" textId="17">
         <synonyms/>
       </textIdModel>
@@ -47,6 +49,9 @@
         <synonyms/>
       </textIdModel>
       <textIdModel id="48" textId="66">
+        <synonyms/>
+      </textIdModel>
+      <textIdModel id="56" textId="67">
         <synonyms/>
       </textIdModel>
       <textIdModel id="42" textId="31">
@@ -104,8 +109,9 @@
           <separator id="66"/>
           <checkbox action="24" id="64" model="34" text="Start automatically" textModel="35"/>
           <checkbox action="26" id="68" model="38" text="USB cable instead of wireless" textModel="39"/>
-          <checkbox action="33" id="74" model="45" text="Wireless dongle (experimental)" textModel="46"/>
-          <checkbox action="49" id="75" model="47" text="Car speakers (experimental)" textModel="48"/>
+          <checkbox action="33" id="74" model="45" text="Wireless dongle" textModel="46"/>
+          <checkbox action="49" id="75" model="47" text="Car speakers" textModel="48"/>
+          <checkbox action="54" id="76" model="55" text="Navigation in instrument cluster" textModel="56"/>
           <checkbox action="27" id="69" model="41" text="Keep logs" textModel="42"/>
           <button action="28" id="72" model="43" text="Copy logs to USB stick"/>
           <button action="29" id="73" model="44" text="Update from USB stick"/>

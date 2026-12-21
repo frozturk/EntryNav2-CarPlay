@@ -755,6 +755,13 @@ struct CallRig {
         }
         return n;
     }
+    size_t popupsOpened() const {
+        size_t n = 0U;
+        for (size_t i = 0; i < io.popups.size(); ++i) {
+            n += io.popups[i] ? 1U : 0U;
+        }
+        return n;
+    }
     size_t holdsAsked() const {
         size_t n = 0U;
         for (size_t i = 0; i < io.events.size(); ++i) {
@@ -837,15 +844,25 @@ TEST_CASE(ringingStaysInCarPlay) {
         }
         r.callScreen(plat::kIncomingCallScreen);
         r.hold.callChanged(true, 102L);
-        // The controller is asked back at once and iDrive's answer / decline is never shown.
-        CHECK_EQ(1U, r.holdsAsked());
+        // Our own popup takes the controller at once; iDrive's answer / decline is never shown.
+        REQUIRE(r.io.popups.size() == 1U);
+        CHECK(r.io.popups[0]);
+        CHECK_EQ(0U, r.holdsAsked());
         CHECK(r.hold.pictureOnTop(r.io.service));
+        r.hold.screenChanged(50006);  // our own popup
+        r.poll(102L);
+        CHECK_EQ(0U, r.holdsAsked());  // the popup gets a full second, whenever the poll comes
+        r.poll(103L);
+        CHECK_EQ(1U, r.holdsAsked());
+        REQUIRE(r.io.popups.size() == 2U);
+        CHECK(!r.io.popups[1]);
         r.hold.carPlayFocus(true);
-        for (long t = 102L; t < 110L; ++t) {
+        for (long t = 104L; t < 110L; ++t) {
             r.poll(t);
         }
         CHECK_EQ(0U, r.count("popup 1"));
         CHECK_EQ(1U, r.holdsAsked());
+        CHECK_EQ(2U, r.io.popups.size());
         CHECK(r.hold.pictureOnTop(r.io.service));
     }
 }
@@ -861,8 +878,8 @@ TEST_CASE(ringingShowsTheCarsPopupOnlyWhenRefused) {
     }
     CHECK_EQ(1U, r.count("popup 1"));
     CHECK(!r.hold.pictureOnTop(r.io.service));
-    // Asked directly and once under our popup, then the answer / decline buttons are left alone.
-    CHECK_EQ(2U, r.holdsAsked());
+    // Asked once under our popup, then the answer / decline buttons are left alone.
+    CHECK_EQ(1U, r.holdsAsked());
     REQUIRE(r.io.popups.size() == 2U);
     CHECK(!r.io.popups[1]);
     r.hold.callChanged(false, 125L);
@@ -874,7 +891,7 @@ TEST_CASE(ringingShowsTheCarsPopupOnlyWhenRefused) {
     r.io.clearOutputs();
     r.hold.callChanged(true, 200L);
     r.callScreen(plat::kIncomingCallScreen);
-    CHECK_EQ(1U, r.holdsAsked());
+    CHECK_EQ(1U, r.popupsOpened());
     CHECK(r.hold.pictureOnTop(r.io.service));
 }
 
@@ -883,13 +900,16 @@ TEST_CASE(activeCallTakesTheControllerBack) {
     r.hold.callChanged(true, 102L);
     r.callScreen(plat::kActiveCallsScreen);
     // At once, not at the next poll: the driver may press the controller right away.
-    CHECK_EQ(1U, r.holdsAsked());
+    REQUIRE(r.io.popups.size() == 1U);
+    CHECK(r.io.popups[0]);
+    CHECK_EQ(0U, r.holdsAsked());
     CHECK(!r.hold.pictureOnTop(r.io.service));
     // iDrive gives the focus to our blank state: only now does the picture return.
     r.hold.carPlayFocus(true);
     CHECK_EQ(1U, r.count("popup 0"));
     CHECK(r.hold.pictureOnTop(r.io.service));
-    CHECK(r.io.popups.empty());
+    REQUIRE(r.io.popups.size() == 2U);
+    CHECK(!r.io.popups[1]);
 }
 
 TEST_CASE(activeCallFocusAndScreenInEitherOrder) {
@@ -920,7 +940,8 @@ TEST_CASE(activeCallAsksUnderOurPopupThenStaysAside) {
     REQUIRE(!r.io.popups.empty());
     CHECK(!r.io.popups.back());
     // Bounded: iDrive is not pestered for the whole call.
-    CHECK_EQ(static_cast<size_t>(2 * plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.popupsOpened());
     // The service shows CarPlay again after 120 s unless it is told again.
     CHECK(r.count("popup 1") >= 3U);
     CHECK_EQ(0U, r.count("popup 0"));
@@ -933,7 +954,7 @@ TEST_CASE(activeCallAsksUnderOurPopupThenStaysAside) {
     r.hold.callChanged(true, 500L);
     r.callScreen(plat::kActiveCallsScreen);
     r.poll(500L);
-    CHECK_EQ(1U, r.holdsAsked());
+    CHECK_EQ(1U, r.popupsOpened());
 }
 
 TEST_CASE(answeredOnTheWheelDuringTheAttempt) {
@@ -947,20 +968,70 @@ TEST_CASE(answeredOnTheWheelDuringTheAttempt) {
     CHECK(r.hold.pictureOnTop(r.io.service));
 }
 
+TEST_CASE(answeredRightAfterTheControllerCameBack) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.callScreen(plat::kIncomingCallScreen);
+    r.hold.screenChanged(50006);
+    r.poll(102L);
+    r.poll(103L);
+    r.hold.carPlayFocus(true);
+    CHECK_EQ(1U, r.popupsOpened());
+    // "Active calls" before the next poll: not left with the controller until the ringing attempt
+    // would have timed out.
+    r.callScreen(plat::kActiveCallsScreen);
+    CHECK_EQ(2U, r.popupsOpened());
+    CHECK(r.io.popups.back());
+    r.poll(104L);
+    r.poll(105L);
+    CHECK_EQ(2U, r.holdsAsked());
+    CHECK(!r.io.popups.back());
+}
+
+TEST_CASE(callEndsDuringTheAttempt) {
+    for (int focus_back = 0; focus_back < 2; ++focus_back) {
+        CallRig r;
+        r.hold.callChanged(true, 102L);
+        r.callScreen(plat::kIncomingCallScreen);
+        REQUIRE(r.popupsOpened() == 1U);
+        r.hold.screenChanged(50006);
+        r.poll(102L);
+        r.hold.callChanged(false, 102L);
+        if (focus_back != 0) {
+            r.hold.carPlayFocus(true);  // the popup must not stay over CarPlay
+            CHECK(!r.io.popups.back());
+        }
+        r.poll(103L);
+        r.poll(104L);
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK_EQ(2U, r.io.popups.size());
+        CHECK(!r.io.popups.back());
+        CHECK_EQ(focus_back != 0 ? 0U : 1U, r.holdsAsked());
+        CHECK_EQ(0U, r.count("popup 1"));
+    }
+    // CarPlay itself goes while our popup is open.
+    CallRig q;
+    q.hold.callChanged(true, 102L);
+    q.callScreen(plat::kActiveCallsScreen);
+    REQUIRE(q.popupsOpened() == 1U);
+    q.io.service = plat::ServiceState("connecting", 3003, 0);
+    q.poll(102L);
+    CHECK(!q.io.popups.back());
+}
+
 TEST_CASE(cameraWinsOverTheCallAttempt) {
     CallRig r;
     r.hold.callChanged(true, 102L);
     r.callScreen(plat::kActiveCallsScreen);
-    r.poll(102L);
-    r.poll(103L);
     REQUIRE(!r.io.popups.empty());
-    CHECK(r.hold.gearChanged(plat::kReverseGear, 103L));
-    r.poll(104L);
+    CHECK(r.io.popups.back());
+    CHECK(r.hold.gearChanged(plat::kReverseGear, 102L));
+    r.poll(103L);
     CHECK(!r.io.popups.back());
-    const size_t asked = r.holdsAsked();
+    r.poll(104L);
     r.poll(105L);
-    r.poll(106L);
-    CHECK_EQ(asked, r.holdsAsked());
+    CHECK_EQ(0U, r.holdsAsked());
+    CHECK_EQ(1U, r.popupsOpened());
 }
 
 TEST_CASE(otherPopupDuringACallIsLeftAlone) {
@@ -996,6 +1067,7 @@ TEST_CASE(blankStateUnfocusedAfterTheCallIsTakenBack) {
     r.hold.callChanged(true, 102L);
     r.callScreen(plat::kIncomingCallScreen);
     r.poll(102L);
+    r.poll(103L);
     r.hold.callChanged(false, 110L);
     r.hold.screenChanged(50004);
     r.io.clearOutputs();
@@ -1003,6 +1075,7 @@ TEST_CASE(blankStateUnfocusedAfterTheCallIsTakenBack) {
     r.poll(112L);
     r.poll(113L);
     CHECK_EQ(1U, r.holdsAsked());
+    CHECK(r.io.popups.empty());
 }
 
 TEST_CASE(lostSessionGoesToOurMenuNotHome) {
@@ -3692,6 +3765,35 @@ TEST_CASE(daemonBoundsTheRamLogOnlyWhenStderrIsThatFile) {
     }
     CHECK(!plat::pathExists(dir + "/other.old.log"));
     CHECK_EQ(std::string(200U, 'Y'), readWholeFile(other));
+    removeTempDir(dir);
+}
+
+// Issue #25: key presses are logged only while the log is kept ("Keep logs").
+TEST_CASE(daemonLogsKeysOnlyInTheKeptLog) {
+    const std::string dir = makeTempDir("daemon_key_log");
+    const char* const names[2] = {"/service.log", "/carplayd.log"};
+    for (int kept = 0; kept < 2; ++kept) {
+        const std::string path = dir + names[kept];
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.enable_input = true;
+        cfg.use_test_touch_udp = true;
+        cfg.test_touch_udp_port = 0U;
+        cfg.ram_log_path = dir + "/service.log";
+        {
+            const StderrRedirect redirect(path);
+            plat::CarPlayDaemon daemon(cfg);
+            REQUIRE(daemon.start());
+            const int64_t dl = plat::monotonicMillis() + 200;
+            while (plat::monotonicMillis() < dl) {
+                daemon.reactor().runOnce(10);
+            }
+            REQUIRE(daemon.inputBridge() != NULL);
+            daemon.inputBridge()->handleMflTelephone(true);
+            daemon.stop();
+        }
+        const bool logged = readWholeFile(path).find("wheel TEL: dropped") != std::string::npos;
+        CHECK_EQ(kept != 0, logged);
+    }
     removeTempDir(dir);
 }
 

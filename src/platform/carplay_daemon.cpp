@@ -1117,6 +1117,9 @@ void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
             rotated = rotateKeptLogIfNeeded(STDERR_FILENO, kept.c_str(), kept_old.c_str(),
                                             static_cast<off_t>(config_.log_max_bytes));
         }
+        if (input_bridge_ != NULL) {
+            input_bridge_->setKeyLog(rotated != kKeptLogNotKept);
+        }
         if (rotated == kKeptLogNotKept && !config_.ram_log_path.empty()) {
             // stderr is the RAM log only if it is the very file at ram_log_path; a pipe, a
             // terminal or any other file is left alone (rotateKeptLogIfNeeded checks the inode).

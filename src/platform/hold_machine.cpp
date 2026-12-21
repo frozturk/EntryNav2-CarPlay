@@ -491,14 +491,20 @@ void HoldMachine::callScreenTakesOver() {
         if (!ringStaysInCarPlay()) {
             updatePopupPeek(true, true, now_);
         }
+        if (screen_ == kActiveCallsScreen && ring_attempt_ && !popup_open_) {
+            call_step_ = kCallIdle;  // the call was answered: do not sit out the ringing attempt
+        }
         if (call_step_ == kCallIdle) {
             stepCall(true, now_);
+            // now_ is as old as the latest poll: our popup still gets its full second.
+            call_step_at_ = -1;
         }
     }
 }
 
-/// A call screen has the focus: ask iDrive for our blank state again, first directly, then under our
-/// own popup (which iDrive allows over its screens).
+/// A call screen has the focus: our own popup (which iDrive allows over its screens) takes the
+/// controller from it at once, then iDrive is asked for our blank state under it. Asking directly
+/// first was refused every time in the logs, and a press reached the call screen meanwhile (#24).
 void HoldMachine::stepCall(bool covered, long now) {
     if (!callUp() || !covered) {
         if (call_step_ == kCallOwnPopup) {
@@ -506,6 +512,9 @@ void HoldMachine::stepCall(bool covered, long now) {
         }
         call_step_ = kCallIdle;
         return;
+    }
+    if (call_step_ != kCallIdle && call_step_at_ < 0) {
+        call_step_at_ = now;
     }
     const long waited = now - call_step_at_;
     const bool ringing = screen_ == kIncomingCallScreen;
@@ -520,18 +529,11 @@ void HoldMachine::stepCall(bool covered, long now) {
             }
             ++tries;
             ring_attempt_ = ringing;
-            io_.triggerEvent(rhmi::kEvHoldCarPlay);
-            say("call: iDrive screen %d has the controller: event %u -> state %u (try %d of %d)",
-                screen_, rhmi::kEvHoldCarPlay, rhmi::kCarPlayState, tries, kCallReclaims);
-            call_step_ = kCallAsked;
-            break;
-        case kCallAsked:
-            if (waited < 1) {
-                return;
-            }
             popup_open_ = true;
             io_.ownPopup(true);
-            say("call: refused: our own popup opened (event %u) to ask under it", rhmi::kEvOwnPopup);
+            say("call: iDrive screen %d has the controller: our own popup opened (event %u) to ask "
+                "under it (try %d of %d)",
+                screen_, rhmi::kEvOwnPopup, tries, kCallReclaims);
             call_step_ = kCallOwnPopup;
             break;
         case kCallOwnPopup:

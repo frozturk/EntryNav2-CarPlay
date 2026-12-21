@@ -17,6 +17,7 @@
 #include "carplay/platform/evo_knob.hpp"
 #include "carplay/platform/evo_touch.hpp"
 #include "carplay/platform/evo_touch_frame.hpp"
+#include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/reactor.hpp"
 #include "carplay/platform/session_server.hpp"
@@ -3534,6 +3535,165 @@ TEST_CASE(evoKnobAndBridgeMflRotaryStepsTrackChange) {
     bridge.detach();
     server.stop();
     g_fake_vmost = NULL;
+}
+
+namespace {
+
+struct InputLog {
+    std::vector<std::string> lines;
+    static void sink(void* ctx, plat::LogLevel, const char* tag, const char* message) {
+        if (strcmp(tag, "input") == 0) {
+            static_cast<InputLog*>(ctx)->lines.push_back(message);
+        }
+    }
+    std::string take() {
+        std::string all;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            all += lines[i] + "\n";
+        }
+        lines.clear();
+        return all;
+    }
+};
+
+const char kNoPhone[] = ": not sent: no event connection to the iPhone\n";
+const char kNoScreen[] = ": dropped: CarPlay does not have the screen\n";
+const char kInCall[] = ": dropped: call, the key stays with iDrive\n";
+
+}  // namespace
+
+// Issue #25: what was pressed and what became of it, once per press; turns are added up.
+TEST_CASE(keyLogEdgesOnlyAndTurnsAddedUp) {
+#ifdef _WIN32
+    return;
+#endif
+    plat::Reactor reactor;
+    REQUIRE(reactor.init());
+    DetRng rng("evo-key-log");
+    pairing::Identity identity;
+    REQUIRE(pairing::generateIdentity(rng, identity));
+    pairing::InMemoryPairingStore store;
+    session::SessionListener sess_listener;
+    session::MediaHandler media_handler;
+    plat::SessionServer server(reactor, info::bmwEntryNav2_800x480(true), identity, store, rng,
+                               sess_listener, media_handler, NULL, plat::SessionServerConfig());
+    InputLog log;
+    plat::setLogSink(&InputLog::sink, &log);
+    {
+        plat::EvoInputBridge bridge(reactor, server);
+        plat::EvoKnob knob;
+        knob.attachForTest(plat::kInputForward, NULL, NULL);
+        bridge.attach(&knob, NULL);
+        bridge.setOwned(true);
+        bridge.setClockForTest(&fakePttClock);
+
+        hid::Zbe3Event left;
+        left.dir_mask = hid::zbe3::kDirLeft;
+        const hid::Zbe3Event centred;
+        hid::Zbe3Event turn;
+        turn.rotary_delta = 1;
+
+        // Off (logs not kept): nothing, not even for a dropped key.
+        bridge.handleZbe3(left);
+        bridge.handleZbe3(centred);
+        bridge.handleZbe3(turn);
+        const uint8_t option_dn[7] = {0U, 0U, 1U, 1U, 0U, 0x00U, plat::kCcsBtnOption};
+        const uint8_t option_up[7] = {0U, 0U, 2U, 0U, 0U, 0x00U, 0U};
+        knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, option_dn, 7U));
+        knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, option_up, 7U));
+        pumpMs(reactor, 20);
+        CHECK_EQ(std::string(), log.take());
+
+        bridge.setKeyLog(true);
+        // Held: the nudge repeats, the line does not. Tilted again: a new line.
+        bridge.handleZbe3(left);
+        bridge.handleZbe3(left);
+        pumpMs(reactor, 700);
+        CHECK_EQ(std::string("TILT_LEFT") + kNoPhone, log.take());
+        bridge.handleZbe3(centred);
+        bridge.handleZbe3(left);
+        bridge.handleZbe3(centred);
+        CHECK_EQ(std::string("TILT_LEFT") + kNoPhone, log.take());
+
+        hid::Zbe3Event push;
+        push.center_pressed = true;
+        bridge.handleZbe3(push);
+        bridge.handleZbe3(push);
+        push.button_mask = hid::zbe3::kBtnBack;
+        bridge.handleZbe3(push);
+        bridge.handleZbe3(centred);
+        CHECK_EQ(std::string("PUSH") + kNoPhone + "BACK" + kNoPhone, log.take());
+
+        // Turns: one line for all of them, before the next key or after kTurnLogMs.
+        for (int i = 0; i < 100; ++i) {
+            bridge.handleZbe3(turn);
+        }
+        turn.rotary_delta = -3;
+        bridge.handleZbe3(turn);
+        CHECK_EQ(std::string(), log.take());
+        push.button_mask = hid::zbe3::kBtnMenu;
+        push.center_pressed = false;
+        bridge.handleZbe3(push);
+        bridge.handleZbe3(centred);
+        CHECK_EQ(std::string("turned 100 right, 3 left") + kNoPhone + "MENU" + kNoPhone, log.take());
+        bridge.handleZbe3(turn);
+        pumpMs(reactor, plat::EvoInputBridge::kTurnLogMs + 100);
+        CHECK_EQ(std::string("turned 0 right, 3 left") + kNoPhone, log.take());
+
+        // Steering wheel.
+        g_fake_ptt_ms = 1000U;
+        bridge.handleMflPtt(true);
+        g_fake_ptt_ms = 1200U;
+        bridge.handleMflPtt(false);
+        bridge.handleMflTelephone(true);
+        bridge.handleMflTelephone(true);
+        bridge.handleMflTelephone(false);
+        bridge.setMediaSkipEnabled(true);
+        bridge.handleMflSkip(2);
+        bridge.handleMflSkip(0);
+        CHECK_EQ(std::string("wheel VOICE") + kNoPhone + "wheel TEL" + kNoPhone + "wheel SKIP next" +
+                     kNoPhone,
+                 log.take());
+
+        // Dropped by the knob itself: OPTION always, COM and TEL in a call.
+        bridge.setPhoneToIdrive(true);
+        const uint8_t com_dn[7] = {0U, 0U, 3U, 1U, 0U, 0x00U, plat::kCcsBtnCom};
+        const uint8_t com_up[7] = {0U, 0U, 4U, 0U, 0U, 0x00U, 0U};
+        const uint8_t option_again[7] = {0U, 0U, 5U, 1U, 0U, 0x00U, plat::kCcsBtnOption};
+        const uint8_t option_rel[7] = {0U, 0U, 6U, 0U, 0U, 0x00U, 0U};
+        const uint8_t one[1] = {1U};
+        const uint8_t none[1] = {0U};
+        knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, com_dn, 7U));
+        knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, com_up, 7U));
+        knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, option_again, 7U));
+        knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, option_rel, 7U));
+        knob.onMessage(msgView(plat::kVolumeFblock, plat::kVolumeMflInstance, plat::kMflTelephoneFkt,
+                               plat::kMostOpStatus, one, 1U));
+        knob.onMessage(msgView(plat::kVolumeFblock, plat::kVolumeMflInstance, plat::kMflTelephoneFkt,
+                               plat::kMostOpStatus, one, 1U));
+        knob.onMessage(msgView(plat::kVolumeFblock, plat::kVolumeMflInstance, plat::kMflTelephoneFkt,
+                               plat::kMostOpStatus, none, 1U));
+        pumpMs(reactor, 20);
+        CHECK_EQ(std::string("COM") + kInCall + "OPTION: dropped: not a CarPlay key\n" + "wheel TEL" +
+                     kInCall,
+                 log.take());
+
+        // Without the screen every key is dropped, and says so.
+        bridge.setOwned(false);
+        const uint8_t push_dn[7] = {0U, 0U, 7U, 1U, 0U, 0x1EU, 0x01U};
+        const uint8_t push_up[7] = {0U, 0U, 8U, 0U, 0U, 0x1EU, 0x00U};
+        knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, push_dn, 7U));
+        knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, push_up, 7U));
+        pumpMs(reactor, 20);
+        CHECK_EQ(std::string("PUSH") + kNoScreen, log.take());
+
+        // Off again: silent.
+        bridge.setKeyLog(false);
+        bridge.setOwned(true);
+        bridge.handleZbe3(left);
+        CHECK_EQ(std::string(), log.take());
+    }
+    plat::setLogSink(NULL, NULL);
 }
 
 int main() {

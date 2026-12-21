@@ -357,7 +357,6 @@ public:
 private:
     enum CallStep {
         kCallIdle = 0,
-        kCallAsked,       // event 52 sent, waiting for the focus
         kCallOwnPopup,    // our own popup is open over iDrive's call screen
         kCallAskedUnder   // event 52 sent under our popup, popup closed
     };
@@ -422,7 +421,7 @@ private:
     bool in_call_;
     long call_end_;
     CallStep call_step_;
-    long call_step_at_;
+    long call_step_at_;   // -1 = the step was taken between polls: the next poll starts its clock
     int call_tries_;
     int ring_tries_;
     bool ring_attempt_;   // the attempt in progress began while it rang

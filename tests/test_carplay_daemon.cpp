@@ -3752,6 +3752,7 @@ TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
     cfg.enable_control = false;
     cfg.query_display_from_ilm = false;
     cfg.tick_interval_ms = 0;
+    cfg.request_ui_settle_ms = 60;
 
     plat::CarPlayDaemon daemon(cfg);
     REQUIRE(daemon.start());
@@ -3763,12 +3764,42 @@ TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
     // must leave focus_ == false so tapping the OEM icon returns cleanly to iDrive.
     CHECK(daemon.isFocusOwned());
     carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+
+    // Issue #12: a dongle sent one 42 ms after the first picture and CarPlay went away. Without a
+    // screen stream, or with one just opened, it is not the driver.
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    daemon.onScreenStreamActive(110, true);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    sleepMs(80);
+    // The stream closed and opened again: the time starts anew.
+    daemon.onScreenStreamActive(110, false);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    daemon.onScreenStreamActive(110, true);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    sleepMs(80);
     daemon.onHostUiRequested(*fake_sess);
     daemon.onCommand(*fake_sess, "requestUI", carplay::bplist::Value::makeDict());
     CHECK(!daemon.isFocusOwned());
 
     daemon.stop();
     removeTempDir(dir);
+}
+
+TEST_CASE(requestUiCountsAfterAPressOrOnASettledStream) {
+    CHECK_EQ(3000LL, static_cast<long long>(plat::CarPlayDaemonConfig().request_ui_settle_ms));
+    // (now, stream opened, last press, settle)
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100000, 0, 0, 3000));
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100042, 100000, 0, 3000));
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(102999, 100000, 0, 3000));
+    CHECK(plat::CarPlayDaemon::requestUiCounts(103000, 100000, 0, 3000));
+    // A tap on the BMW icon right after CarPlay came up.
+    CHECK(plat::CarPlayDaemon::requestUiCounts(101200, 100000, 101000, 3000));
+    // An old press does not vouch for it.
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100042, 100000, 98000, 3000));
 }
 
 #ifndef _WIN32
@@ -3879,6 +3910,60 @@ TEST_CASE(daemonBoundsTheRamLogOnlyWhenStderrIsThatFile) {
     }
     CHECK(!plat::pathExists(dir + "/other.old.log"));
     CHECK_EQ(std::string(200U, 'Y'), readWholeFile(other));
+    removeTempDir(dir);
+}
+
+TEST_CASE(daemonLogsModesAndDisableBluetoothWithoutMacs) {
+    typedef carplay::bplist::Value Value;
+    const std::string dir = makeTempDir("daemon_cmd_log");
+    plat::CarPlayDaemon daemon(quietDaemonConfig(dir));
+    carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+    g_captured_logs.clear();
+    plat::setLogSink(&captureLog, NULL);
+
+    Value audio = Value::makeDict();
+    audio.set("resourceID", Value::makeInt(2));
+    audio.set("entity", Value::makeInt(1));
+    Value call = Value::makeDict();
+    call.set("appStateID", Value::makeInt(2));
+    call.set("state", Value::makeBool(true));
+    Value modes = Value::makeDict();
+    modes.set("resources", Value::makeArray(Value::Array(1U, audio)));
+    modes.set("appStates", Value::makeArray(Value::Array(1U, call)));
+    daemon.onCommand(*fake_sess, "modesChanged", modes);
+    daemon.onCommand(*fake_sess, "modesChanged", modes);  // the same again: not logged
+    daemon.onCommand(*fake_sess, "duckAudio", modes);
+
+    const char* macs[3] = {"AA:bb:0C:dd:EE:0f", "aa-bb-0c-dd-ee-0f", "AABB0CDDEE0F"};
+    for (int i = 0; i < 3; ++i) {
+        Value off = Value::makeDict();
+        off.set("deviceID", Value::makeString(macs[i]));
+        const uint8_t raw[6] = {0xaaU, 0xbbU, 0x0cU, 0xddU, 0xeeU, 0x0fU};
+        off.set("raw", Value::makeData(raw, sizeof(raw)));
+        off.set("note", Value::makeString("line\nbreak 0123456789abcdef"));
+        daemon.onCommand(*fake_sess, "disableBluetooth", off);
+    }
+    // Hostile sizes stay within one log line.
+    Value deep = Value::makeInt(1);
+    for (int i = 0; i < 40; ++i) {
+        deep = Value::makeArray(Value::Array(3U, i < 8 ? deep : Value(deep.asArray()[0])));
+    }
+    Value big = Value::makeDict();
+    big.set("deep", deep);
+    big.set("long", Value::makeString(std::string(5000U, 'x')));
+    daemon.onCommand(*fake_sess, "disableBluetooth", big);
+    plat::setLogSink(NULL, NULL);
+
+    REQUIRE(g_captured_logs.size() == 5U);
+    CHECK_EQ(std::string("modesChanged {resources=[{resourceID=2, entity=1}], "
+                         "appStates=[{appStateID=2, state=true}]}"),
+             g_captured_logs[0]);
+    for (size_t i = 1U; i < 4U; ++i) {
+        CHECK_EQ(std::string("disableBluetooth {deviceID=<mac>, raw=<6 bytes>, "
+                             "note=line?break 0123456789abcdef}"),
+                 g_captured_logs[i]);
+    }
+    CHECK(g_captured_logs[4].size() < plat::kLogMaxMessage);
     removeTempDir(dir);
 }
 

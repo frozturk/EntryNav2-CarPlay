@@ -25,6 +25,108 @@ namespace {
 /// How long the phone may take to open its screen stream again before CarPlay counts as gone.
 const int64_t kStreamRestartMs = 4000;
 
+bool isHexDigit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/// Length of the MAC address starting at `at` (6 hex pairs, joined by ':' or '-' or nothing), or 0.
+size_t macLengthAt(const std::string& s, size_t at) {
+    if (at > 0U && isHexDigit(s[at - 1U])) {
+        return 0U;
+    }
+    const char sep = (at + 2U < s.size() && (s[at + 2U] == ':' || s[at + 2U] == '-')) ? s[at + 2U] : '\0';
+    size_t p = at;
+    for (int pair = 0; pair < 6; ++pair) {
+        if (pair > 0 && sep != '\0') {
+            if (p >= s.size() || s[p] != sep) {
+                return 0U;
+            }
+            ++p;
+        }
+        if (p + 1U >= s.size() || !isHexDigit(s[p]) || !isHexDigit(s[p + 1U])) {
+            return 0U;
+        }
+        p += 2U;
+    }
+    return (p < s.size() && isHexDigit(s[p])) ? 0U : p - at;
+}
+
+/// Users post these logs in public issues: no MAC address stays readable.
+std::string maskMacs(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const size_t n = macLengthAt(s, i);
+        if (n > 0U) {
+            out += "<mac>";
+            i += n;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+/// Compact text of a command's params for the log: raw bytes only as their length.
+void appendValue(const bplist::Value& v, int depth, std::string& out) {
+    static const size_t kMaxText = 2048U;
+    if (out.size() > kMaxText || depth > 6) {
+        out += "...";
+        return;
+    }
+    char buf[48];
+    if (v.isDict()) {
+        const bplist::Value::Dict& d = v.asDict();
+        out += '{';
+        for (size_t i = 0; i < d.size() && out.size() <= kMaxText; ++i) {
+            out += (i > 0U) ? ", " : "";
+            out += d[i].first;
+            out += '=';
+            appendValue(d[i].second, depth + 1, out);
+        }
+        out += '}';
+    } else if (v.isArray()) {
+        const bplist::Value::Array& a = v.asArray();
+        out += '[';
+        for (size_t i = 0; i < a.size() && out.size() <= kMaxText; ++i) {
+            out += (i > 0U) ? ", " : "";
+            appendValue(a[i], depth + 1, out);
+        }
+        out += ']';
+    } else if (v.isString()) {
+        out += v.asString();
+    } else if (v.isBool()) {
+        out += v.asBool() ? "true" : "false";
+    } else if (v.isInt()) {
+        snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v.asInt()));
+        out += buf;
+    } else if (v.isReal()) {
+        snprintf(buf, sizeof(buf), "%g", v.asReal());
+        out += buf;
+    } else if (v.isData()) {
+        snprintf(buf, sizeof(buf), "<%u bytes>", static_cast<unsigned>(v.asData().size()));
+        out += buf;
+    } else {
+        out += '?';
+    }
+}
+
+std::string commandText(const bplist::Value& params) {
+    static const size_t kMaxLogged = 440U;  // of kLogMaxMessage
+    std::string raw;
+    appendValue(params, 0, raw);
+    std::string out = maskMacs(raw);
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (static_cast<unsigned char>(out[i]) < 0x20U || out[i] == 0x7f) {
+            out[i] = '?';
+        }
+    }
+    if (out.size() > kMaxLogged) {
+        out.resize(kMaxLogged);
+        out += "...";
+    }
+    return out;
+}
+
 int daemonPid() {
 #ifndef _WIN32
     return static_cast<int>(getpid());
@@ -129,6 +231,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       peer_on_screen_(false),
       peer_check_ms_(-10000),
       stream_started_ms_(0),
+      last_modes_text_(),
       last_keyframe_req_ms_(0),
       ddp_down_(false),
       ddp_reacquiring_(false),
@@ -1374,6 +1477,17 @@ void CarPlayDaemon::onDeviceInfo(session::Session& /*session*/, const session::D
 }
 
 void CarPlayDaemon::onHostUiRequested(session::Session& /*session*/) {
+    const int64_t now_ms = monotonicMillis();
+    const int64_t press_ms =
+        input_bridge_ != NULL ? static_cast<int64_t>(input_bridge_->lastPressMs()) : 0;
+    if (!requestUiCounts(now_ms, stream_started_ms_, press_ms, config_.request_ui_settle_ms)) {
+        CARPLAY_LOG_INFO("daemon", "requestUI ignored: no press before it and the screen stream %s "
+                         "(%lld ms)",
+                         stream_started_ms_ > 0 ? "has only just started" : "is not open",
+                         static_cast<long long>(stream_started_ms_ > 0 ? now_ms - stream_started_ms_
+                                                                       : 0));
+        return;
+    }
     CARPLAY_LOG_INFO("daemon", "CarPlay OEM icon tapped: returning to iDrive");
     focus_ = false;
     asking_ = false;
@@ -1389,9 +1503,20 @@ void CarPlayDaemon::onHostUiRequested(session::Session& /*session*/) {
 }
 
 void CarPlayDaemon::onCommand(session::Session& /*session*/,
-                              const std::string& /*type*/,
-                              const bplist::Value& /*params*/) {
+                              const std::string& type,
+                              const bplist::Value& params) {
     // Note: "requestUI" is handled exclusively by onHostUiRequested() above.
+    // Issue #12: who owns the screen, the speakers and a call, and whether the phone asks us to
+    // drop its Bluetooth link. Only logged.
+    if (type == "modesChanged") {
+        const std::string text = commandText(params);
+        if (text != last_modes_text_) {
+            last_modes_text_ = text;
+            CARPLAY_LOG_INFO("airplay", "modesChanged %s", text.c_str());
+        }
+    } else if (type == "disableBluetooth") {
+        CARPLAY_LOG_INFO("airplay", "disableBluetooth %s", commandText(params).c_str());
+    }
 }
 
 // Visit 9b: Session close reasons and every RTSP request/response were dropped (empty default).
@@ -1410,6 +1535,7 @@ void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     route_guidance_.reset();
     kombi_hud_.onSessionEnded();
     session_focus_initialized_ = false;
+    last_modes_text_.clear();
     stream_started_ms_ = 0;
     last_keyframe_req_ms_ = 0;
     mic_.stopCapture();

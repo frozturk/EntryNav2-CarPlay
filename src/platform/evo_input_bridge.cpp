@@ -21,6 +21,7 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
       picture_started_(true),
       touch_slots_(hid::kTouchContacts),
       touch_down_(false),
+      last_press_ms_(0U),
       tilt_x_(0),
       tilt_y_(0),
       nudging_(false),
@@ -366,6 +367,7 @@ void EvoInputBridge::handleTouch(const TouchEventOut& ev) {
         hid::touchReport(slotted, config_.display_width, config_.display_height);
     if (server_.sendHidReport(hid::kUidTouchscreen, report)) {
         ++touch_reports_sent_;
+        last_press_ms_ = now_ms_();
     }
     touch_down_ = any_down;
 }
@@ -376,6 +378,9 @@ void EvoInputBridge::sendKnobState(const hid::KnobState& state) {
     }
     if (server_.sendHidReport(hid::kUidKnob, hid::knobReport(state))) {
         ++knob_reports_sent_;
+        if (state.select || last_knob_state_.select) {  // pressed or just let go
+            last_press_ms_ = now_ms_();
+        }
     }
     last_knob_state_ = state;
 }

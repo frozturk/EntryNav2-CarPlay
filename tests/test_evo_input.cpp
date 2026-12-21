@@ -1660,9 +1660,11 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
     left.dir_mask = hid::zbe3::kDirLeft;
     const hid::Zbe3Event centred;
     uint64_t sent = bridge.knobReportsSent();
+    const uint64_t pressed_at = bridge.lastPressMs();
     bridge.handleZbe3(left);
     bridge.handleZbe3(centred);
     CHECK_EQ(sent + 1U, bridge.knobReportsSent());  // still at the end of the axis
+    CHECK_EQ(pressed_at, bridge.lastPressMs());     // moving is not pressing
     CHECK_EQ(-127, bridge.lastKnobState().x);
     pumpMs(reactor, 700);
     CHECK_EQ(sent + 2U, bridge.knobReportsSent());  // back to rest, no repeat
@@ -2796,6 +2798,7 @@ TEST_CASE(testBridgeFocusLossHidBytesAndWorkerTouchPath) {
     CHECK_EQ(2ULL, bridge.knobReportsSent());
     CHECK_EQ(1ULL, bridge.touchReportsSent());
     CHECK(bridge.touchDown());
+    CHECK(bridge.lastPressMs() > 0U);
 
     // 2. Focus loss produces exact zero knob report (2a2a2a2b) and exact touch-up report (2a2a2a2a).
     bridge.setOwned(false);

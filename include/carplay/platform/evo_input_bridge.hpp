@@ -102,6 +102,9 @@ public:
     bool touchDown() const { return touch_down_; }
     const hid::KnobState& lastKnobState() const { return last_knob_state_; }
 
+    /// When a touch or a controller press last went to the phone (CLOCK_MONOTONIC ms), 0 = never.
+    uint64_t lastPressMs() const { return last_press_ms_; }
+
     uint64_t touchReportsSent() const { return touch_reports_sent_; }
     uint64_t knobReportsSent() const { return knob_reports_sent_; }
     uint64_t mediaReportsSent() const { return media_reports_sent_; }
@@ -198,6 +201,7 @@ private:
 
     hid::TouchSlots touch_slots_;
     bool touch_down_;
+    uint64_t last_press_ms_;
     hid::KnobState last_knob_state_;
     int32_t tilt_x_;  // direction the controller is held in, 0/0 = centred
     int32_t tilt_y_;

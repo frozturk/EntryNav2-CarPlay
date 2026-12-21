@@ -143,6 +143,10 @@ bool g_home_svc_registered = false;
 volatile sig_atomic_t g_home_bar_clicked = 0;
 // 10 s after iDrive app onInit (reduced from 30 s per EntryNav2-AA 0.13.0-rc.18 #302).
 static const long kAutostartDelaySec = 10L;
+// An autostarted carplayd that gives up during the busy boot (issue #12: the MFi chip did not
+// answer in time) is started again this long after it ended, then not any more.
+static const unsigned kAutostartRelaunches = 2U;
+static const long kAutostartRelaunchMs[kAutostartRelaunches] = {5000L, 15000L};
 
 long g_init_time = 0;
 long g_autostart_at = 0;
@@ -150,6 +154,10 @@ bool g_stable_marked = false;
 bool g_load_lived = false;
 bool g_autostart_lived = false;
 bool g_autostart_done = false;
+long g_autostart_delay_sec = kAutostartDelaySec;
+long g_autostart_relaunch_ms[kAutostartRelaunches] = {5000L, 15000L};
+uint64_t g_autostart_gen = 0ULL;     // g_child_gen of the autostarted child, 0 = not watched
+unsigned g_autostart_relaunches = 0U;
 
 #ifndef CARPLAY_START_ON_OPEN
 #define CARPLAY_START_ON_OPEN 0
@@ -202,12 +210,15 @@ long g_copy_until_sec = 0L;
 UpdateFlow g_update_flow;
 unsigned g_update_text = rhmi::kTextUpdate;
 bool g_call_line[2] = {false, false};
+int g_call_state[2] = {-1000, -1000};
 int g_last_gear = kGearUnknown;
 int g_last_pdc = kPdcUnknown;
 int g_last_screen = -1000;
 const int kMediaScreen = 20;     // visibleContext of Media/Radio
 bool g_from_media = false;  // the Media/Radio screen was the last one before our menu
 int g_last_day_night = -1000;
+char g_ignition_text[2][160] = {"", ""};
+unsigned g_ignition_lines = 0U;
 int g_last_drive_mode[2] = {-1000, -1000};
 long g_drive_mode_sub_at = -1;
 
@@ -223,6 +234,8 @@ pthread_mutex_t g_child_mu = PTHREAD_MUTEX_INITIALIZER;
 pid_t g_child_pid = 0;
 bool g_child_is_supervisor = false;
 uint64_t g_child_gen = 0ULL;
+uint64_t g_failed_gen = 0ULL;  // the last child that failed (childFailed()), once cleaned up after
+int64_t g_failed_ms = 0;
 pid_t g_copy_pid = 0;
 pid_t g_update_pid = 0;
 #endif
@@ -321,6 +334,10 @@ void resetPluginConfigToDefaults() {
     g_stop_kill_ms = kDefaultStopKillMs;
     g_stop_giveup_ms = kDefaultStopGiveupMs;
     g_launch_debounce_ms = kDefaultLaunchDebounceMs;
+    g_autostart_delay_sec = kAutostartDelaySec;
+    for (unsigned i = 0U; i < kAutostartRelaunches; ++i) {
+        g_autostart_relaunch_ms[i] = kAutostartRelaunchMs[i];
+    }
 }
 
 void clearPendingStop() {
@@ -346,6 +363,8 @@ void resetSessionRuntimeState() {
     g_load_lived = false;
     g_autostart_lived = false;
     g_autostart_done = false;
+    g_autostart_gen = 0ULL;
+    g_autostart_relaunches = 0U;
 #if CARPLAY_START_ON_OPEN
     g_menu_focused = false;
     g_menu_stopped = false;
@@ -379,6 +398,11 @@ void resetSessionRuntimeState() {
 #endif
     g_call_line[0] = false;
     g_call_line[1] = false;
+    g_call_state[0] = -1000;
+    g_call_state[1] = -1000;
+    g_ignition_text[0][0] = '\0';
+    g_ignition_text[1][0] = '\0';
+    g_ignition_lines = 0U;
     g_last_gear = kGearUnknown;
     g_last_pdc = kPdcUnknown;
     g_last_screen = -1000;
@@ -746,6 +770,16 @@ void runFirewallCleanupAfter(pid_t dead_pid) {
                    : (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? "ok" : "failed");
 }
 
+/// Whether starting again can help: carplayd refuses with 75/78 (crash-loop guard, settings, kill
+/// switch) and 127 means it could not be executed at all.
+bool childFailed(int status) {
+    if (!WIFEXITED(status)) {
+        return false;
+    }
+    const int code = WEXITSTATUS(status);
+    return code != 0 && code != 75 && code != 78 && code != 127;
+}
+
 // The daemon/supervisor is our child: without a waitpid() it stays a zombie after it exits,
 // and kill(pid, 0) on a zombie still succeeds, so the menu would keep showing a dead service
 // as running until HmiMain3D restarts.
@@ -760,6 +794,7 @@ void* reapDaemonChild(void* arg) {
         if (r == pid) {
             pthread_mutex_lock(&g_child_mu);
             const bool was_supervisor = (g_child_pid == pid) && g_child_is_supervisor;
+            const uint64_t gen = (g_child_pid == pid) ? g_child_gen : 0ULL;
             if (g_child_pid == pid) {
                 g_child_pid = 0;
                 g_child_is_supervisor = false;
@@ -786,6 +821,13 @@ void* reapDaemonChild(void* arg) {
                                       WEXITSTATUS(status) == 78 || WEXITSTATUS(status) == 127);
             if (!clean_exit && !was_supervisor) {
                 runFirewallCleanupAfter(pid);
+            }
+            // Only now: the cleanup would take a new carplayd's firewall rules away.
+            if (gen != 0ULL && childFailed(status)) {
+                pthread_mutex_lock(&g_child_mu);
+                g_failed_gen = gen;
+                g_failed_ms = monotonicMillis();
+                pthread_mutex_unlock(&g_child_mu);
             }
         }
     } catch (...) {
@@ -922,6 +964,75 @@ void launchDaemonProcess() {
     posix_spawn_file_actions_destroy(&fa);
     close(in_fd);
     close(out_fd);
+#endif
+}
+
+uint64_t childGen() {
+#ifndef _WIN32
+    pthread_mutex_lock(&g_child_mu);
+    const uint64_t gen = g_child_gen;
+    pthread_mutex_unlock(&g_child_mu);
+    return gen;
+#else
+    return 0ULL;
+#endif
+}
+
+/// Starts carplayd without the driver asking, and watches that child for stepAutostartRelaunch().
+void launchAutostart(long up_sec) {
+    const uint64_t before = childGen();
+    g_autostart_at = up_sec;
+    g_autostart_lived = false;
+    launchDaemonProcess();
+    const uint64_t after = childGen();
+    g_autostart_gen = (after != before) ? after : 0ULL;
+}
+
+/// Starts an autostarted carplayd that failed again, up to kAutostartRelaunches times. Any stop
+/// request ends this (beginDaemonStop()), and so does any other start.
+void stepAutostartRelaunch(long now_sec, long up_sec) {
+#ifndef _WIN32
+    if (g_autostart_gen == 0ULL) {
+        return;
+    }
+    pthread_mutex_lock(&g_child_mu);
+    const uint64_t gen = g_child_gen;
+    const uint64_t failed_gen = g_failed_gen;
+    const int64_t failed_ms = g_failed_ms;
+    pthread_mutex_unlock(&g_child_mu);
+    if (gen != g_autostart_gen) {
+        g_autostart_gen = 0ULL;  // started by hand since
+        return;
+    }
+    if (failed_gen != gen) {
+        return;
+    }
+    if (g_autostart_relaunches >= kAutostartRelaunches) {
+        appLog("autostart: failed again after %u more starts; use Start Apple CarPlay",
+               g_autostart_relaunches);
+        g_autostart_gen = 0ULL;
+        return;
+    }
+    if (monotonicMillis() - failed_ms < g_autostart_relaunch_ms[g_autostart_relaunches] ||
+        g_stop_pending || g_restart_after_stop || g_update_flow.blocksCarPlayStart()) {
+        return;
+    }
+    if (!pathExists(std::string(g_data_dir) + "/autostart") || readCurrentServiceState().pid != 0) {
+        g_autostart_gen = 0ULL;
+        return;
+    }
+    if (!bootGuardAllowsInDir(g_data_dir, now_sec)) {
+        appLog("autostart: not started again: blocked by the boot guard");
+        g_autostart_gen = 0ULL;
+        return;
+    }
+    ++g_autostart_relaunches;
+    appLog("autostart: CarPlay failed to start; starting it again (%u of %u)",
+           g_autostart_relaunches, kAutostartRelaunches);
+    launchAutostart(up_sec);
+#else
+    (void)now_sec;
+    (void)up_sec;
 #endif
 }
 
@@ -1897,6 +2008,7 @@ void touchPictureBack() {
 // ---- RHMI Action & State Handlers ----
 
 void beginDaemonStop(const char* reason_tag) {
+    g_autostart_gen = 0ULL;
 #ifndef _WIN32
     createStopFile(g_stop_file);
 #endif
@@ -2666,6 +2778,12 @@ bool onCallStatusLine(int line, const BmwBasicStringU16& value) {
     const bool active = cdsCallActive(text);
     const bool was = callActive();
     g_call_line[line] = active;
+    const int state = cdsIntField(text, "state", -1);
+    if (state != g_call_state[line]) {
+        // Only the number: whatever else the car sends about a call stays out of the log.
+        appLog("CDS communication.callStatus%d: state %d -> %d", line, g_call_state[line], state);
+        g_call_state[line] = state;
+    }
     g_hold.callChanged(callActive(), monoSeconds());
     if (was != callActive()) {
         sendControl(g_control_name, callActive() ? "call 1" : "call 0");
@@ -2761,6 +2879,40 @@ bool onDriveMode1(void*, const BmwBasicStringU16& v) {
     }
 }
 
+/// Issue #12: which value tells that the ignition is off? Only logged, nothing acts on it yet.
+/// Seen on an EntryNav2: keyPosition terminalStatus 10/13, vehicleConditionStatus 5/7/11,
+/// terminalStatus30b 13; engine.status 0 -> 1 -> 2 when the engine starts.
+void logIgnitionValue(int prop, const char* name, const BmwBasicStringU16& value) {
+    static const unsigned kMaxLines = 100U;
+    char text[sizeof(g_ignition_text[0])];
+    narrowU16(value, text, sizeof(text));
+    if (strcmp(text, g_ignition_text[prop]) == 0 || g_ignition_lines >= kMaxLines) {
+        return;
+    }
+    ++g_ignition_lines;
+    memcpy(g_ignition_text[prop], text, sizeof(text));
+    appLog("CDS %s = '%s'%s", name, text,
+           g_ignition_lines == kMaxLines ? " (further changes are not logged)" : "");
+}
+
+bool onKeyPosition(void*, const BmwBasicStringU16& v) {
+    try {
+        logIgnitionValue(0, "driving.keyPosition", v);
+    } catch (...) {
+        appLog("onKeyPosition: caught unexpected exception");
+    }
+    return true;
+}
+
+bool onEngineStatus(void*, const BmwBasicStringU16& v) {
+    try {
+        logIgnitionValue(1, "engine.status", v);
+    } catch (...) {
+        appLog("onEngineStatus: caught unexpected exception");
+    }
+    return true;
+}
+
 void subscribeRun(void*) {
     try {
         if (g_run_app == NULL) {
@@ -2775,6 +2927,8 @@ void subscribeRun(void*) {
         g_drive_mode_sub_at = monoSeconds();
         addCdsProperty(g_run_app, "driving.mode", &onDriveMode0);
         addCdsProperty(g_run_app, "driving.mode35up", &onDriveMode1);
+        addCdsProperty(g_run_app, "driving.keyPosition", &onKeyPosition);
+        addCdsProperty(g_run_app, "engine.status", &onEngineStatus);
     } catch (...) {
         appLog("subscribeRun: caught unexpected exception");
     }
@@ -2812,17 +2966,17 @@ void statusRun(void*) {
             }
         }
 
-        if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= kAutostartDelaySec &&
+        if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= g_autostart_delay_sec &&
             !g_update_flow.blocksCarPlayStart()) {
             g_autostart_done = true;
             if (pathExists(std::string(g_data_dir) + "/autostart")) {
                 const ServiceState d0 = readCurrentServiceState();
                 if (d0.pid == 0 && bootGuardAllowsInDir(g_data_dir, now_sec)) {
-                    g_autostart_at = up_sec;
-                    launchDaemonProcess();
+                    launchAutostart(up_sec);
                 }
             }
         }
+        stepAutostartRelaunch(now_sec, up_sec);
 
         const ServiceState d = readCurrentServiceState();
         pollCopyLogsHelper(up_sec);
@@ -3191,6 +3345,14 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
             }
             if (test_opts->launch_debounce_ms >= 0L) {
                 g_launch_debounce_ms = test_opts->launch_debounce_ms;
+            }
+            if (test_opts->autostart_delay_sec >= 0L) {
+                g_autostart_delay_sec = test_opts->autostart_delay_sec;
+            }
+            for (unsigned i = 0U; i < kAutostartRelaunches; ++i) {
+                if (test_opts->autostart_relaunch_ms[i] >= 0L) {
+                    g_autostart_relaunch_ms[i] = test_opts->autostart_relaunch_ms[i];
+                }
             }
         }
     } catch (...) {

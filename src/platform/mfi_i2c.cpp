@@ -290,6 +290,8 @@ I2cMfiAuthProvider::I2cMfiAuthProvider(Reactor& reactor,
       io_reg_(0U),
       io_tx_(),
       io_rx_len_(0U),
+      io_started_(false),
+      io_retries_(0U),
       io_deadline_ns_(0LL),
       auth_deadline_ns_(0LL),
       expected_cert_len_(0U),
@@ -511,9 +513,26 @@ void I2cMfiAuthProvider::enterPhase(Phase phase,
             io_tx_.insert(io_tx_.end(), tx, tx + tx_len);
         }
     }
-    const int64_t now_ns = reactor_.now();
+    io_started_ = false;
+    io_retries_ = 0U;
+}
+
+void I2cMfiAuthProvider::noteIoAttempt() {
+    if (io_started_) {
+        return;
+    }
     const int64_t budget_ms = (config_.io_retry_timeout_ms > 0) ? config_.io_retry_timeout_ms : 0;
-    io_deadline_ns_ = now_ns + budget_ms * kNsPerMs;
+    io_started_ = true;
+    io_deadline_ns_ = reactor_.now() + budget_ms * kNsPerMs;
+}
+
+bool I2cMfiAuthProvider::takeIoRetry() {
+    if (config_.io_retry_timeout_ms <= 0 ||
+        (io_retries_ >= kMinIoRetries && reactor_.now() >= io_deadline_ns_)) {
+        return false;
+    }
+    ++io_retries_;
+    return true;
 }
 
 void I2cMfiAuthProvider::onTimer(uint32_t timer_id) {
@@ -565,6 +584,7 @@ I2cStatus I2cMfiAuthProvider::runSingleIo(uint8_t addr,
 
 void I2cMfiAuthProvider::stepAsync() {
     while (op_kind_ != kOpNone) {
+        noteIoAttempt();
         if (reg_sub_ == kSubWrite) {
             const I2cStatus st = runSingleIo(active_addr_, &io_tx_[0], io_tx_.size(), NULL, 0U);
             if (st == kI2cOk) {
@@ -573,7 +593,7 @@ void I2cMfiAuthProvider::stepAsync() {
                 if (timer_id_ != Reactor::kNoTimer || op_kind_ == kOpNone) return;
                 continue;
             }
-            if ((st == kI2cNack || st == kI2cBusy) && reactor_.now() < io_deadline_ns_) {
+            if ((st == kI2cNack || st == kI2cBusy) && takeIoRetry()) {
                 scheduleTimer(config_.nack_retry_delay_ms);
                 return;
             }
@@ -599,7 +619,7 @@ void I2cMfiAuthProvider::stepAsync() {
                 enterPhase(kPhaseSignReadError, kSubSelect, mfi_reg::kErrorCode, NULL, 0U, 1U);
                 continue;
             }
-            if ((st == kI2cNack || st == kI2cBusy) && reactor_.now() < io_deadline_ns_) {
+            if ((st == kI2cNack || st == kI2cBusy) && takeIoRetry()) {
                 scheduleTimer(config_.nack_retry_delay_ms);
                 return;
             }
@@ -629,7 +649,7 @@ void I2cMfiAuthProvider::stepAsync() {
             enterPhase(kPhaseSignReadError, kSubSelect, mfi_reg::kErrorCode, NULL, 0U, 1U);
             continue;
         }
-        if ((st == kI2cNack || st == kI2cBusy) && reactor_.now() < io_deadline_ns_) {
+        if ((st == kI2cNack || st == kI2cBusy) && takeIoRetry()) {
             scheduleTimer(config_.nack_retry_delay_ms);
             return;
         }
@@ -656,7 +676,7 @@ void I2cMfiAuthProvider::handleIoFailure(const std::string& reason) {
 }
 
 bool I2cMfiAuthProvider::retryBogusProbeRead(uint8_t value) {
-    if ((value != 0x00U && value != 0xffU) || reactor_.now() >= io_deadline_ns_) {
+    if ((value != 0x00U && value != 0xffU) || !takeIoRetry()) {
         return false;
     }
     ++stats_.contention_retries;
@@ -672,7 +692,7 @@ bool I2cMfiAuthProvider::retryBogusProbeRead(uint8_t value) {
     ++op_retries_;
     op_last_errno_ = 0;
     op_last_reg_ = io_reg_;
-    reg_sub_ = kSubSelect;  // same phase, so io_deadline_ns_ keeps running
+    reg_sub_ = kSubSelect;  // same phase, so the retry budget keeps running
     scheduleTimer(config_.nack_retry_delay_ms);
     return true;
 }

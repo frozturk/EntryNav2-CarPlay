@@ -1035,6 +1035,58 @@ TEST_CASE(bogusProbeReadsAreRetriedWithinTheWindow) {
     CHECK(!probe_cb.ok);
 }
 
+TEST_CASE(probeSurvivesAReactorBlockedLongerThanTheRetryBudget) {
+    // Issue #12: connectivity start-up held the reactor for 2.3 s, so the first probe attempt ran
+    // after the 2000 ms budget. One NACK then ended carplayd at boot.
+    {
+        resetFakeClock();
+        plat::Reactor reactor(&fakeClockNs);
+        REQUIRE(reactor.init());
+        FakeMfiChipBackend chip;
+        chip.initial_nacks = 1;
+        chip.nack_errno = 121;
+        plat::MfiI2cConfig cfg;
+        cfg.enabled = true;
+        cfg.device_path = "/dev/fake-i2c-0";
+        cfg.address7 = 0x10U;
+        cfg.cache_certificate = false;
+        plat::I2cMfiAuthProvider provider(reactor, cfg, &chip);
+        RecordingProbeCallback probe_cb;
+        REQUIRE(provider.start(&probe_cb));
+        advanceFakeClockMs(2300);
+        reactor.runOnce(0);
+        CHECK(chip.transfer_calls >= 1);
+        CHECK_EQ(0, probe_cb.calls);
+        driveReactor(reactor, 60, 20);
+        CHECK_EQ(1, probe_cb.calls);
+        CHECK(probe_cb.ok);
+        CHECK_EQ(1ULL, provider.stats().contention_retries);
+    }
+    // The reactor stalls again before every retry: the minimum number of retries still happens,
+    // and a chip that never answers still fails after it.
+    for (int answers = 0; answers < 2; ++answers) {
+        resetFakeClock();
+        plat::Reactor reactor(&fakeClockNs);
+        REQUIRE(reactor.init());
+        FakeMfiChipBackend chip;
+        const int min_retries = static_cast<int>(plat::I2cMfiAuthProvider::kMinIoRetries);
+        chip.initial_nacks = answers == 1 ? min_retries : 1000;
+        plat::MfiI2cConfig cfg;
+        cfg.enabled = true;
+        cfg.device_path = "/dev/fake-i2c-0";
+        cfg.address7 = 0x10U;
+        cfg.cache_certificate = false;
+        plat::I2cMfiAuthProvider provider(reactor, cfg, &chip);
+        RecordingProbeCallback probe_cb;
+        REQUIRE(provider.start(&probe_cb));
+        driveReactor(reactor, 1 + min_retries, 2500);
+        CHECK_EQ(answers == 1 ? 0 : 1, probe_cb.calls);
+        driveReactor(reactor, 60, 20);
+        CHECK_EQ(1, probe_cb.calls);
+        CHECK_EQ(answers == 1, probe_cb.ok);
+    }
+}
+
 TEST_CASE(iap2AsyncMfiHandshakeAndCancel) {
     resetFakeClock();
     plat::Reactor reactor(&fakeClockNs);

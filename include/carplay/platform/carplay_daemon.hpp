@@ -126,6 +126,7 @@ struct CarPlayDaemonConfig {
     int64_t log_max_bytes;
     /// How often the longest reactor callback is considered for an INFO line (only if over 20 ms).
     int64_t stall_report_interval_ms;
+    int64_t request_ui_settle_ms;      // "requestUI" is ignored until the screen stream is open this long
 
     StorageOptions storage_options;
     EvoVideoConfig video_config;
@@ -194,6 +195,7 @@ struct CarPlayDaemonConfig {
           ram_log_path(contract::kServiceLog),
           log_max_bytes(512 * 1024),
           stall_report_interval_ms(60000),
+          request_ui_settle_ms(3000),
           storage_options(),
           video_config(),
           audio_config(),
@@ -251,6 +253,19 @@ public:
     bool isNightMode() const { return night_mode_; }
     bool isPictureShown() const { return picture_shown_; }
     float pictureOpacity() const { return picture_opacity_; }
+
+    /// Whether a "requestUI" from the phone is a driver leaving CarPlay. Dongles send one by
+    /// themselves right after the first picture (issue #12), so it counts only once the screen
+    /// stream has been open for `settle_ms`, or right after a touch or controller press went to
+    /// the phone. `stream_started_ms` 0 = no stream, `last_press_ms` 0 = never.
+    static bool requestUiCounts(int64_t now_ms,
+                                int64_t stream_started_ms,
+                                int64_t last_press_ms,
+                                int64_t settle_ms) {
+        return (last_press_ms > 0 && now_ms - last_press_ms <= kRequestUiPressMs) ||
+               (stream_started_ms > 0 && now_ms - stream_started_ms >= settle_ms);
+    }
+    static const int64_t kRequestUiPressMs = 1500;
 
     /// Evaluates one visibility/peek/ownership/state-file turn immediately on the Reactor thread.
     void stepVisibility();
@@ -451,6 +466,7 @@ private:
     bool peer_on_screen_;
     int64_t peer_check_ms_;
     int64_t stream_started_ms_;
+    std::string last_modes_text_;  ///< the last modesChanged logged in this session
     int64_t last_keyframe_req_ms_;
     bool ddp_down_;
     bool ddp_reacquiring_;

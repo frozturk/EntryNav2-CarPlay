@@ -120,7 +120,7 @@ struct MfiI2cConfig {
     uint8_t address7;                 // 0 = auto-probe 0x10 then 0x11; else explicit 7-bit address
     int64_t select_to_read_gap_ms;    // STOP -> read START gap (CP 2.0C requires >= ~500us-5ms; default 5ms)
     int64_t nack_retry_delay_ms;      // delay between NACK/EBUSY retries (default 20ms)
-    int64_t io_retry_timeout_ms;      // max retry budget per register transaction (default 2000ms)
+    int64_t io_retry_timeout_ms;      // retry budget per register transaction from its first attempt (default 2000ms)
     int64_t auth_initial_delay_ms;    // delay after writing 0x10=0x01 before first poll (default 10ms)
     int64_t auth_poll_interval_ms;    // polling interval on 0x10 (default 10ms)
     int64_t auth_timeout_ms;          // total timeout for signature computation (default 3000ms)
@@ -234,6 +234,8 @@ public:
     const I2cMfiStats& stats() const { return stats_; }
     const std::vector<uint8_t>& cachedCertificate() const { return cached_cert_; }
 
+    static const unsigned kMinIoRetries = 5U;
+
     /// Starts an explicit asynchronous probe (if idle). Returns true if started.
     bool beginProbe(ProbeCallback* probe_cb = NULL);
 
@@ -294,6 +296,12 @@ private:
     void startProbeCandidate(size_t index);
     void enterPhase(Phase phase, RegSub sub, uint8_t reg, const uint8_t* tx, size_t tx_len, size_t rx_len);
     void stepAsync();
+    /// Starts the retry budget at the first attempt on a register, not when the phase is entered:
+    /// a busy reactor can run the first timer later than the whole budget (issue #12).
+    void noteIoAttempt();
+    /// Whether a failed attempt may be repeated. At least kMinIoRetries are, however late the
+    /// reactor runs the timers.
+    bool takeIoRetry();
     /// A busy bus can answer a probe read with 0x00 or 0xff instead of a NACK. Schedules another
     /// select + read and returns true while the retry window of this register is open.
     bool retryBogusProbeRead(uint8_t value);
@@ -345,6 +353,8 @@ private:
     uint8_t io_reg_;
     std::vector<uint8_t> io_tx_;
     size_t io_rx_len_;
+    bool io_started_;
+    unsigned io_retries_;
     int64_t io_deadline_ns_;
     int64_t auth_deadline_ns_;
 

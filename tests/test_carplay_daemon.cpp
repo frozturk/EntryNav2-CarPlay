@@ -1185,6 +1185,42 @@ TEST_CASE(evoSplashIntegrityAndRender) {
     CHECK(!plat::EvoSplash::staysUp(true, true, 0U, 0U));
 }
 
+TEST_CASE(evoSplashRedrawsOnlyTheTitleAtAFixedPace) {
+    // A breathing frame drawn over an older one is the same picture as a whole new frame.
+    const uint32_t sizes[3][2] = {{800U, 480U}, {1280U, 480U}, {320U, 240U}};
+    for (size_t s = 0U; s < 3U; ++s) {
+        const uint32_t w = sizes[s][0];
+        const uint32_t h = sizes[s][1];
+        std::vector<uint32_t> cached(w * h, 0x12345678U);
+        std::vector<uint32_t> whole(w * h, 0U);
+        plat::EvoSplash::renderFrame(&cached[0], w, h, 256U, 256U);
+        const uint32_t levels[4] = {106U, 200U, 0U, 256U};
+        for (size_t i = 0U; i < 4U; ++i) {
+            plat::EvoSplash::repaintTitle(&cached[0], w, h, levels[i]);
+            plat::EvoSplash::renderFrame(&whole[0], w, h, levels[i], 256U);
+            CHECK(cached == whole);
+        }
+        const plat::EvoSplash::Area area = plat::EvoSplash::titleArea(w, h);
+        CHECK(area.w > 0U && area.h > 0U);
+        CHECK(area.x + area.w <= w && area.y + area.h <= h);
+        CHECK(s == 2U || area.w * area.h < w * h / 8U);
+    }
+
+    // The next frame keeps the clock's pace; frames missed while busy are left out.
+    CHECK_EQ(1040ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1000U)));
+    CHECK_EQ(1040ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1015U)));
+    CHECK_EQ(1540ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1500U)));
+    CHECK_EQ(1540ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(0U, 1500U)));
+
+    // Never a buffer the compositor still reads.
+    CHECK_EQ(0, plat::EvoSplash::freeBuffer(false, false, 0));
+    CHECK_EQ(1, plat::EvoSplash::freeBuffer(false, false, 1));
+    CHECK_EQ(1, plat::EvoSplash::freeBuffer(true, false, 0));
+    CHECK_EQ(0, plat::EvoSplash::freeBuffer(false, true, 1));
+    CHECK_EQ(-1, plat::EvoSplash::freeBuffer(true, true, 0));
+    CHECK_EQ(-1, plat::EvoSplash::freeBuffer(true, true, 1));
+}
+
 // =================================================================================================
 // 5. HMI Plugin Shared Library (libEntryCarPlay.so) ABI, Guards & Mock Framework Lifecycle
 // =================================================================================================
@@ -1200,7 +1236,7 @@ struct MockBmwEnv {
     unsigned state_kinds[8];
     plat::BmwActionDelegate state_handlers[8];
     size_t state_count;
-    plat::BmwCdsDelegate cds[8];
+    plat::BmwCdsDelegate cds[12];
     size_t cds_count;
     std::vector<unsigned> triggered_events;
     std::vector<unsigned> updated_text_models;
@@ -1341,7 +1377,7 @@ void mockUpdateImage(void*, unsigned, const plat::BmwImageIdStorage&) {}
 void mockUpdateBool(void*, unsigned, bool) {}
 void mockSetProperty(void*, unsigned, unsigned, const plat::BmwParcelStorage&) {}
 void mockCdsAdd(void*, plat::BmwBasicStringChar&, unsigned, const plat::BmwCdsDelegate& d) {
-    if (g_mock_bmw != NULL && g_mock_bmw->cds_count < 8U) {
+    if (g_mock_bmw != NULL && g_mock_bmw->cds_count < 12U) {
         g_mock_bmw->cds[g_mock_bmw->cds_count++] = d;
     }
 }
@@ -1379,6 +1415,21 @@ void initMockFrameworkApi(plat::BmwFrameworkApi& api, MockBmwEnv& env) {
     api.on_init = &mockOnInit;
     api.on_finalize = &mockOnFinalize;
     api.runnable_vtable = env.fake_runnable_vtbl;
+}
+
+void sendCds(const MockBmwEnv& env, size_t index, const char* text) {
+    std::vector<uint16_t> wide(text, text + strlen(text) + 1U);
+    plat::BmwBasicStringU16 value;
+    value.data = &wide[0];
+    env.cds[index].stub(env.cds[index].object, value);
+}
+
+size_t countText(const std::string& in, const std::string& what) {
+    size_t n = 0U;
+    for (size_t p = in.find(what); p != std::string::npos; p = in.find(what, p + what.size())) {
+        ++n;
+    }
+    return n;
 }
 
 typedef void (*SetApiFn)(const plat::BmwFrameworkApi*,
@@ -1504,7 +1555,28 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
 
     // Invoke posted subscribeRun runnable and statusRun runnable
     invokeRunnableObj(mock_env.posted_runnables[0]);
-    CHECK_EQ(static_cast<size_t>(8U), mock_env.cds_count);
+    CHECK_EQ(static_cast<size_t>(10U), mock_env.cds_count);
+
+    // Issue #12: a call's state and the ignition values go to app.log when they change, but
+    // nothing else the car sends about a call.
+    {
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":2,\"name\":\"Alice\"}}");
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":2,\"state\":2}}");
+        sendCds(mock_env, 4U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":10}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":10}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":13}}");
+        sendCds(mock_env, 9U, "{\"status\":2}");
+        const std::string log = readTextFile(dir + "/app.log");
+        CHECK_EQ(1U, countText(log, "callStatus0: state 0 -> 2"));
+        CHECK_EQ(2U, countText(log, "callStatus0: state"));
+        CHECK_EQ(1U, countText(log, "callStatus1: state"));
+        CHECK_EQ(0U, countText(log, "Alice"));
+        CHECK_EQ(1U, countText(log, "driving.keyPosition = '{\"keyPosition\":{\"terminalStatus\":10}}'"));
+        CHECK_EQ(2U, countText(log, "driving.keyPosition"));
+        CHECK_EQ(1U, countText(log, "engine.status = '{\"status\":2}'"));
+    }
     invokeRunnableObj(mock_env.posted_runnables[1]);
 
     // Invoke vtable slot 23 (onFinalize) and destroy
@@ -3133,6 +3205,121 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
 #endif
 }
 
+#if !defined(_WIN32) && defined(__linux__)
+/// Runs the plugin's status poll until service `script` has started `runs` times.
+static bool pollUntilRuns(void* status_run, const std::string& runs_file, size_t runs, int timeout_ms) {
+    const int64_t dl = plat::monotonicMillis() + timeout_ms;
+    while (plat::monotonicMillis() < dl) {
+        invokeRunnableObj(status_run);
+        if (countText(readTextFile(runs_file), "run") >= runs) {
+            return true;
+        }
+        sleepMs(10);
+    }
+    return false;
+}
+#endif
+
+TEST_CASE(failedAutostartIsStartedAgainTwice) {
+#if !defined(_WIN32) && defined(__linux__)
+    void* handle = dlopen(siblingBinaryPath("libEntryCarPlay.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+    SetApiFn set_api = NULL;
+    void* set_api_sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(set_api_sym != NULL);
+    memcpy(&set_api, &set_api_sym, sizeof(set_api));
+
+    enum Scenario {
+        kFailsAlways,     // started 3 times in all
+        kRefuses,         // exit 78: once
+        kEndsCleanly,     // exit 0: once
+        kUserStop,        // Stop before the first relaunch: once
+        kUserStart,       // started by hand meanwhile, which fails too: twice
+        kSettingOff,      // autostart unticked meanwhile: once
+        kGuardFull,       // the boot guard allows one start more: once
+        kScenarios
+    };
+    for (int s = 0; s < kScenarios; ++s) {
+        const std::string dir = makeTempDir("carplay-autostart");
+        const std::string state_file = dir + "/state";
+        const std::string stop_file = dir + "/STOP";
+        const std::string service_log = dir + "/service.log";
+        const std::string runs_file = dir + "/runs";
+        const std::string script = dir + "/service.sh";
+        const std::string text = "#!/bin/sh\necho run >> " + runs_file + "\nexit " +
+                                 (s == kRefuses ? "78" : s == kEndsCleanly ? "0" : "1") + "\n";
+        REQUIRE(plat::writeFileAtomic(script, reinterpret_cast<const uint8_t*>(text.data()),
+                                      text.size()));
+        REQUIRE(chmod(script.c_str(), 0755) == 0);
+        REQUIRE(plat::writeFileAtomic(dir + "/autostart", NULL, 0U));
+        if (s == kGuardFull) {
+            CHECK(plat::bootGuardAllowsInDir(dir.c_str(), static_cast<long>(time(NULL))));
+            CHECK(plat::bootGuardAllowsInDir(dir.c_str(), static_cast<long>(time(NULL))));
+        }
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        plat::EntryCarPlayTestOptions opts;
+        opts.stop_file = stop_file.c_str();
+        opts.service_bin = script.c_str();
+        opts.service_log = service_log.c_str();
+        opts.launch_debounce_ms = 0L;
+        opts.autostart_delay_sec = 0L;
+        opts.autostart_relaunch_ms[0] = 200L;
+        opts.autostart_relaunch_ms[1] = 400L;
+        char ctrl_name[64];
+        snprintf(ctrl_name, sizeof(ctrl_name), "cp-test-auto-%d-%d", static_cast<int>(getpid()), s);
+        set_api(&api, dir.c_str(), ctrl_name, state_file.c_str(), &opts);
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        REQUIRE(on_init_hook(app));
+        REQUIRE(mock_env.posted_runnables.size() == 2U);
+        void* status_run = mock_env.posted_runnables[1];
+
+        CHECK(pollUntilRuns(status_run, runs_file, 1U, 2000));
+        CHECK(waitForLogSubstring(dir + "/app.log", " ended (exit ", 2000));
+        const int64_t ended = plat::monotonicMillis();
+        size_t want = 1U;
+        if (s == kFailsAlways) {
+            CHECK(pollUntilRuns(status_run, runs_file, 2U, 3000));
+            CHECK(plat::monotonicMillis() - ended >= 150);
+            const int64_t second = plat::monotonicMillis();
+            CHECK(pollUntilRuns(status_run, runs_file, 3U, 3000));
+            CHECK(plat::monotonicMillis() - second >= 350);
+            want = 3U;
+        } else if (s == kUserStop) {
+            CHECK(mock_env.invokeAction(plat::rhmi::kActStop));
+        } else if (s == kUserStart) {
+            CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
+            want = 2U;
+        } else if (s == kSettingOff) {
+            plat::removeFile(dir + "/autostart");
+        }
+        CHECK(!pollUntilRuns(status_run, runs_file, want + 1U, 900));
+        CHECK_EQ(want, countText(readTextFile(runs_file), "run"));
+
+        void (*on_fin_hook)(void*) = NULL;
+        memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
+        on_fin_hook(app);
+        info->destroy(app);
+        set_api(NULL, NULL, NULL, NULL, NULL);
+        g_mock_bmw = NULL;
+        sleepMs(50);
+        removeTempDir(dir);
+    }
+    dlclose(handle);
+#endif
+}
+
 TEST_CASE(experimentalSettingsRestartCarPlay) {
 #if !defined(_WIN32) && defined(__linux__)
     const std::string dir = makeTempDir("carplay-settings-hmi");
@@ -3638,6 +3825,7 @@ TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
     cfg.enable_control = false;
     cfg.query_display_from_ilm = false;
     cfg.tick_interval_ms = 0;
+    cfg.request_ui_settle_ms = 60;
 
     plat::CarPlayDaemon daemon(cfg);
     REQUIRE(daemon.start());
@@ -3649,12 +3837,42 @@ TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
     // must leave focus_ == false so tapping the OEM icon returns cleanly to iDrive.
     CHECK(daemon.isFocusOwned());
     carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+
+    // Issue #12: a dongle sent one 42 ms after the first picture and CarPlay went away. Without a
+    // screen stream, or with one just opened, it is not the driver.
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    daemon.onScreenStreamActive(110, true);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    sleepMs(80);
+    // The stream closed and opened again: the time starts anew.
+    daemon.onScreenStreamActive(110, false);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    daemon.onScreenStreamActive(110, true);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    sleepMs(80);
     daemon.onHostUiRequested(*fake_sess);
     daemon.onCommand(*fake_sess, "requestUI", carplay::bplist::Value::makeDict());
     CHECK(!daemon.isFocusOwned());
 
     daemon.stop();
     removeTempDir(dir);
+}
+
+TEST_CASE(requestUiCountsAfterAPressOrOnASettledStream) {
+    CHECK_EQ(3000LL, static_cast<long long>(plat::CarPlayDaemonConfig().request_ui_settle_ms));
+    // (now, stream opened, last press, settle)
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100000, 0, 0, 3000));
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100042, 100000, 0, 3000));
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(102999, 100000, 0, 3000));
+    CHECK(plat::CarPlayDaemon::requestUiCounts(103000, 100000, 0, 3000));
+    // A tap on the BMW icon right after CarPlay came up.
+    CHECK(plat::CarPlayDaemon::requestUiCounts(101200, 100000, 101000, 3000));
+    // An old press does not vouch for it.
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100042, 100000, 98000, 3000));
 }
 
 #ifndef _WIN32
@@ -3794,6 +4012,60 @@ TEST_CASE(daemonLogsKeysOnlyInTheKeptLog) {
         const bool logged = readWholeFile(path).find("wheel TEL: dropped") != std::string::npos;
         CHECK_EQ(kept != 0, logged);
     }
+    removeTempDir(dir);
+}
+
+TEST_CASE(daemonLogsModesAndDisableBluetoothWithoutMacs) {
+    typedef carplay::bplist::Value Value;
+    const std::string dir = makeTempDir("daemon_cmd_log");
+    plat::CarPlayDaemon daemon(quietDaemonConfig(dir));
+    carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+    g_captured_logs.clear();
+    plat::setLogSink(&captureLog, NULL);
+
+    Value audio = Value::makeDict();
+    audio.set("resourceID", Value::makeInt(2));
+    audio.set("entity", Value::makeInt(1));
+    Value call = Value::makeDict();
+    call.set("appStateID", Value::makeInt(2));
+    call.set("state", Value::makeBool(true));
+    Value modes = Value::makeDict();
+    modes.set("resources", Value::makeArray(Value::Array(1U, audio)));
+    modes.set("appStates", Value::makeArray(Value::Array(1U, call)));
+    daemon.onCommand(*fake_sess, "modesChanged", modes);
+    daemon.onCommand(*fake_sess, "modesChanged", modes);  // the same again: not logged
+    daemon.onCommand(*fake_sess, "duckAudio", modes);
+
+    const char* macs[3] = {"AA:bb:0C:dd:EE:0f", "aa-bb-0c-dd-ee-0f", "AABB0CDDEE0F"};
+    for (int i = 0; i < 3; ++i) {
+        Value off = Value::makeDict();
+        off.set("deviceID", Value::makeString(macs[i]));
+        const uint8_t raw[6] = {0xaaU, 0xbbU, 0x0cU, 0xddU, 0xeeU, 0x0fU};
+        off.set("raw", Value::makeData(raw, sizeof(raw)));
+        off.set("note", Value::makeString("line\nbreak 0123456789abcdef"));
+        daemon.onCommand(*fake_sess, "disableBluetooth", off);
+    }
+    // Hostile sizes stay within one log line.
+    Value deep = Value::makeInt(1);
+    for (int i = 0; i < 40; ++i) {
+        deep = Value::makeArray(Value::Array(3U, i < 8 ? deep : Value(deep.asArray()[0])));
+    }
+    Value big = Value::makeDict();
+    big.set("deep", deep);
+    big.set("long", Value::makeString(std::string(5000U, 'x')));
+    daemon.onCommand(*fake_sess, "disableBluetooth", big);
+    plat::setLogSink(NULL, NULL);
+
+    REQUIRE(g_captured_logs.size() == 5U);
+    CHECK_EQ(std::string("modesChanged {resources=[{resourceID=2, entity=1}], "
+                         "appStates=[{appStateID=2, state=true}]}"),
+             g_captured_logs[0]);
+    for (size_t i = 1U; i < 4U; ++i) {
+        CHECK_EQ(std::string("disableBluetooth {deviceID=<mac>, raw=<6 bytes>, "
+                             "note=line?break 0123456789abcdef}"),
+                 g_captured_logs[i]);
+    }
+    CHECK(g_captured_logs[4].size() < plat::kLogMaxMessage);
     removeTempDir(dir);
 }
 

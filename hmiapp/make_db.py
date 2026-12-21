@@ -48,7 +48,7 @@ LANGS = (
     ("pl", "Polski"),
     ("pt", "Portugues"),
     ("ru", "Russian"),
-    ("tr", "Turkce"),
+    ("tr", "Türkçe"),
 )
 
 # English base strings used across all language files (ASCII-only for iDrive safety).
@@ -164,55 +164,55 @@ LANG_TEXTS = {
         67: "Navigation im Kombiinstrument",
     },
     "tr": {
-        2: "Apple CarPlay: Baglaniyor...",
-        3: "Apple CarPlay (BT ses icin yeniden baslat)",
-        4: "Apple CarPlay: USB Hatasi",
-        5: "Apple CarPlay: iPhone'a Guven",
-        10: "Apple CarPlay'i Baslat",
+        2: "Apple CarPlay: Bağlanıyor...",
+        3: "Apple CarPlay (BT ses için yeniden başlat)",
+        4: "Apple CarPlay: USB Hatası",
+        5: "Apple CarPlay: iPhone'a Güven",
+        10: "Apple CarPlay'i Başlat",
         11: "Apple CarPlay'i Durdur",
-        13: "iPhone'a baglaniyor...",
-        14: "Apple CarPlay'i Ac",
-        15: "Otomatik baslat",
-        16: "Yardim",
+        13: "iPhone'a bağlanılıyor...",
+        14: "Apple CarPlay'i Aç",
+        15: "Otomatik başlat",
+        16: "Yardım",
         17: "Kablosuz yerine USB kablo",
-        18: "CarPlay'i Baslat (BT ses icin yeniden baslat)",
-        19: "USB basarisiz - CarPlay'i yeniden baslat",
+        18: "CarPlay'i Başlat (BT ses için yeniden başlat)",
+        19: "USB başarısız - CarPlay'i yeniden başlat",
         20: "NAV / MAP: CarPlay navigasyon",
-        21: "MEDIA: CarPlay (2x MEDIA geri doner)",
-        22: "COM / direksiyon tusu: CarPlay telefon",
-        23: "MENU: iDrive  OPTION: bu menu",
-        24: "USB: iPhone veri kablosunu takin",
-        28: "iPhone'da Guven'e dokunun",
-        29: "Yardim - " + VERSION,
-        31: "Loglari sakla",
-        40: "Loglari USB bellege kopyala",
-        41: "Loglar kopyalaniyor...",
-        42: "Loglar USB bellege kopyalandi",
-        43: "USB bellek bulunamadi",
-        44: "Log yok: Loglari sakla secin",
-        45: "Kopyalama basarisiz",
-        46: "USB bellekten guncelle",
+        21: "MEDIA: CarPlay (2x MEDIA geri döner)",
+        22: "COM / direksiyon tuşu: CarPlay telefon",
+        23: "MENU: iDrive  OPTION: bu menü",
+        24: "USB: iPhone veri kablosunu takın",
+        28: "iPhone'da Güven'e dokunun",
+        29: "Yardım - " + VERSION,
+        31: "Logları sakla",
+        40: "Logları USB belleğe kopyala",
+        41: "Loglar kopyalanıyor...",
+        42: "Loglar USB belleğe kopyalandı",
+        43: "USB bellek bulunamadı",
+        44: "Log yok: Logları sakla seçin",
+        45: "Kopyalama başarısız",
+        46: "USB bellekten güncelle",
         47: "USB bellek okunuyor...",
-        48: "Guncellemeyi kur",
-        49: "Eski surumu kur",
-        50: "Bu surumu yeniden kur",
-        51: "Guncellemeyi tamamla",
-        52: "Zaten guncel",
-        53: "USB bellekte guncelleme yok",
-        54: "Guncelleme gecersiz",
-        55: "Guncelleme bu arac icin degil",
+        48: "Güncellemeyi kur",
+        49: "Eski sürümü kur",
+        50: "Bu sürümü yeniden kur",
+        51: "Güncellemeyi tamamla",
+        52: "Zaten güncel",
+        53: "USB bellekte güncelleme yok",
+        54: "Güncelleme geçersiz",
+        55: "Güncelleme bu araç için değil",
         56: "CarPlay durduruluyor...",
-        57: "Kuruluyor: kontagi acik tutun",
-        58: "Kuruldu: iDrive yeniden basliyor",
-        59: "Kuruldu: iDrive'i yeniden baslatin",
-        60: "Guncelleme basarisiz: degisiklik yok",
+        57: "Kuruluyor: kontağı açık tutun",
+        58: "Kuruldu: iDrive yeniden başlıyor",
+        59: "Kuruldu: iDrive'ı yeniden başlatın",
+        60: "Güncelleme başarısız: değişiklik yok",
         61: "Eksik kurulum: tekrar kurun",
-        62: "Mesgul: biraz sonra tekrar deneyin",
-        63: "Kurulum taninamadi",
+        62: "Meşgul: biraz sonra tekrar deneyin",
+        63: "Kurulum tanınamadı",
         64: "Arama veya geri viteste olmaz",
         65: "Kablosuz dongle",
-        66: "Arac hoparlorleri",
-        67: "Gosterge panelinde navigasyon",
+        66: "Araç hoparlörleri",
+        67: "Gösterge panelinde navigasyon",
     },
 }
 
@@ -575,7 +575,7 @@ def validate_consistency(xml_path, images):
             "FAIL: {} references textId(s) with no defined text: {}".format(xml_path, missing_texts)
         )
 
-    for lang_code, _ in LANGS:
+    for lang_code, lang_name in LANGS:
         merged = dict(TEXTS)
         merged.update(LANG_TEXTS.get(lang_code, {}))
         for tid in sorted(xml_text_ids):
@@ -584,12 +584,12 @@ def validate_consistency(xml_path, images):
                 raise SystemExit(
                     "FAIL: language {} has empty/missing text for XML textId {}".format(lang_code, tid)
                 )
-        for tid, val in merged.items():
-            try:
-                val.encode("ascii")
-            except UnicodeEncodeError:
+        for tid, val in [(100000, lang_name)] + sorted(merged.items()):
+            if not all(" " <= c <= "~" or "\u00c0" <= c <= "\u017f" for c in val) or "\u00d7" in val or "\u00f7" in val:
                 raise SystemExit(
-                    "FAIL: language {} textId {} must be ASCII-only: {!r}".format(lang_code, tid, val)
+                    "FAIL: language {} textId {} has unsupported iDrive font characters: {!r}".format(
+                        lang_code, tid, val
+                    )
                 )
 
     missing_images = sorted(iid for iid in xml_image_ids if iid not in images)

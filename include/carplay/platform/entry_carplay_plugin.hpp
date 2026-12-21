@@ -108,7 +108,7 @@ bool bootGuardAllowsInDir(const char* data_dir, long now_sec);
 bool bootGuardAllowsInDirWithBoot(const char* data_dir, long now_sec, const char* boot_id);
 
 /// Optional overrides passed via `entryCarPlaySetFrameworkApiForTest` in unit tests.
-/// Non-NULL pointers override defaults; stop timings <= 0 and `launch_debounce_ms < 0`
+/// Non-NULL pointers override defaults; stop timings <= 0 and negative launch delays
 /// keep production defaults.
 struct EntryCarPlayTestOptions {
     const char* stop_file;
@@ -124,6 +124,8 @@ struct EntryCarPlayTestOptions {
     long stop_kill_ms;
     long stop_giveup_ms;
     long launch_debounce_ms;
+    long autostart_delay_sec;      // < 0 keeps the production delay
+    long autostart_relaunch_ms[2];  // < 0 keeps the production delays
 
     EntryCarPlayTestOptions()
         : stop_file(NULL),
@@ -138,7 +140,11 @@ struct EntryCarPlayTestOptions {
           stop_term_ms(0L),
           stop_kill_ms(0L),
           stop_giveup_ms(0L),
-          launch_debounce_ms(-1L) {}
+          launch_debounce_ms(-1L),
+          autostart_delay_sec(-1L) {
+        autostart_relaunch_ms[0] = -1L;
+        autostart_relaunch_ms[1] = -1L;
+    }
 };
 
 }  // namespace platform

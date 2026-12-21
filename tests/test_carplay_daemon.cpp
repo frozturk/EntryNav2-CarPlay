@@ -1163,7 +1163,7 @@ struct MockBmwEnv {
     unsigned state_kinds[8];
     plat::BmwActionDelegate state_handlers[8];
     size_t state_count;
-    plat::BmwCdsDelegate cds[8];
+    plat::BmwCdsDelegate cds[12];
     size_t cds_count;
     std::vector<unsigned> triggered_events;
     std::vector<unsigned> updated_text_models;
@@ -1304,7 +1304,7 @@ void mockUpdateImage(void*, unsigned, const plat::BmwImageIdStorage&) {}
 void mockUpdateBool(void*, unsigned, bool) {}
 void mockSetProperty(void*, unsigned, unsigned, const plat::BmwParcelStorage&) {}
 void mockCdsAdd(void*, plat::BmwBasicStringChar&, unsigned, const plat::BmwCdsDelegate& d) {
-    if (g_mock_bmw != NULL && g_mock_bmw->cds_count < 8U) {
+    if (g_mock_bmw != NULL && g_mock_bmw->cds_count < 12U) {
         g_mock_bmw->cds[g_mock_bmw->cds_count++] = d;
     }
 }
@@ -1342,6 +1342,21 @@ void initMockFrameworkApi(plat::BmwFrameworkApi& api, MockBmwEnv& env) {
     api.on_init = &mockOnInit;
     api.on_finalize = &mockOnFinalize;
     api.runnable_vtable = env.fake_runnable_vtbl;
+}
+
+void sendCds(const MockBmwEnv& env, size_t index, const char* text) {
+    std::vector<uint16_t> wide(text, text + strlen(text) + 1U);
+    plat::BmwBasicStringU16 value;
+    value.data = &wide[0];
+    env.cds[index].stub(env.cds[index].object, value);
+}
+
+size_t countText(const std::string& in, const std::string& what) {
+    size_t n = 0U;
+    for (size_t p = in.find(what); p != std::string::npos; p = in.find(what, p + what.size())) {
+        ++n;
+    }
+    return n;
 }
 
 typedef void (*SetApiFn)(const plat::BmwFrameworkApi*,
@@ -1467,7 +1482,28 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
 
     // Invoke posted subscribeRun runnable and statusRun runnable
     invokeRunnableObj(mock_env.posted_runnables[0]);
-    CHECK_EQ(static_cast<size_t>(8U), mock_env.cds_count);
+    CHECK_EQ(static_cast<size_t>(10U), mock_env.cds_count);
+
+    // Issue #12: a call's state and the ignition values go to app.log when they change, but
+    // nothing else the car sends about a call.
+    {
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":2,\"name\":\"Alice\"}}");
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":2,\"state\":2}}");
+        sendCds(mock_env, 4U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":10}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":10}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":13}}");
+        sendCds(mock_env, 9U, "{\"status\":2}");
+        const std::string log = readTextFile(dir + "/app.log");
+        CHECK_EQ(1U, countText(log, "callStatus0: state 0 -> 2"));
+        CHECK_EQ(2U, countText(log, "callStatus0: state"));
+        CHECK_EQ(1U, countText(log, "callStatus1: state"));
+        CHECK_EQ(0U, countText(log, "Alice"));
+        CHECK_EQ(1U, countText(log, "driving.keyPosition = '{\"keyPosition\":{\"terminalStatus\":10}}'"));
+        CHECK_EQ(2U, countText(log, "driving.keyPosition"));
+        CHECK_EQ(1U, countText(log, "engine.status = '{\"status\":2}'"));
+    }
     invokeRunnableObj(mock_env.posted_runnables[1]);
 
     // Invoke vtable slot 23 (onFinalize) and destroy
@@ -3093,6 +3129,121 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
     g_mock_bmw = NULL;
     dlclose(handle);
     removeTempDir(dir);
+#endif
+}
+
+#if !defined(_WIN32) && defined(__linux__)
+/// Runs the plugin's status poll until service `script` has started `runs` times.
+static bool pollUntilRuns(void* status_run, const std::string& runs_file, size_t runs, int timeout_ms) {
+    const int64_t dl = plat::monotonicMillis() + timeout_ms;
+    while (plat::monotonicMillis() < dl) {
+        invokeRunnableObj(status_run);
+        if (countText(readTextFile(runs_file), "run") >= runs) {
+            return true;
+        }
+        sleepMs(10);
+    }
+    return false;
+}
+#endif
+
+TEST_CASE(failedAutostartIsStartedAgainTwice) {
+#if !defined(_WIN32) && defined(__linux__)
+    void* handle = dlopen(siblingBinaryPath("libEntryCarPlay.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+    SetApiFn set_api = NULL;
+    void* set_api_sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(set_api_sym != NULL);
+    memcpy(&set_api, &set_api_sym, sizeof(set_api));
+
+    enum Scenario {
+        kFailsAlways,     // started 3 times in all
+        kRefuses,         // exit 78: once
+        kEndsCleanly,     // exit 0: once
+        kUserStop,        // Stop before the first relaunch: once
+        kUserStart,       // started by hand meanwhile, which fails too: twice
+        kSettingOff,      // autostart unticked meanwhile: once
+        kGuardFull,       // the boot guard allows one start more: once
+        kScenarios
+    };
+    for (int s = 0; s < kScenarios; ++s) {
+        const std::string dir = makeTempDir("carplay-autostart");
+        const std::string state_file = dir + "/state";
+        const std::string stop_file = dir + "/STOP";
+        const std::string service_log = dir + "/service.log";
+        const std::string runs_file = dir + "/runs";
+        const std::string script = dir + "/service.sh";
+        const std::string text = "#!/bin/sh\necho run >> " + runs_file + "\nexit " +
+                                 (s == kRefuses ? "78" : s == kEndsCleanly ? "0" : "1") + "\n";
+        REQUIRE(plat::writeFileAtomic(script, reinterpret_cast<const uint8_t*>(text.data()),
+                                      text.size()));
+        REQUIRE(chmod(script.c_str(), 0755) == 0);
+        REQUIRE(plat::writeFileAtomic(dir + "/autostart", NULL, 0U));
+        if (s == kGuardFull) {
+            CHECK(plat::bootGuardAllowsInDir(dir.c_str(), static_cast<long>(time(NULL))));
+            CHECK(plat::bootGuardAllowsInDir(dir.c_str(), static_cast<long>(time(NULL))));
+        }
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        plat::EntryCarPlayTestOptions opts;
+        opts.stop_file = stop_file.c_str();
+        opts.service_bin = script.c_str();
+        opts.service_log = service_log.c_str();
+        opts.launch_debounce_ms = 0L;
+        opts.autostart_delay_sec = 0L;
+        opts.autostart_relaunch_ms[0] = 200L;
+        opts.autostart_relaunch_ms[1] = 400L;
+        char ctrl_name[64];
+        snprintf(ctrl_name, sizeof(ctrl_name), "cp-test-auto-%d-%d", static_cast<int>(getpid()), s);
+        set_api(&api, dir.c_str(), ctrl_name, state_file.c_str(), &opts);
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        REQUIRE(on_init_hook(app));
+        REQUIRE(mock_env.posted_runnables.size() == 2U);
+        void* status_run = mock_env.posted_runnables[1];
+
+        CHECK(pollUntilRuns(status_run, runs_file, 1U, 2000));
+        CHECK(waitForLogSubstring(dir + "/app.log", " ended (exit ", 2000));
+        const int64_t ended = plat::monotonicMillis();
+        size_t want = 1U;
+        if (s == kFailsAlways) {
+            CHECK(pollUntilRuns(status_run, runs_file, 2U, 3000));
+            CHECK(plat::monotonicMillis() - ended >= 150);
+            const int64_t second = plat::monotonicMillis();
+            CHECK(pollUntilRuns(status_run, runs_file, 3U, 3000));
+            CHECK(plat::monotonicMillis() - second >= 350);
+            want = 3U;
+        } else if (s == kUserStop) {
+            CHECK(mock_env.invokeAction(plat::rhmi::kActStop));
+        } else if (s == kUserStart) {
+            CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
+            want = 2U;
+        } else if (s == kSettingOff) {
+            plat::removeFile(dir + "/autostart");
+        }
+        CHECK(!pollUntilRuns(status_run, runs_file, want + 1U, 900));
+        CHECK_EQ(want, countText(readTextFile(runs_file), "run"));
+
+        void (*on_fin_hook)(void*) = NULL;
+        memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
+        on_fin_hook(app);
+        info->destroy(app);
+        set_api(NULL, NULL, NULL, NULL, NULL);
+        g_mock_bmw = NULL;
+        sleepMs(50);
+        removeTempDir(dir);
+    }
+    dlclose(handle);
 #endif
 }
 

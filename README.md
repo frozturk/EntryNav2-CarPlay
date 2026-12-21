@@ -124,8 +124,8 @@ The screen can stay black for about three minutes during the restart. This is no
 
 ### Update
 
-- **From `v0.4.0-beta.3` or newer:** use a USB stick. Settings are kept. See [the steps](docs/USB_UPDATE.md).
-- **From an older version:** note down your settings, [uninstall](#uninstall) the old version without restarting, then follow [First install](#first-install) with the new file. Uninstalling resets your CarPlay settings.
+- **From `v0.4.2-beta.6` or newer:** use a USB stick. Settings are kept. See [the steps](docs/USB_UPDATE.md).
+- **From `v0.4.0` through `v0.4.2-beta.5` (or older):** the update signing key changed in `v0.4.2-beta.6`, so this step requires a one-time SSH install. Note down your settings, [uninstall](#uninstall) the old version without restarting, then follow [First install](#first-install) with the new file. Future updates from `v0.4.2` onward can use a USB stick again.
 
 ### Uninstall
 

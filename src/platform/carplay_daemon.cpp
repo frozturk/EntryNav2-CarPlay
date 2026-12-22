@@ -1527,13 +1527,40 @@ void CarPlayDaemon::onHostUiRequested(session::Session& /*session*/) {
     stepVisibility();
 }
 
+bool callAnswered(const bplist::Value& modes) {
+    const bplist::Value* states = modes.find("appStates");
+    if (states == NULL || !states->isArray()) {
+        return false;
+    }
+    bool phone_call = false;
+    bool speech = false;
+    for (size_t i = 0; i < states->asArray().size(); ++i) {
+        const bplist::Value& state = states->asArray()[i];
+        const bplist::Value* id = state.find("appStateID");
+        const bplist::Value* entity = state.find("entity");
+        if (id == NULL || !id->isInt() || entity == NULL || !entity->isInt() || entity->asInt() != 1) {
+            continue;  // 1: the iPhone has it, 0: nobody
+        }
+        if (id->asInt() == 2) {
+            phone_call = true;
+        } else if (id->asInt() == 1) {
+            const bplist::Value* mode = state.find("speechMode");
+            speech = mode != NULL && mode->isInt() && mode->asInt() == 1;
+        }
+    }
+    return phone_call && speech;
+}
+
 void CarPlayDaemon::onCommand(session::Session& /*session*/,
                               const std::string& type,
                               const bplist::Value& params) {
     // Note: "requestUI" is handled exclusively by onHostUiRequested() above.
     // Issue #12: who owns the screen, the speakers and a call, and whether the phone asks us to
-    // drop its Bluetooth link. Only logged.
+    // drop its Bluetooth link. Logged; the call state also tells the wheel's telephone key what to do.
     if (type == "modesChanged") {
+        if (input_bridge_ != NULL) {
+            input_bridge_->setCallAnswered(callAnswered(params));
+        }
         const std::string text = commandText(params);
         if (text != last_modes_text_) {
             last_modes_text_ = text;

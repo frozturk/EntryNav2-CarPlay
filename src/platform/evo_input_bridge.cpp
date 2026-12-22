@@ -44,6 +44,7 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
       media_down_(false),
       tel_down_(false),
       mfl_tel_down_(false),
+      call_answered_(false),
       mfl_ptt_down_(false),
       mfl_ptt_down_ms_(0U),
       media_skip_enabled_(false),
@@ -173,6 +174,7 @@ void EvoInputBridge::setMediaSkipEnabled(bool enabled) {
 }
 
 void EvoInputBridge::onSessionEnded() {
+    call_answered_ = false;
     releaseHeldInputs(false);
 }
 
@@ -685,13 +687,15 @@ void EvoInputBridge::handleMflTelephone(bool pressed) {
             if (listener_ != NULL) {
                 listener_->onTelephoneKey();
             }
-            const hid::ReportSequence seq =
-                hid::telephonyPressReports(hid::TELEPHONY_HOOK_SWITCH);
+            // Hook Switch answers, but puts an answered call on hold (F20, 2026-12-22).
+            const bool hang_up = call_answered_;
+            const hid::ReportSequence seq = hid::telephonyPressReports(
+                hang_up ? hid::TELEPHONY_DROP : hid::TELEPHONY_HOOK_SWITCH);
             const bool sent = server_.sendHidReports(hid::kUidTelephony, seq);
             if (sent) {
                 telephony_reports_sent_ += seq.size();
             }
-            logKey("wheel TEL", sentOrNot(sent));
+            logKey(hang_up ? "wheel TEL (hang up)" : "wheel TEL", sentOrNot(sent));
         } else {
             logKey("wheel TEL", kDropCall);
         }

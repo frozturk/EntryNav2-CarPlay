@@ -3695,6 +3695,15 @@ TEST_CASE(keyLogEdgesOnlyAndTurnsAddedUp) {
         bridge.handleMflSkip(0, true);
         CHECK_EQ(std::string("panel SKIP next") + kNoPhone, log.take());
 
+        // An answered call: the same key hangs up.
+        bridge.setCallAnswered(true);
+        bridge.handleMflTelephone(true);
+        bridge.handleMflTelephone(false);
+        bridge.setCallAnswered(false);
+        bridge.handleMflTelephone(true);
+        bridge.handleMflTelephone(false);
+        CHECK_EQ(std::string("wheel TEL (hang up)") + kNoPhone + "wheel TEL" + kNoPhone, log.take());
+
         // Dropped by the knob itself: OPTION always, COM and TEL in a call.
         bridge.setPhoneToIdrive(true);
         const uint8_t com_dn[7] = {0U, 0U, 3U, 1U, 0U, 0x00U, plat::kCcsBtnCom};

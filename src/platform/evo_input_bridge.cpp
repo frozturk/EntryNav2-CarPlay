@@ -48,6 +48,7 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
       mfl_ptt_down_ms_(0U),
       media_skip_enabled_(false),
       mfl_skip_dir_(0),
+      mfl_skip_panel_(false),
       mfl_skip_down_ms_(0U),
       mfl_rotary_press_down_(false),
       mfl_rotary_press_down_ms_(0U),
@@ -359,7 +360,7 @@ void EvoInputBridge::drainQueue() {
                 handleMflPtt(it.pressed);
                 break;
             case QueuedItem::kMflSkip:
-                handleMflSkip(it.skip_dir);
+                handleMflSkip(it.skip_dir, it.skip_panel);
                 break;
             case QueuedItem::kMflRotarySteps:
                 handleMflRotarySteps(it.vol_steps, it.vol_dir);
@@ -424,10 +425,11 @@ bool EvoInputBridge::submitMflPtt(bool pressed) {
     return enqueue(it);
 }
 
-bool EvoInputBridge::submitMflSkip(int direction) {
+bool EvoInputBridge::submitMflSkip(int direction, bool panel) {
     QueuedItem it;
     it.type = QueuedItem::kMflSkip;
     it.skip_dir = direction;
+    it.skip_panel = panel;
     return enqueue(it);
 }
 
@@ -743,10 +745,12 @@ void EvoInputBridge::handleMflPtt(bool pressed) {
 const uint32_t EvoInputBridge::kSkipLongPressMs;
 const unsigned EvoInputBridge::kMaxMflRotarySteps;
 
-void EvoInputBridge::handleMflSkip(int direction) {
+void EvoInputBridge::handleMflSkip(int direction, bool panel) {
+    const char* back = panel ? "panel SKIP back" : "wheel SKIP back";
+    const char* next = panel ? "panel SKIP next" : "wheel SKIP next";
     if (!media_skip_enabled_ || config_.phone_to_idrive) {
         if (direction == 1 || direction == 2) {
-            logKey(direction == 1 ? "wheel SKIP back" : "wheel SKIP next",
+            logKey(direction == 1 ? back : next,
                    media_skip_enabled_ ? kDropCall : kDropNoSkip);
         }
         mfl_skip_dir_ = 0;
@@ -755,11 +759,12 @@ void EvoInputBridge::handleMflSkip(int direction) {
     if (direction == 1 || direction == 2) {
         if (mfl_skip_dir_ == 0) {
             mfl_skip_dir_ = direction;
+            mfl_skip_panel_ = panel;
             mfl_skip_down_ms_ = now_ms_();
         }
         return;
     }
-    if (direction == 0 && mfl_skip_dir_ != 0) {
+    if (direction == 0 && mfl_skip_dir_ != 0 && mfl_skip_panel_ == panel) {
         const int dir = mfl_skip_dir_;
         mfl_skip_dir_ = 0;
         const uint64_t held = now_ms_() - mfl_skip_down_ms_;
@@ -770,9 +775,9 @@ void EvoInputBridge::handleMflSkip(int direction) {
             if (sent) {
                 media_reports_sent_ += seq.size();
             }
-            logKey(dir == 1 ? "wheel SKIP back" : "wheel SKIP next", sentOrNot(sent));
+            logKey(dir == 1 ? back : next, sentOrNot(sent));
         } else {
-            logKey(dir == 1 ? "wheel SKIP back" : "wheel SKIP next", "dropped: long press");
+            logKey(dir == 1 ? back : next, "dropped: long press");
         }
     }
 }
@@ -853,8 +858,8 @@ void EvoInputBridge::mflPttThunk(bool pressed, void* user) {
     static_cast<EvoInputBridge*>(user)->submitMflPtt(pressed);
 }
 
-void EvoInputBridge::mflSkipThunk(int direction, void* user) {
-    static_cast<EvoInputBridge*>(user)->submitMflSkip(direction);
+void EvoInputBridge::mflSkipThunk(int direction, bool panel, void* user) {
+    static_cast<EvoInputBridge*>(user)->submitMflSkip(direction, panel);
 }
 
 void EvoInputBridge::mflRotaryStepsThunk(unsigned steps, uint8_t direction, void* user) {

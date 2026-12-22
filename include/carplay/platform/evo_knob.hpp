@@ -41,6 +41,7 @@ static const uint8_t kVolumeCsInstance = 0x0CU;
 static const uint8_t kVolumeMflInstance = 0x02U;
 static const uint16_t kVolumeCsFkt = 0xC01U;
 static const uint16_t kAudioButtonFkt = 0xC04U;
+static const uint16_t kPanelSearchFkt = 0xC07U;
 static const uint16_t kVolumeMflFkt = 0x401U;
 static const uint16_t kMflTelephoneFkt = 0x400U;
 static const uint16_t kMflSearchFkt = 0x511U;
@@ -62,6 +63,10 @@ int decodeTelephoneButton(const VmostMsgView& m);
 
 /// Decodes MFL 0x15.02 fkt 0x511 SearchSwitch1 (skip): 0=released, 1=previous, 2=next, -1=other.
 int decodeSearchSwitch(const VmostMsgView& m);
+
+/// Decodes the previous/next keys of the radio panel, 0x15.0C fkt 0xC07 (seen on an F20, 2026-12-22):
+/// 0=released, 1=previous, 2=next, -1=other.
+int decodePanelSearch(const VmostMsgView& m);
 
 /// Decodes MFL 0x15.02 fkt 0x512 PTTButton1 (voice/Siri): 1=pressed, 0=released, -1=other/no-info.
 int decodePttButton(const VmostMsgView& m);
@@ -150,7 +155,8 @@ public:
     typedef void (*EventCallback)(const CcsEvent& ev, void* user);
     typedef void (*Zbe3Callback)(const hid::Zbe3Event& hw, void* user);
     typedef void (*MflButtonCallback)(bool pressed, void* user);
-    typedef void (*MflSkipCallback)(int direction, void* user);
+    /// panel: the key of the radio panel, not of the steering wheel.
+    typedef void (*MflSkipCallback)(int direction, bool panel, void* user);
     typedef void (*MflRotaryStepsCallback)(unsigned steps, uint8_t direction, void* user);
     typedef void (*HardKeyCallback)(CcsKey key, bool pressed, const char* name, void* user);
     /// Synchronous callback invoked on the vMOST receive thread as soon as an app-keeping
@@ -270,6 +276,7 @@ private:
     bool ptt_down_;
     bool ptt_forwarded_;
     uint8_t mfl_skip_state_;
+    uint8_t panel_skip_state_;
     bool rotary_press_down_;
 
     bool sent_push_;

@@ -1266,7 +1266,7 @@ TEST_CASE(testEvoKnobWorkerThreadWithFakeVmost) {
     }
     {
         plat::LockGuard lock(fake.mutex);
-        CHECK_EQ(14U, fake.sent_gets.size());
+        CHECK_EQ(15U, fake.sent_gets.size());
         CHECK_EQ(6U, fake.registered.size());
         bool saw_ptt_get = false;
         bool saw_audio_btn_get = false;
@@ -3657,6 +3657,27 @@ TEST_CASE(keyLogEdgesOnlyAndTurnsAddedUp) {
         CHECK_EQ(std::string("wheel VOICE") + kNoPhone + "wheel TEL" + kNoPhone + "wheel SKIP next" +
                      kNoPhone,
                  log.take());
+
+        // The radio panel's previous/next keys (#47), with the values captured on the car.
+        const uint8_t panel_next[1] = {2U};
+        const uint8_t panel_back[1] = {1U};
+        const uint8_t panel_up[1] = {0U};
+        const uint8_t panel_unknown[1] = {3U};
+        const uint8_t* const presses[] = {panel_unknown, panel_next, panel_next, panel_up,
+                                          panel_up,      panel_back, panel_up};
+        for (size_t i = 0; i < sizeof(presses) / sizeof(presses[0]); ++i) {
+            knob.onMessage(msgView(plat::kVolumeFblock, plat::kVolumeCsInstance,
+                                   plat::kPanelSearchFkt, plat::kMostOpStatus, presses[i], 1U));
+        }
+        pumpMs(reactor, 20);
+        CHECK_EQ(std::string("panel SKIP next") + kNoPhone + "panel SKIP back" + kNoPhone,
+                 log.take());
+        // The wheel's release does not end a press on the panel.
+        bridge.handleMflSkip(2, true);
+        bridge.handleMflSkip(0);
+        CHECK_EQ(std::string(), log.take());
+        bridge.handleMflSkip(0, true);
+        CHECK_EQ(std::string("panel SKIP next") + kNoPhone, log.take());
 
         // Dropped by the knob itself: OPTION always, COM and TEL in a call.
         bridge.setPhoneToIdrive(true);

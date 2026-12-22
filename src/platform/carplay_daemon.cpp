@@ -1748,6 +1748,10 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
     }
 }
 
+void CarPlayDaemon::onTelephoneKey() {
+    writeAppKeyFile(contract::kTelKeyFile, "TEL");
+}
+
 void CarPlayDaemon::appKeyThunk(CcsKey /*key*/, bool keep_carplay, const char* name, void* user) {
     CarPlayDaemon* self = static_cast<CarPlayDaemon*>(user);
     if (self == NULL || self->config_.app_key_file.empty()) {

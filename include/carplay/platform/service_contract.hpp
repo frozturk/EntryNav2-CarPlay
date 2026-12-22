@@ -71,6 +71,8 @@ static const char* const kSettingsRestartFile = "/tmp/entry-carplayd-settings-re
 static const char* const kCarSourceFile = "/tmp/entry-carplayd-car-source";
 static const char* const kAppKeyFile = "/tmp/entry-carplayd-appkey";
 static const char* const kHardKeyFile = "/tmp/entry-carplayd-hardkey";
+// The wheel's telephone key went to the iPhone (iDrive gets it too).
+static const char* const kTelKeyFile = "/tmp/entry-carplayd-telkey";
 static const char* const kApRebuiltFile = "/tmp/entry-carplayd-ap-rebuilt";
 static const char* const kDayNightFile = "/tmp/entry-carplayd-daynight";
 static const char* const kWirelessLock = "/tmp/entry-carplayd-wireless.lock";

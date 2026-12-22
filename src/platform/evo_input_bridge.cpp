@@ -682,6 +682,9 @@ void EvoInputBridge::handleMflTelephone(bool pressed) {
     if (pressed && !mfl_tel_down_) {
         mfl_tel_down_ = true;
         if (!config_.phone_to_idrive) {
+            if (listener_ != NULL) {
+                listener_->onTelephoneKey();
+            }
             const hid::ReportSequence seq =
                 hid::telephonyPressReports(hid::TELEPHONY_HOOK_SWITCH);
             const bool sent = server_.sendHidReports(hid::kUidTelephony, seq);

@@ -55,6 +55,8 @@ public:
     virtual void onVolumeStep(unsigned /*steps*/, uint8_t /*direction*/) {}
     virtual void onVolumeLevel(const VolumeLevel& /*level*/) {}
     virtual void onAudioButton() {}
+    /// The wheel's telephone key was pressed and goes to the iPhone.
+    virtual void onTelephoneKey() {}
 };
 
 class EvoInputBridge : private TimerHandler {

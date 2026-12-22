@@ -859,6 +859,10 @@ struct ListenerRecord : public plat::EvoInputListener {
     virtual void onVolumeLevel(const plat::VolumeLevel& level) {
         vol_levels.push_back(level);
     }
+
+    unsigned tel_keys;
+    ListenerRecord() : tel_keys(0U) {}
+    virtual void onTelephoneKey() { ++tel_keys; }
 };
 
 }  // namespace
@@ -1611,6 +1615,7 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
     bridge.handleZbe3(com_ev);
     bridge.handleMflTelephone(true);
     CHECK_EQ(2ULL, bridge.telephonyReportsSent());  // unchanged!
+    CHECK_EQ(0U, ui_listener.tel_keys);
 
     // Hold MENU and Touch down, then setOwned(false) -> sends zero knob + touch up on wire
     hid::Zbe3Event menu_ev;
@@ -2626,6 +2631,17 @@ TEST_CASE(testBridgeEnqueueWhenReactorPostFailsConcurrentProducers) {
 
     ListenerRecord listener;
     plat::EvoInputBridge bridge(reactor, server, plat::EvoInputBridgeConfig(), &listener);
+
+    // The wheel's telephone key is told once per press, and only while CarPlay has the screen.
+    bridge.handleMflTelephone(true);
+    bridge.handleMflTelephone(false);
+    CHECK_EQ(0U, listener.tel_keys);
+    bridge.setOwned(true);
+    bridge.handleMflTelephone(true);
+    bridge.handleMflTelephone(true);
+    bridge.handleMflTelephone(false);
+    CHECK_EQ(1U, listener.tel_keys);
+    bridge.setOwned(false);
 
     // 1. Fill Reactor posted queue completely so both concurrent producers fail Reactor::post().
     for (size_t i = 0; i < plat::Reactor::kMaxPostedTasks; ++i) {

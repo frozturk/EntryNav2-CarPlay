@@ -1186,6 +1186,12 @@ public:
     virtual bool hardKeyAge(long* seconds) {
         return fileAgeSec(g_hard_key_file, seconds);
     }
+    virtual bool telKeyAge(long* seconds) {
+        return fileAgeSec(contract::kTelKeyFile, seconds);
+    }
+    virtual void removeTelKey() {
+        removeFile(contract::kTelKeyFile);
+    }
     virtual void pictureBack() {
         touchPictureBack();
     }

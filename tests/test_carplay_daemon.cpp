@@ -566,8 +566,11 @@ struct MockHoldIo : public plat::HoldIo {
     plat::ServiceState service;
     bool has_app_key;
     long app_key_age;
+    bool has_tel_key;
+    long tel_key_age;
 
-    MockHoldIo() : service(), has_app_key(false), app_key_age(0) {}
+    MockHoldIo()
+        : service(), has_app_key(false), app_key_age(0), has_tel_key(false), tel_key_age(0) {}
 
     virtual void triggerEvent(unsigned event) { events.push_back(event); }
     virtual void ownPopup(bool open) { popups.push_back(open); }
@@ -580,6 +583,12 @@ struct MockHoldIo : public plat::HoldIo {
         return true;
     }
     virtual void removeAppKey() { has_app_key = false; }
+    virtual bool telKeyAge(long* seconds) {
+        if (!has_tel_key) return false;
+        if (seconds) *seconds = tel_key_age;
+        return true;
+    }
+    virtual void removeTelKey() { has_tel_key = false; }
 
     void clearOutputs() {
         events.clear();
@@ -893,6 +902,132 @@ TEST_CASE(ringingShowsTheCarsPopupOnlyWhenRefused) {
     r.callScreen(plat::kIncomingCallScreen);
     CHECK_EQ(1U, r.popupsOpened());
     CHECK(r.hold.pictureOnTop(r.io.service));
+}
+
+// 2026-12-22, F20: TEL on the wheel answered the CarPlay call, and iDrive put "Phone not connected"
+// (666) over it for over a minute.
+TEST_CASE(phoneWarningAfterTheWheelKeyIsClosed) {
+    for (int late = 0; late < 2; ++late) {  // the key's note can come after iDrive's screen
+        CallRig r;
+        r.io.has_tel_key = late == 0;
+        r.callScreen(plat::kPhoneWarningScreen);
+        if (late != 0) {
+            CHECK(r.io.popups.empty());
+            r.io.has_tel_key = true;
+            r.poll(102L);
+        }
+        CHECK(!r.io.has_tel_key);  // one press, one attempt
+        REQUIRE(r.io.popups.size() == 1U);
+        CHECK(r.io.popups[0]);
+        CHECK(r.hold.pictureOnTop(r.io.service));
+        r.hold.screenChanged(50006);  // our own popup
+        r.poll(103L);
+        r.poll(104L);
+        CHECK_EQ(1U, r.holdsAsked());
+        REQUIRE(r.io.popups.size() == 2U);
+        CHECK(!r.io.popups[1]);
+        r.hold.carPlayFocus(true);
+        for (long t = 105L; t < 110L; ++t) {
+            r.poll(t);
+        }
+        CHECK_EQ(1U, r.holdsAsked());
+        CHECK_EQ(2U, r.io.popups.size());
+        CHECK_EQ(0U, r.count("popup 1"));
+        CHECK(r.hold.pictureOnTop(r.io.service));
+    }
+}
+
+TEST_CASE(phoneWarningIsClosedForEveryPress) {
+    CallRig r;
+    for (long at = 200L; at <= 700L; at += 100L) {
+        r.io.clearOutputs();
+        r.io.has_tel_key = true;
+        r.poll(at);
+        r.callScreen(plat::kPhoneWarningScreen);
+        r.poll(at + 1L);
+        r.poll(at + 2L);
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK_EQ(1U, r.holdsAsked());
+        r.hold.carPlayFocus(true);
+        r.poll(at + 3L);
+        CHECK(r.hold.pictureOnTop(r.io.service));
+    }
+}
+
+TEST_CASE(phoneWarningStaysWhenIdriveRefuses) {
+    CallRig r;
+    for (int press = 1; press <= 4; ++press) {  // every press gets its one attempt
+        const long at = 100L * press + 2L;
+        r.io.clearOutputs();
+        r.io.has_tel_key = true;
+        r.callScreen(plat::kPhoneWarningScreen);
+        for (long t = at; t < at + 20L; ++t) {
+            r.poll(t);
+            const bool own = !r.io.popups.empty() && r.io.popups.back();
+            r.hold.screenChanged(own ? 50006 : plat::kPhoneWarningScreen);
+        }
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK_EQ(1U, r.holdsAsked());
+        CHECK_EQ(1U, r.count("popup 1"));
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+        r.hold.carPlayFocus(true);  // the driver closes it
+        r.poll(at + 20L);
+        CHECK_EQ(1U, r.count("popup 0"));
+        CHECK(r.hold.pictureOnTop(r.io.service));
+    }
+}
+
+TEST_CASE(otherIdrivePopupsAreLeftAlone) {
+    for (int c = 0; c < 7; ++c) {
+        CallRig r;
+        int screen = plat::kPhoneWarningScreen;
+        r.io.has_tel_key = c != 0;  // 0: the warning without the key
+        r.io.tel_key_age = c == 1 ? 3L : 0L;
+        if (c == 2) {
+            screen = 679;  // Check Control
+        } else if (c == 3) {
+            screen = plat::kDriveModeScreen;
+        } else if (c == 4) {
+            screen = 1796;
+        } else if (c == 5) {
+            r.hold.gearChanged(plat::kReverseGear, 102L);
+        } else if (c == 6) {
+            r.hold.pdcChanged(plat::kParkAssistOn);
+        }
+        r.callScreen(screen);
+        for (long t = 102L; t < 110L; ++t) {
+            r.poll(t);
+        }
+        CHECK(r.io.popups.empty());
+        CHECK_EQ(0U, r.holdsAsked());
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+    }
+    // CarPlay is not on screen: the driver wants the car's phone.
+    CallRig r;
+    r.io.service = plat::ServiceState("connected", 3003, 0);
+    r.poll(102L);
+    r.io.clearOutputs();
+    r.io.has_tel_key = true;
+    r.callScreen(plat::kPhoneWarningScreen);
+    r.poll(103L);
+    CHECK(r.io.popups.empty());
+    CHECK_EQ(0U, r.holdsAsked());
+}
+
+TEST_CASE(phoneWarningGivesWayToReverse) {
+    CallRig r;
+    r.io.has_tel_key = true;
+    r.callScreen(plat::kPhoneWarningScreen);
+    REQUIRE(r.io.popups.size() == 1U);
+    r.hold.gearChanged(plat::kReverseGear, 102L);
+    r.poll(102L);
+    REQUIRE(r.io.popups.size() == 2U);
+    CHECK(!r.io.popups[1]);
+    for (long t = 103L; t < 110L; ++t) {
+        r.poll(t);
+    }
+    CHECK_EQ(0U, r.holdsAsked());
+    CHECK_EQ(2U, r.io.popups.size());
 }
 
 TEST_CASE(activeCallTakesTheControllerBack) {

@@ -360,6 +360,7 @@ public:
 
     // ---- EvoInputListener (Reactor thread) ----
     virtual void onUiKey(CcsKey key, bool pressed, const char* name);
+    virtual void onTelephoneKey();
     virtual void onVolumeStep(unsigned steps, uint8_t direction);
     virtual void onVolumeLevel(const VolumeLevel& level);
     virtual void onAudioButton();

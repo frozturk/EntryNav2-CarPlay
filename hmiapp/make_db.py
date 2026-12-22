@@ -107,7 +107,7 @@ TEXTS = {
     64: "Not during a call or in reverse",
     65: "Wireless dongle",
     66: "Car speakers",
-    67: "Navigation in instrument cluster",
+    67: "Cluster navigation (experimental)",
 }
 
 # Per-language overrides for iDrive OSD menus (falls back to English TEXTS for any omitted ID).
@@ -161,7 +161,7 @@ LANG_TEXTS = {
         64: "Nicht bei Anruf / Rueckwaertsfahrt",
         65: "WLAN-Dongle",
         66: "Autolautsprecher",
-        67: "Navigation im Kombiinstrument",
+        67: "Kombi-Navigation (experimentell)",
     },
     "tr": {
         2: "Apple CarPlay: Bağlanıyor...",
@@ -212,7 +212,7 @@ LANG_TEXTS = {
         64: "Arama veya geri viteste olmaz",
         65: "Kablosuz dongle",
         66: "Araç hoparlörleri",
-        67: "Gösterge panelinde navigasyon",
+        67: "Kadranda navigasyon (deneysel)",
     },
 }
 

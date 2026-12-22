@@ -80,7 +80,7 @@ public:
     bool submitZbe3(const hid::Zbe3Event& hw);
     bool submitMflTelephone(bool pressed);
     bool submitMflPtt(bool pressed);
-    bool submitMflSkip(int direction);
+    bool submitMflSkip(int direction, bool panel = false);
     bool submitMflRotarySteps(unsigned steps, uint8_t direction);
     bool submitMflRotaryPress(bool pressed);
     bool submitHardKey(CcsKey key, bool pressed, const char* name);
@@ -93,7 +93,7 @@ public:
     void handleZbe3(const hid::Zbe3Event& hw);
     void handleMflTelephone(bool pressed);
     void handleMflPtt(bool pressed);
-    void handleMflSkip(int direction);
+    void handleMflSkip(int direction, bool panel = false);
     void handleMflRotarySteps(unsigned steps, uint8_t direction);
     void handleMflRotaryPress(bool pressed);
     void handleHardKey(CcsKey key, bool pressed, const char* name);
@@ -146,6 +146,7 @@ private:
         hid::Zbe3Event zbe3;
         bool pressed;
         int skip_dir;
+        bool skip_panel;
         CcsKey key;
         const char* name;
         unsigned vol_steps;
@@ -156,6 +157,7 @@ private:
             : type(kTouch),
               pressed(false),
               skip_dir(0),
+              skip_panel(false),
               key(kCcsKeyNone),
               name(NULL),
               vol_steps(0U),
@@ -168,7 +170,7 @@ private:
     static void zbe3Thunk(const hid::Zbe3Event& hw, void* user);
     static void mflTelThunk(bool pressed, void* user);
     static void mflPttThunk(bool pressed, void* user);
-    static void mflSkipThunk(int direction, void* user);
+    static void mflSkipThunk(int direction, bool panel, void* user);
     static void mflRotaryStepsThunk(unsigned steps, uint8_t direction, void* user);
     static void mflRotaryPressThunk(bool pressed, void* user);
     static void hardKeyThunk(CcsKey key, bool pressed, const char* name, void* user);
@@ -211,6 +213,7 @@ private:
     uint64_t mfl_ptt_down_ms_;
     bool media_skip_enabled_;
     int mfl_skip_dir_;
+    bool mfl_skip_panel_;  // the key held down is the radio panel's
     uint64_t mfl_skip_down_ms_;
     bool mfl_rotary_press_down_;
     uint64_t mfl_rotary_press_down_ms_;

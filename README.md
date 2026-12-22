@@ -31,7 +31,7 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 - **Phone calls:** while the phone rings, BMW's own call window opens, so you can answer or decline with the iDrive controller.
 - **Native controls:** the iDrive controller on F- and G-series, hard keys, touchscreen, and a short press on the steering wheel voice button for Siri. A long press still opens the car's own voice control.
 - **Fits into iDrive:** opens from **Media → Apple CarPlay**, steps aside for the reversing camera and parking sensors, and can be installed next to Android Auto.
-- **Cluster arrows:** turn arrows from Apple Maps in the instrument cluster on F-series cars with the 6WA display. Waze does not send the data this needs. Still being tested on the road. *Navigation in instrument cluster* in the CarPlay menu turns them off and on.
+- **Cluster arrows:** turn arrows from Apple Maps in the instrument cluster on F-series cars with the 6WA display. Waze does not send the data this needs. Still being tested on the road. *Cluster navigation (experimental)* in the CarPlay menu turns them off and on.
 - **Updates from a USB stick:** from `v0.4.0` on, later versions install without a laptop.
 - **Logs on a USB stick:** copy logs from the iDrive menu, no laptop needed.
 - **Reversible:** the installer backs up every file it changes, and `uninstall.sh` puts them back.

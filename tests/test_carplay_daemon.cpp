@@ -3785,6 +3785,13 @@ TEST_CASE(pdcMapKeyDriveModePopupAndAaCoexistence) {
     CHECK(plat::driveModePopupExpected(-1, -1));
     CHECK(plat::driveModePopupExpected(0, -1));
 
+    // Engine switched off: the car goes back to its default mode by itself, in P and without a popup.
+    CHECK(plat::driveModeResetByCar(3, 3, 50004));
+    CHECK(plat::driveModeResetByCar(0, 0, 50004));
+    CHECK(!plat::driveModeResetByCar(3, 3, plat::kDriveModeScreen));  // the driver, popup open
+    CHECK(!plat::driveModeResetByCar(3, 7, 50004));                   // not the default mode
+    CHECK(!plat::driveModeResetByCar(7, 3, 50004));                   // while driving
+
     // 2. HoldMachine empty-screen-after-reverse fix (AA rc.8): out of reverse with PDC still on,
     //    when iDrive returns focus to blank state 13, PDC is dismissed so CarPlay returns.
     {

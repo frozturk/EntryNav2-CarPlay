@@ -431,6 +431,8 @@ private:
     bool guidance_seen_;              // the phone sent route guidance in this session
     unsigned guidance_asks_;          // subscriptions repeated in this session
     int64_t guidance_next_ask_ms_;
+    void stepGuidanceWatch(int64_t now_ms);
+    iap2::GuidanceWatchdog guidance_watch_;
     int64_t last_log_trim_ms_;
     int64_t last_stall_report_ms_;
 

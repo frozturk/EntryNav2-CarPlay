@@ -36,6 +36,14 @@ static const uint8_t kTypeRoundaboutExit19 = 46U;
 static const uint32_t kAtStartMeters = 30U;
 static const size_t kMaxManeuvers = 128U;
 
+// The phone rounds the distance to the destination: to 100 m below 10 km, to 1 km from there on.
+static const uint32_t kCoarseTotalMeters = 10000U;
+static const uint32_t kCoarseMinStepMeters = 5000U;
+
+static const int64_t kSilenceAskMs = 15000;
+static const int64_t kSilenceHideMs = 45000;
+static const int64_t kSilenceLaterAskMs = 120000;
+
 void formatMeters(uint32_t meters, bool imperial, std::string& text, std::string& unit) {
     char buf[32];
     if (imperial && meters < 161U) {
@@ -197,6 +205,11 @@ RouteGuidanceTracker::RouteGuidanceTracker()
       has_distance_raw_(false),
       distance_units_(0U),
       has_distance_units_(false),
+      total_m_(0U),
+      has_total_(false),
+      step_base_m_(0U),
+      has_step_base_(false),
+      step_index_(0U),
       maneuvers_(),
       current_() {}
 
@@ -214,6 +227,11 @@ void RouteGuidanceTracker::reset() {
     has_distance_raw_ = false;
     distance_units_ = 0U;
     has_distance_units_ = false;
+    total_m_ = 0U;
+    has_total_ = false;
+    step_base_m_ = 0U;
+    has_step_base_ = false;
+    step_index_ = 0U;
     maneuvers_.clear();
     current_ = RouteGuidanceSnapshot();
 }
@@ -273,6 +291,13 @@ bool RouteGuidanceTracker::handleGuidanceUpdate(const ParameterList& params) {
     std::string road;
     if (params.readString(kRgCurrentRoad, road)) {
         current_road_ = road;
+    }
+    uint32_t total = 0U;
+    if (params.readU32(kRgDistanceRemaining, total)) {
+        total_m_ = total;
+        has_total_ = true;
+    } else if (!route_active_) {
+        has_total_ = false;  // it belongs to the route that ended
     }
     uint32_t dist_raw = 0U;
     if (params.readU32(kRgNextDistance, dist_raw)) {
@@ -344,12 +369,42 @@ const RouteGuidanceManeuver* RouteGuidanceTracker::findManeuver(uint16_t index) 
     return it != maneuvers_.end() ? &it->second : NULL;
 }
 
+void RouteGuidanceTracker::stepDistance(const RouteGuidanceManeuver& turn, std::string& text,
+                                        std::string& unit) {
+    if (has_total_ && (!has_step_base_ || step_index_ != turn.index || total_m_ > step_base_m_)) {
+        step_base_m_ = total_m_;
+        step_index_ = turn.index;
+        has_step_base_ = true;
+    }
+    const bool measured = turn.has_step_meters && has_total_;
+    if (measured && step_base_m_ >= kCoarseTotalMeters && turn.step_meters < kCoarseMinStepMeters) {
+        return;  // the way driven is not known well enough: no distance instead of a wrong one
+    }
+    const uint32_t driven = measured ? step_base_m_ - total_m_ : 0U;
+    if (driven > 0U) {
+        if (driven < turn.step_meters) {
+            formatMeters(turn.step_meters - driven,
+                         isImperial(turn.has_distance_units, turn.distance_units), text, unit);
+        }
+        return;
+    }
+    if (!turn.distance_text.empty()) {
+        text = turn.distance_text;
+        if (turn.has_distance_units) {
+            unit = iap2DistanceUnitText(turn.distance_units);
+        }
+    } else if (turn.has_step_meters) {
+        formatMeters(turn.step_meters, isImperial(has_distance_units_, distance_units_), text, unit);
+    }
+}
+
 void RouteGuidanceTracker::rebuildSnapshot() {
     RouteGuidanceSnapshot next;
     next.active = route_active_;
     next.route_state = route_state_;
     next.active_maneuver_index = active_index_;
     if (!route_active_) {
+        has_step_base_ = false;
         current_ = next;
         return;
     }
@@ -363,7 +418,7 @@ void RouteGuidanceTracker::rebuildSnapshot() {
     }
 
     // After a route starts the list is [start marker, first turn]: at the marker, show the turn. Its
-    // distance is the length of the step from the marker to it.
+    // distance is the length of the step from the marker to it, less the way driven since.
     bool from_step = false;
     if (active_m != NULL && active_m->iap2_maneuver_type == kTypeStartRoute && has_next_index_ &&
         (!has_distance_raw_ || distance_raw_ <= kAtStartMeters)) {
@@ -390,21 +445,16 @@ void RouteGuidanceTracker::rebuildSnapshot() {
         next.street = current_road_;
     }
 
-    const bool imperial = isImperial(has_distance_units_, distance_units_);
     if (!from_step && !distance_str_.empty()) {
         next.distance = distance_str_;
         if (has_distance_units_) {
             next.unit = iap2DistanceUnitText(distance_units_);
         }
     } else if (!from_step && has_distance_raw_) {
-        formatMeters(distance_raw_, imperial, next.distance, next.unit);
-    } else if (active_m != NULL && !active_m->distance_text.empty()) {
-        next.distance = active_m->distance_text;
-        if (active_m->has_distance_units) {
-            next.unit = iap2DistanceUnitText(active_m->distance_units);
-        }
-    } else if (active_m != NULL && active_m->has_step_meters) {
-        formatMeters(active_m->step_meters, imperial, next.distance, next.unit);
+        formatMeters(distance_raw_, isImperial(has_distance_units_, distance_units_), next.distance,
+                     next.unit);
+    } else if (active_m != NULL) {
+        stepDistance(*active_m, next.distance, next.unit);
     }
 
     current_ = next;
@@ -490,6 +540,45 @@ std::string RouteGuidanceTracker::describeFrame(const Frame& frame) {
         }
     }
     return out;
+}
+
+GuidanceWatchdog::GuidanceWatchdog() : last_ms_(-1), next_ask_ms_(-1), hidden_(false) {}
+
+void GuidanceWatchdog::reset() {
+    last_ms_ = -1;
+    next_ask_ms_ = -1;
+    hidden_ = false;
+}
+
+bool GuidanceWatchdog::onMessage(int64_t now_ms, bool guidance) {
+    last_ms_ = now_ms;
+    if (hidden_ && !guidance) {
+        return false;  // the link is back, but what it said about the route is still old
+    }
+    next_ask_ms_ = -1;
+    const bool redraw = hidden_;
+    hidden_ = false;
+    return redraw;
+}
+
+GuidanceWatchdog::Action GuidanceWatchdog::step(int64_t now_ms, bool active) {
+    if (!active || last_ms_ < 0) {
+        next_ask_ms_ = -1;
+        return kNothing;
+    }
+    if (!hidden_ && now_ms - last_ms_ >= kSilenceHideMs) {
+        hidden_ = true;
+        next_ask_ms_ = now_ms + kSilenceLaterAskMs;
+        return kHide;
+    }
+    if (next_ask_ms_ < 0) {
+        next_ask_ms_ = last_ms_ + kSilenceAskMs;
+    }
+    if (now_ms < next_ask_ms_) {
+        return kNothing;
+    }
+    next_ask_ms_ = now_ms + (hidden_ ? kSilenceLaterAskMs : kSilenceAskMs);
+    return kAskAgain;
 }
 
 }  // namespace iap2

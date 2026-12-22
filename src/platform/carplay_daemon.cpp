@@ -199,6 +199,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       guidance_seen_(false),
       guidance_asks_(0U),
       guidance_next_ask_ms_(-1),
+      guidance_watch_(),
       last_log_trim_ms_(0),
       last_stall_report_ms_(-1),
       control_(),
@@ -1172,9 +1173,11 @@ void CarPlayDaemon::stepGuidanceAsk(int64_t now_ms) {
         guidance_seen_ = false;
         guidance_asks_ = 0U;
         guidance_next_ask_ms_ = -1;
+        guidance_watch_.reset();
         return;
     }
     if (guidance_seen_) {
+        stepGuidanceWatch(now_ms);
         return;
     }
     if (guidance_next_ask_ms_ < 0) {
@@ -1189,6 +1192,25 @@ void CarPlayDaemon::stepGuidanceAsk(int64_t now_ms) {
     if (guidance_asks_ <= kAsksLogged) {
         CARPLAY_LOG_INFO("kombi", "no route guidance from the phone yet: subscription %s (%u)",
                          sent ? "repeated" : "not repeated, no iAP2 session", guidance_asks_);
+    }
+}
+
+/// Car log of 2026-12-21: with a wireless dongle every iAP2 message stopped in the middle of a route
+/// while the picture went on, and the cluster showed "30 m" for nine minutes.
+void CarPlayDaemon::stepGuidanceWatch(int64_t now_ms) {
+    const iap2::GuidanceWatchdog::Action action =
+        guidance_watch_.step(now_ms, route_guidance_.snapshot().active);
+    if (action == iap2::GuidanceWatchdog::kNothing) {
+        return;
+    }
+    const bool sent = connectivity_.resubscribeRouteGuidance();
+    const bool hide = action == iap2::GuidanceWatchdog::kHide;
+    CARPLAY_LOG_WARN("kombi", "the phone is silent during a route: %ssubscription %s",
+                     hide ? "old guidance taken off the cluster, " : "",
+                     sent ? "repeated" : "not repeated, no iAP2 session");
+    if (hide) {
+        // The tracker keeps its maneuvers: the phone sends each of them only once.
+        kombi_hud_.updateGuidance(iap2::RouteGuidanceSnapshot());
     }
 }
 
@@ -1650,6 +1672,7 @@ void CarPlayDaemon::onIapMessage(const uint8_t* data, size_t len) {
     if (config_.kombi_config.enabled && data != NULL && len > 0U) {
         if (route_guidance_.feedCsmBytes(data, len)) {
             guidance_seen_ = true;
+            guidance_watch_.onMessage(reactor_.now() / 1000000LL, true);
             const iap2::RouteGuidanceSnapshot& snap = route_guidance_.snapshot();
             CARPLAY_LOG_INFO("kombi",
                              "route guidance (airplay): active=%d dir=%d dist='%s' unit='%s' street='%s'",
@@ -1820,6 +1843,10 @@ void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
                           frame.message_id == iap2::msg::kRouteGuidanceManeuverUpdate ||
                           frame.message_id == iap2::msg::kStopRouteGuidanceUpdates;
     kombi_hud_.noteIap2Message(guidance);
+    const bool redraw = guidance_watch_.onMessage(reactor_.now() / 1000000LL, guidance);
+    if (redraw) {
+        CARPLAY_LOG_INFO("kombi", "route guidance is back after the phone was silent");
+    }
     if (guidance) {
         if (!guidance_seen_) {
             guidance_seen_ = true;
@@ -1828,7 +1855,7 @@ void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
         }
         const bool changed = route_guidance_.feedFrame(frame);
         logGuidanceFrame(frame, changed);
-        if (changed) {
+        if (changed || redraw) {
             const iap2::RouteGuidanceSnapshot& snap = route_guidance_.snapshot();
             CARPLAY_LOG_INFO("kombi",
                              "route guidance (iap2 0x%04x): active=%d dir=%d dist='%s' unit='%s' street='%s'",

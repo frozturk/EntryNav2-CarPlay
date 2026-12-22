@@ -42,6 +42,7 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 |---|---|
 | **MEDIA**, two quick presses | Goes back to CarPlay while it is connected in the background |
 | **MENU** or **OPTION** | Leaves CarPlay and shows iDrive. CarPlay stays connected |
+| Previous and next on the radio panel | Changes the song, with *Car speakers* on |
 | Steering wheel voice button, short press | Siri |
 | Steering wheel voice button, long press | The car's own voice control |
 

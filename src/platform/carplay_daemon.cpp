@@ -187,6 +187,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       mfi_auth_(NULL),
       server_(NULL),
       connectivity_(reactor_, rng_),
+      bt_music_(),
       knob_(),
       touch_(),
       input_bridge_(NULL),
@@ -831,6 +832,7 @@ void CarPlayDaemon::stop() {
 
     pill_.stop();
     splash_.stop();
+    bt_music_.stop();
 
     connectivity_.setListener(NULL);
     connectivity_.stop();
@@ -1568,6 +1570,9 @@ void CarPlayDaemon::onCommand(session::Session& /*session*/,
         }
     } else if (type == "disableBluetooth") {
         CARPLAY_LOG_INFO("airplay", "disableBluetooth %s", commandText(params).c_str());
+        if (config_.own_audio_source && config_.release_bt_music) {
+            bt_music_.release();
+        }
     }
 }
 
@@ -1584,6 +1589,7 @@ void CarPlayDaemon::onDebugLog(const std::string& message) {
 
 void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     connectivity_.onAirPlaySessionEnded();
+    bt_music_.giveBack();
     route_guidance_.reset();
     kombi_hud_.onSessionEnded();
     session_focus_initialized_ = false;

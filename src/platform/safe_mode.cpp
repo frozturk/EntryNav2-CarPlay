@@ -278,6 +278,12 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.call_gain_db = static_cast<uint32_t>(u);
+        } else if (key == "release_bt_music") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for release_bt_music";
+                return false;
+            }
+            out.release_bt_music = b;
         } else if (key == "echo_cancel") {
             if (!parseBoolValue(val, b)) {
                 error_out = path + ": invalid boolean for echo_cancel";
@@ -562,6 +568,7 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.ddp_handoff_config.lend_back = file_cfg.ddp_lend_back;
     daemon_cfg.audio_over_bluetooth = file_cfg.audio_over_bluetooth;
     daemon_cfg.vmost_audio_route = file_cfg.vmost_audio_route;
+    daemon_cfg.release_bt_music = file_cfg.release_bt_music;
     if (!file_cfg.audio_main_pcm.empty()) {
         daemon_cfg.audio_config.media_device = file_cfg.audio_main_pcm[0];
         daemon_cfg.audio_config.media_fallback_devices.assign(file_cfg.audio_main_pcm.begin() + 1,

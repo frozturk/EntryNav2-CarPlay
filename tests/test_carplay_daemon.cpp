@@ -4175,6 +4175,39 @@ TEST_CASE(callAnsweredOnlyAfterTheCallIsPickedUp) {
     CHECK(!plat::callAnswered(Value::makeInt(1)));
 }
 
+int g_bus_opened = 0;
+carplay::platform::dbus_bool_raw stubThreadsInit() { return 1U; }
+void stubErrInit(plat::DbusErrorRaw*) {}
+plat::DbusConnection* stubNoBus(int, plat::DbusErrorRaw*) {
+    ++g_bus_opened;
+    return NULL;
+}
+
+// Issue #47: the car's Bluetooth is touched only with "Car speakers" on and the setting left on.
+TEST_CASE(daemonReleasesBluetoothMusicOnlyWithCarSpeakers) {
+    plat::DbusApi api;
+    api.threads_init_default = &stubThreadsInit;
+    api.error_init = &stubErrInit;
+    api.error_free = &stubErrInit;
+    api.bus_get_private = &stubNoBus;
+    carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+    for (int i = 0; i < 4; ++i) {
+        const std::string dir = makeTempDir("daemon_bt_music");
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.own_audio_source = (i & 1) != 0;
+        cfg.release_bt_music = (i & 2) != 0;
+        g_bus_opened = 0;
+        {
+            plat::CarPlayDaemon daemon(cfg);
+            daemon.setBtMusicDbusForTest(&api);
+            daemon.onCommand(*fake_sess, "modesChanged", carplay::bplist::Value::makeDict());
+            daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
+        }  // joins the worker
+        CHECK_EQ(i == 3 ? 1 : 0, g_bus_opened);
+        removeTempDir(dir);
+    }
+}
+
 TEST_CASE(daemonLogsModesAndDisableBluetoothWithoutMacs) {
     typedef carplay::bplist::Value Value;
     const std::string dir = makeTempDir("daemon_cmd_log");

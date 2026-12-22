@@ -15,6 +15,7 @@
 
 #include "carplay/iap2_link.hpp"
 #include "carplay/platform/alps_spp.hpp"
+#include "carplay/platform/bt_music_release.hpp"
 #include "carplay/platform/bt_rfcomm.hpp"
 #include "carplay/platform/bt_transport.hpp"
 #include "carplay/platform/elf_symbols.hpp"
@@ -766,6 +767,7 @@ struct FakeDbusWorld {
     std::vector<std::vector<uint8_t> > sent_uuid_reqs;
     uint8_t stored_cfg[kAlpsMaxInstances];
     int data_req_count;
+    std::vector<FakeDbusMsg> sent_link_reqs;  // BtApplDevice(Dis)connectReq
 
     FakeDbusWorld()
         : filter_fn(NULL),
@@ -802,6 +804,7 @@ struct FakeDbusWorld {
         }
         sent_data_reqs.clear();
         sent_uuid_reqs.clear();
+        sent_link_reqs.clear();
         for (unsigned i = 0; i < kAlpsMaxInstances; ++i) {
             stored_cfg[i] = (i <= 1U) ? 1U : 0U;
         }
@@ -871,6 +874,11 @@ FakeDbusMsg* makeFakeSignal(const char* iface, const char* member, const char* s
 dbus_bool_raw fakeConnSend(DbusConnection*, DbusMessage* dm, uint32_t*) {
     FakeDbusMsg* m = asMsg(dm);
     FakeDbusWorld& w = FakeDbusWorld::instance();
+    if (m->iface == kAlpsDbusDmInterface && m->member.compare(0, 12, "BtApplDevice") == 0) {
+        LockGuard g(w.mu);
+        w.sent_link_reqs.push_back(*m);
+        return 1U;
+    }
     if (m->iface == kAlpsDbusSppInterface && m->member == "BtApplSppSetUuidReq") {
         if (m->args.size() >= 3U) {
             const uint8_t inst = m->args[0].u8;
@@ -1760,6 +1768,119 @@ TEST_CASE(dbusAlpsSppLinkWithFakeDbusTable) {
     CHECK(!link.isRunning());
 #endif
 }
+
+TEST_CASE(btMusicPolicyDropsOnlyMusicAndGivesItBack) {
+    typedef carplay::platform::BtMusicPolicy P;
+    const uint8_t phone[6] = {1U, 2U, 3U, 4U, 5U, 6U};
+    P p;
+    CHECK_EQ(P::kNone, p.next(0, false));
+    p.setWanted(true, 1000);
+    CHECK_EQ(P::kDisconnect, p.next(1000, false));
+    CHECK_EQ(P::kNone, p.next(1050, false));
+    CHECK(!p.onDisconnected(2U, 0U, 0U, phone, 1100));  // calls
+    CHECK(!p.onDisconnected(4U, 1U, 0U, phone, 1100));  // another instance
+    CHECK(!p.onDisconnected(4U, 0U, 3U, phone, 1100));  // failed
+    CHECK(p.onDisconnected(4U, 0U, 0U, phone, 1100));
+    // A session that comes right back: nothing is connected in between.
+    p.setWanted(false, 2000);
+    CHECK_EQ(P::kNone, p.next(4999, false));
+    p.setWanted(true, 4999);
+    CHECK_EQ(P::kNone, p.next(9000, false));
+    p.setWanted(false, 10000);
+    CHECK_EQ(P::kConnect, p.next(13000, false));
+    CHECK_BYTES_EQ(std::vector<uint8_t>(phone, phone + 6),
+                   std::vector<uint8_t>(p.address(), p.address() + 6));
+    CHECK_EQ(P::kNone, p.next(20000, true));
+
+    // The phone connects its music again during a session: dropped again, three times at most.
+    P q;
+    q.setWanted(true, 0);
+    CHECK_EQ(P::kDisconnect, q.next(0, false));
+    for (int i = 1; i <= 4; ++i) {
+        q.onConnected(2U, 0U, 0U);
+        CHECK_EQ(P::kNone, q.next(i * 1000, false));
+        q.onConnected(4U, 0U, 1U);  // an attempt that failed
+        CHECK_EQ(P::kNone, q.next(i * 1000, false));
+        q.onConnected(4U, 0U, 0U);
+        CHECK_EQ(i < 3 ? P::kDisconnect : P::kNone, q.next(i * 1000, false));
+    }
+    // The phone left on its own much later: not ours to give back.
+    CHECK(!q.onDisconnected(4U, 0U, 0U, phone, 60000));
+    q.setWanted(false, 61000);
+    CHECK_EQ(P::kNone, q.next(90000, true));
+
+    // Nothing was connected: nothing to give back.
+    P r;
+    r.setWanted(true, 0);
+    CHECK_EQ(P::kDisconnect, r.next(0, false));
+    r.setWanted(false, 100);
+    CHECK_EQ(P::kNone, r.next(200, true));
+}
+
+#ifndef _WIN32
+void pushMusicLink(bool up) {
+    FakeDbusMsg* s = makeFakeSignal(kAlpsDbusDmInterface,
+                                    up ? "BtApplDeviceConnectInd" : "BtApplDeviceDisconnectInd",
+                                    up ? "yayty" : "yayyty");
+    FakeDbusArg status; status.type = 'y';
+    FakeDbusArg addr; addr.type = 'a'; addr.bytes.assign(6U, 0x11U);
+    FakeDbusArg reason; reason.type = 'y'; reason.u8 = 1U;
+    FakeDbusArg function; function.type = 't'; function.u64 = 4ULL;
+    FakeDbusArg instance; instance.type = 'y';
+    s->args.push_back(status);
+    s->args.push_back(addr);
+    if (!up) {
+        s->args.push_back(reason);
+    }
+    s->args.push_back(function);
+    s->args.push_back(instance);
+    FakeDbusWorld::instance().pushSignal(s);
+}
+
+size_t waitLinkReqs(size_t n) {
+    for (int i = 0; i < 200; ++i) {
+        {
+            LockGuard g(FakeDbusWorld::instance().mu);
+            if (FakeDbusWorld::instance().sent_link_reqs.size() >= n) {
+                break;
+            }
+        }
+        ::usleep(10000);
+    }
+    LockGuard g(FakeDbusWorld::instance().mu);
+    return FakeDbusWorld::instance().sent_link_reqs.size();
+}
+
+TEST_CASE(btMusicReleaseAsksTheCarsBluetoothStack) {
+    FakeDbusWorld& w = FakeDbusWorld::instance();
+    w.reset();
+    const DbusApi api = buildFakeDbusApi();
+    {
+        carplay::platform::BtMusicRelease music(&api);
+        music.giveBack();  // no session yet: no thread, no request
+        music.stop();
+        music.release();
+        REQUIRE(waitLinkReqs(1U) == 1U);
+        pushMusicLink(false);
+        ::usleep(100000);
+        music.stop();  // leaving gives the link back at once
+        REQUIRE(waitLinkReqs(2U) == 2U);
+    }
+    LockGuard g(w.mu);
+    const FakeDbusMsg& off = w.sent_link_reqs[0];
+    CHECK_EQ(std::string("BtApplDeviceDisconnectReq"), off.member);
+    REQUIRE(off.args.size() == 2U);
+    CHECK_EQ(4U, static_cast<unsigned>(off.args[0].u64));
+    CHECK_EQ(0U, static_cast<unsigned>(off.args[1].u8));
+    const FakeDbusMsg& on = w.sent_link_reqs[1];
+    CHECK_EQ(std::string("BtApplDeviceConnectReq"), on.member);
+    REQUIRE(on.args.size() == 3U);
+    CHECK_BYTES_EQ(std::vector<uint8_t>(6U, 0x11U), on.args[0].bytes);
+    CHECK_EQ(4U, static_cast<unsigned>(on.args[1].u64));
+    CHECK_EQ(0U, static_cast<unsigned>(on.args[2].u8));
+    CHECK(w.closed);
+}
+#endif
 
 TEST_CASE(btTransportSelectionAndByteSink) {
     // 1. Both ALPS and RFCOMM capable -> ALPS preferred!

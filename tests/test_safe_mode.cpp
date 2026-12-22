@@ -554,6 +554,7 @@ TEST_CASE(parsesCallGain) {
     const std::string conf = plat::joinPath(dir, "carplay.conf");
     plat::DaemonFileConfig defaults;
     CHECK_EQ(15U, defaults.call_gain_db);
+    CHECK(defaults.release_bt_music);
     // The file alone changes no sound: main.cpp applies the gain in "Car speakers" mode only.
     plat::CarPlayDaemonConfig d;
     plat::applyDaemonFileConfig(defaults, d);
@@ -574,12 +575,14 @@ TEST_CASE(parsesCallGain) {
         }
     }
     CHECK(defaults.echo_cancel);
-    const std::string off = "echo_cancel=0\n";
+    const std::string off = "echo_cancel=0\nrelease_bt_music=0\n";
     REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(off.data()), off.size()));
     plat::DaemonFileConfig quiet;
     std::string why;
     CHECK(plat::loadDaemonConfigFile(conf, quiet, why));
     CHECK(!quiet.echo_cancel);
+    plat::applyDaemonFileConfig(quiet, d);
+    CHECK(!d.release_bt_music);
     removeTempDir(dir);
 }
 

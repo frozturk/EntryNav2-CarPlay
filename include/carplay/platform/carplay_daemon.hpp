@@ -26,6 +26,7 @@
 #include "carplay/pairing.hpp"
 #include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/audio_source_helper.hpp"
+#include "carplay/platform/bt_music_release.hpp"
 #include "carplay/platform/carplay_connectivity.hpp"
 #include "carplay/platform/ddp_handoff.hpp"
 #include "carplay/platform/evo_audio.hpp"
@@ -141,6 +142,9 @@ struct CarPlayDaemonConfig {
     /// Menu "Car speakers": be the audio source 24.70 ourselves (audio_source_helper.hpp) and play
     /// calls and Siri on the media route too. Needs audio_over_bluetooth = false.
     bool own_audio_source;
+    /// Issue #47 (conf `release_bt_music`, default 1): with own_audio_source, drop the car's
+    /// Bluetooth music link for the session when the iPhone asks for it (bt_music_release.hpp).
+    bool release_bt_music;
     std::string settings_restart_file;
     EvoMicConfig mic_config;
     EvoKnobConfig knob_config;
@@ -202,6 +206,7 @@ struct CarPlayDaemonConfig {
           audio_over_bluetooth(false),
           vmost_audio_route(true),
           own_audio_source(false),
+          release_bt_music(true),
           settings_restart_file(contract::kSettingsRestartFile),
           mic_config(),
           knob_config(),
@@ -317,6 +322,8 @@ public:
     /// Test hook: inject a non-owning vMOST route runner before start() (instead of the
     /// `carplayd --audio-route` helper subprocess).
     void setAudioRouteRunnerForTest(AudioRouteRunner* runner) { audio_route_runner_override_ = runner; }
+    /// Test hook: a fake D-Bus table for the car's Bluetooth stack.
+    void setBtMusicDbusForTest(const DbusApi* api) { bt_music_.setApiForTest(api); }
     /// alpha.9: the vMOST route manager (NULL unless audio_output=carplay + vmost_audio_route).
     AudioRouteManager* audioRoutes() { return audio_routes_; }
     bool hasStartupFailure() const { return startup_failure_; }
@@ -421,6 +428,7 @@ private:
     I2cMfiAuthProvider* mfi_auth_;
     SessionServer* server_;
     CarPlayConnectivity connectivity_;
+    BtMusicRelease bt_music_;
 
     EvoKnob knob_;
     EvoTouch touch_;

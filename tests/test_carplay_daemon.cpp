@@ -3731,6 +3731,31 @@ TEST_CASE(daemonBoundsTheRamLogOnlyWhenStderrIsThatFile) {
     removeTempDir(dir);
 }
 
+// The states are the ones the iPhone sent on 2026-12-22 for a call that rang, was answered and ended.
+TEST_CASE(callAnsweredOnlyAfterTheCallIsPickedUp) {
+    typedef carplay::bplist::Value Value;
+    const int cases[4][4] = {
+        // phone entity, speech entity, speechMode, answered
+        {0, 0, -1, 0}, {1, 0, -1, 0}, {1, 1, 1, 1}, {0, 1, 1, 0}};
+    for (size_t i = 0; i < 4U; ++i) {
+        Value call = Value::makeDict();
+        call.set("entity", Value::makeInt(cases[i][0]));
+        call.set("appStateID", Value::makeInt(2));
+        Value speech = Value::makeDict();
+        speech.set("entity", Value::makeInt(cases[i][1]));
+        speech.set("speechMode", Value::makeInt(cases[i][2]));
+        speech.set("appStateID", Value::makeInt(1));
+        Value::Array states;
+        states.push_back(call);
+        states.push_back(speech);
+        Value modes = Value::makeDict();
+        modes.set("appStates", Value::makeArray(states));
+        CHECK_EQ(cases[i][3] != 0, plat::callAnswered(modes));
+    }
+    CHECK(!plat::callAnswered(Value::makeDict()));
+    CHECK(!plat::callAnswered(Value::makeInt(1)));
+}
+
 TEST_CASE(daemonReportsLongestReactorCallbackAndWritesBreadcrumbs) {
     const std::string dir = makeTempDir("daemon_stall");
     plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);

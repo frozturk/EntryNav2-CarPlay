@@ -73,6 +73,8 @@ public:
     void setPictureStarted(bool started);
     void setPhoneToIdrive(bool phone_to_idrive);
     void setMediaSkipEnabled(bool enabled);
+    /// An answered CarPlay call: the wheel's telephone key hangs up instead of answering.
+    void setCallAnswered(bool answered) { call_answered_ = answered; }
     void onSessionEnded();
 
     // Thread-safe submission (worker threads -> Reactor::post()).
@@ -209,6 +211,7 @@ private:
     bool media_down_;
     bool tel_down_;
     bool mfl_tel_down_;
+    bool call_answered_;
     bool mfl_ptt_down_;
     uint64_t mfl_ptt_down_ms_;
     bool media_skip_enabled_;

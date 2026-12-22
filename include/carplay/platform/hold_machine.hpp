@@ -247,6 +247,17 @@ inline bool driveModePopupExpected(int setting, int forced) {
     return !(setting == 0 && forced == 0);
 }
 
+/// visibleContext of iDrive's driving mode popup.
+static const int kDriveModeScreen = 1695;
+
+/// When the engine is switched off the car itself goes back to its default mode, without a popup. Car
+/// logs of 2026-12-21/22 (F20): driving.mode 7 -> 3 in P, three times; 0 -> 3 with the gear unread (0).
+/// Only the driver's own change brings the popup on screen.
+inline bool driveModeResetByCar(int gear, int mode, int screen) {
+    const bool parked = gear == 3 || gear == 0;
+    return parked && (mode == 3 || mode == 0) && screen != kDriveModeScreen;
+}
+
 // ---- HoldMachine: keeps iDrive on blank state 13 while CarPlay is on screen ----
 static const int kReverseGear = 2;
 static const int kGearUnknown = -1000;

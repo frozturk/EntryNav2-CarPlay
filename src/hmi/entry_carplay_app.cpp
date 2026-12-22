@@ -221,6 +221,8 @@ char g_ignition_text[2][160] = {"", ""};
 unsigned g_ignition_lines = 0U;
 int g_last_drive_mode[2] = {-1000, -1000};
 long g_drive_mode_sub_at = -1;
+int g_reset_drive_mode = -1;  // a change taken for the car's own, until the popup proves otherwise
+long g_reset_drive_mode_at = 0;
 
 AppRunnable g_status_runnable;
 AppRunnable g_sub_runnable;
@@ -411,6 +413,8 @@ void resetSessionRuntimeState() {
     g_last_drive_mode[0] = -1000;
     g_last_drive_mode[1] = -1000;
     g_drive_mode_sub_at = -1;
+    g_reset_drive_mode = -1;
+    g_reset_drive_mode_at = 0;
     g_home_bar_clicked = 0;
 }
 
@@ -2750,6 +2754,15 @@ bool onPdcChanged(void*, const BmwBasicStringU16& value) {
     }
 }
 
+/// The driver changed the driving mode: CarPlay makes room for iDrive's popup.
+void announceDriveMode(int mode) {
+    g_reset_drive_mode = -1;
+    char msg[32];
+    snprintf(msg, sizeof(msg), "drivemode %d", mode);
+    sendControl(g_control_name, msg);
+    g_hold.driveModeChanged(monoSeconds());
+}
+
 bool onScreenChanged(void*, const BmwBasicStringU16& value) {
     try {
         char text[240];
@@ -2764,6 +2777,10 @@ bool onScreenChanged(void*, const BmwBasicStringU16& value) {
             }
             appLog("CDS hmi.graphicalContext = '%s'", text);
             g_hold.screenChanged(screen);
+            if (screen == kDriveModeScreen && g_reset_drive_mode >= 0 &&
+                monoSeconds() - g_reset_drive_mode_at <= 2) {
+                announceDriveMode(g_reset_drive_mode);
+            }
         }
         return true;
     } catch (...) {
@@ -2854,10 +2871,14 @@ bool onDriveModeProp(int prop, const BmwBasicStringU16& value) {
         appLog("drive mode change: iDrive driving mode popup is off; CarPlay stays on screen");
         return true;
     }
-    char msg[32];
-    snprintf(msg, sizeof(msg), "drivemode %d", v);
-    sendControl(g_control_name, msg);
-    g_hold.driveModeChanged(monoSeconds());
+    if (driveModeResetByCar(g_last_gear, v, g_last_screen)) {
+        appLog("drive mode %d -> %d in gear %d without a popup: the car's own reset, CarPlay stays "
+               "on screen", was, v, g_last_gear);
+        g_reset_drive_mode = v;
+        g_reset_drive_mode_at = monoSeconds();
+        return true;
+    }
+    announceDriveMode(v);
     return true;
 }
 

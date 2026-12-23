@@ -1026,6 +1026,12 @@ dbus_bool_raw fakeConnSend(DbusConnection*, DbusMessage* dm, uint32_t*) {
 
 DbusMessage* fakeSendWithReply(DbusConnection*, DbusMessage* q, int, DbusErrorRaw*) {
     FakeDbusMsg* req = asMsg(q);
+    if (req->iface == kAlpsDbusDmInterface && req->member.compare(0, 12, "BtApplDevice") == 0) {
+        FakeDbusWorld& w = FakeDbusWorld::instance();
+        LockGuard g(w.mu);
+        w.sent_link_reqs.push_back(*req);
+        w.flushed_link_reqs = w.sent_link_reqs.size();  // waiting for the reply flushes
+    }
     FakeDbusMsg* rsp = new FakeDbusMsg;
     rsp->msg_type = 2;
     if (req->member == "GetNameOwner") {

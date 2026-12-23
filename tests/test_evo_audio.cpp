@@ -2277,6 +2277,27 @@ public:
     plat::AudioRouteResult remove_result;
 };
 
+/// The car takes its time: a build is answered only after grant().
+class HeldRouteRunner : public MockRouteRunner {
+public:
+    HeldRouteRunner() : granted(false) {}
+    virtual plat::AudioRouteResult run(bool build, uint16_t route, std::string& detail) {
+        for (int i = 0; build && i < 2000 && !isGranted(); ++i) {
+            sleepMillis(5);
+        }
+        return MockRouteRunner::run(build, route, detail);
+    }
+    void grant() {
+        plat::LockGuard lock(mu);
+        granted = true;
+    }
+    bool isGranted() {
+        plat::LockGuard lock(mu);
+        return granted;
+    }
+    bool granted;
+};
+
 struct RouteCountCtx {
     MockRouteRunner* runner;
     bool build;
@@ -2355,6 +2376,50 @@ TEST_CASE(vmostMediaRouteBuiltBeforeOpenAndPrimaryRetriedWhileBusy) {
     sink.stop();
     CHECK(routes.shutdown(2000U));
     CHECK_EQ(2U, static_cast<unsigned>(runner.snapshot().size()));
+}
+
+TEST_CASE(vmostBusyDeviceLeftAloneUntilRouteGranted) {
+    // #51: Bluetooth music plays when CarPlay starts. The device is busy, then free for a moment
+    // while the car still switches: opening it then took BMW's media player down.
+    mockState().reset();
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().fail_open_err = -EBUSY;
+        mockState().fail_open_device = "entertainment";
+        mockState().fail_open_limit = 2;  // the first attempt (2 ch, then 1 ch); free afterwards
+    }
+    HeldRouteRunner runner;
+    plat::AudioRouteManager routes(&runner);
+    REQUIRE(routes.start());
+    plat::EvoAudioConfig cfg;
+    cfg.route_open_retry_ms = 20000U;
+    plat::EvoAudioSink sink(makeMockApi(), cfg);
+    sink.setRouteManager(&routes, plat::kAudioRouteMedia, 0U);
+    REQUIRE(sink.start());
+    const plat::AudioStreamId media_id(100, "media");
+    const audio::AudioFormat fmt = lpcmFormat(48000U, 2U);
+    const int16_t pcm[4] = {1, 2, 3, 4};
+    sink.onAudioStarted(media_id, fmt, 0U);
+    for (int i = 0; i < 150; ++i) {
+        sink.onAudioPcm(media_id, fmt, pcm, 4U, static_cast<uint16_t>(i), 0U);
+        sleepMillis(10);
+    }
+    CHECK(sink.stats().route_open_retries >= 2U);
+    CHECK_EQ(0U, static_cast<unsigned>(sink.stats().streams_opened));
+    CHECK_EQ(static_cast<int>(plat::kRouteBuilding),
+             static_cast<int>(routes.state(plat::kAudioRouteMedia)));
+
+    runner.grant();
+    WrittenCountCtx w = {"entertainment", 2U};
+    for (int i = 0; i < 400 && !hasWrittenSamples(&w); ++i) {
+        sink.onAudioPcm(media_id, fmt, pcm, 4U, static_cast<uint16_t>(200 + i), 0U);
+        sleepMillis(5);
+    }
+    CHECK(hasWrittenSamples(&w));
+    CHECK_EQ(1U, static_cast<unsigned>(sink.stats().streams_opened));
+    CHECK_EQ(0U, static_cast<unsigned>(sink.stats().open_failures));
+    sink.stop();
+    CHECK(routes.shutdown(2000U));
 }
 
 TEST_CASE(vmostRouteWaitExpiresOrRefusedThenFallbackChainRuns) {

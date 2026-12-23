@@ -1477,6 +1477,7 @@ struct EvoAudioSink::Impl {
         std::vector<void*> to_close_pcms;
         std::vector<int16_t> pop_buf;
         std::vector<int16_t> out_buf;
+        uint16_t contended_route = 0U;  // being built while someone else had the sound device
 
         for (;;) {
             StreamEntry* to_open = NULL;
@@ -1652,7 +1653,15 @@ struct EvoAudioSink::Impl {
                     route_state = routes->state(route);
                     route_wait = monotonicMillis() < open_deadline_ms &&
                                  route_state != kRouteRefused && route_state != kRouteFailed;
+                    if (contended_route == route && route_state != kRouteBuilding) {
+                        contended_route = 0U;
+                    }
                 }
+                // The car's Bluetooth player still had the sound device: leave it alone until the
+                // car has finished switching. It lets go of the device for a moment meanwhile; when
+                // we took it then, it and BMW's media server aborted and the head unit restarted
+                // seconds later (#51, all three logs of it).
+                const bool hands_off = route_wait && contended_route == route;
                 // Visit 10: primary device, then the role's fallback chain; 2ch then 1ch.
                 std::vector<std::string> candidates(1U, open_dev);
                 const std::vector<std::string>* extra =
@@ -1667,7 +1676,7 @@ struct EvoAudioSink::Impl {
                         }
                     }
                 }
-                for (size_t c = 0; c < candidates.size() && pcm == NULL; ++c) {
+                for (size_t c = 0; !hands_off && c < candidates.size() && pcm == NULL; ++c) {
                     const unsigned int tries = (open_ch == 2U) ? 2U : 1U;
                     for (unsigned int t = 0; t < tries && pcm == NULL; ++t) {
                         const unsigned int ch = (t == 0U) ? open_ch : 1U;
@@ -1726,9 +1735,13 @@ struct EvoAudioSink::Impl {
                     to_open->state = kNeedOpen;
                     to_open->route_retries += 1U;
                     const unsigned shift = to_open->route_retries < 3U ? to_open->route_retries - 1U : 2U;
-                    to_open->retry_at_ms = monotonicMillis() + static_cast<int64_t>(250U << shift);
+                    to_open->retry_at_ms =
+                        monotonicMillis() + (hands_off ? 100 : static_cast<int64_t>(250U << shift));
                     stats.route_open_retries += 1;
-                    if (to_open->route_retries == 1U) {
+                    if (route_state == kRouteBuilding) {
+                        contended_route = route;
+                    }
+                    if (to_open->route_retries == 1U && !hands_off) {
                         CARPLAY_LOG_WARN(kTag, "audio route: ALSA %s busy (%s); retrying for up to %u ms "
                                          "while vMOST route 0x%x is %s", open_dev.c_str(),
                                          api.snd_strerror(err),

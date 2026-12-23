@@ -77,6 +77,7 @@ const int kTypeUint64 = 't';
 const int kTypeArray = 'a';
 const int kNotYetHandled = 1;
 const int kTurnMs = 200;
+const int kReplyMs = 1000;
 const int64_t kLastDropWaitMs = 1000;  // stopping right after a request: wait for its report
 }  // namespace
 
@@ -208,7 +209,6 @@ bool BtMusicRelease::send(BtMusicPolicy::Action action) {
     if (m == NULL) {
         return false;
     }
-    api_.message_set_no_reply(m, 1U);
     DbusMessageIterRaw it;
     memset(&it, 0, sizeof(it));
     api_.message_iter_init_append(m, &it);
@@ -226,15 +226,27 @@ bool BtMusicRelease::send(BtMusicPolicy::Action action) {
     const uint64_t function = BtMusicPolicy::kMusic;
     const uint8_t instance = 0U;
     ok = ok && api_.message_iter_append_basic(&it, kTypeUint64, &function) != 0 &&
-         api_.message_iter_append_basic(&it, kTypeByte, &instance) != 0 &&
-         api_.connection_send(conn_, m, NULL) != 0;
-    api_.message_unref(m);
-    if (ok && api_.connection_flush != NULL) {
-        api_.connection_flush(conn_);
+         api_.message_iter_append_basic(&it, kTypeByte, &instance) != 0;
+    if (!ok) {
+        api_.message_unref(m);
+        CARPLAY_LOG_WARN("bt_music", "Bluetooth music request not sent");
+        return false;
     }
-    CARPLAY_LOG_INFO("bt_music", "asked the car to %s Bluetooth music%s",
-                     connect ? "connect" : "disconnect", ok ? "" : ": not sent");
-    return ok;
+    // With a reply, so that a refusal shows in the log. No reply at all may still have worked.
+    DbusErrorRaw err;
+    memset(&err, 0, sizeof(err));
+    api_.error_init(&err);
+    DbusMessage* reply = api_.connection_send_with_reply_and_block(conn_, m, kReplyMs, &err);
+    api_.message_unref(m);
+    CARPLAY_LOG_INFO("bt_music", "asked the car to %s Bluetooth music: %s%s%s",
+                     connect ? "connect" : "disconnect",
+                     reply != NULL ? "accepted" : (err.name != NULL ? err.name : "no reply"),
+                     err.message != NULL ? ": " : "", err.message != NULL ? err.message : "");
+    if (reply != NULL) {
+        api_.message_unref(reply);
+    }
+    api_.error_free(&err);
+    return true;
 }
 
 void BtMusicRelease::run() {

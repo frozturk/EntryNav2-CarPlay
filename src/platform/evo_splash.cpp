@@ -246,6 +246,18 @@ EvoSplash::Area EvoSplash::titleArea(uint32_t width, uint32_t height) {
     return area;
 }
 
+EvoSplash::Area EvoSplash::changedArea(uint32_t width,
+                                       uint32_t height,
+                                       bool full,
+                                       bool buffer_full,
+                                       bool shown_full) {
+    if (full && buffer_full && shown_full) {
+        return titleArea(width, height);
+    }
+    const Area whole = {0U, 0U, width, height};
+    return whole;
+}
+
 void EvoSplash::repaintTitle(uint32_t* pixels,
                              uint32_t width,
                              uint32_t height,
@@ -643,10 +655,8 @@ struct EvoSplash::Wayland {
         } else {
             EvoSplash::renderFrame(dst, w, h, title_level, alpha);
         }
-        Area changed = {0U, 0U, w, h};
-        if (full && full_shown) {
-            changed = EvoSplash::titleArea(w, h);
-        }
+        const Area changed =
+            EvoSplash::changedArea(w, h, full, full_picture[idx], full_shown);
         full_picture[idx] = full;
         full_shown = full;
         busy[idx] = true;

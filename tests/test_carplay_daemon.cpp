@@ -4927,12 +4927,40 @@ void mockProcUnitRegister(void* unit,
     }
 }
 
+// iDrive holds its dispatcher's lock while it calls the app: a callback that arrives while the app
+// is inside an (un)register call must come back without waiting for that call to end.
+struct CallbackDuringCall {
+    const plat::BmwActionDelegate* cb;
+    plat::BmwParcelStorage value;
+    volatile bool returned;
+};
+CallbackDuringCall* g_callback_during_call = NULL;
+
+void* runCallbackDuringCall(void* arg) {
+    CallbackDuringCall* c = static_cast<CallbackDuringCall*>(arg);
+    c->cb->stub(c->cb->object, c->value);
+    __sync_synchronize();
+    c->returned = true;
+    return NULL;
+}
+
 void mockProcUnitUnregister(void* unit,
                             void* target,
                             uintptr_t fn_ptr,
                             intptr_t adj,
                             unsigned group,
                             unsigned subtype) {
+    if (g_callback_during_call != NULL) {
+        CallbackDuringCall* const c = g_callback_during_call;
+        g_callback_during_call = NULL;
+        pthread_t t;
+        REQUIRE(pthread_create(&t, NULL, &runCallbackDuringCall, c) == 0);
+        pthread_detach(t);
+        for (int k = 0; k < 200 && !c->returned; ++k) {
+            usleep(10000);
+        }
+        CHECK(c->returned);
+    }
     if (g_mock_voice != NULL) {
         VoiceCallRecord rec;
         rec.attach = false;
@@ -5280,6 +5308,23 @@ TEST_CASE(hmiVoiceListenerCachesProcUnitFromOnInitAndRestoresOnAllExitPaths) {
     CHECK(!venv.calls[0].attach);
     CHECK(!venv.calls[1].attach);
 
+    // A callback on another thread while the app is inside iDrive's unregister call does not wait.
+    vis->stub(vis->object, p_false);
+    mockParcelCtorBool(&p_true, true);
+    vis->stub(vis->object, p_true);
+    writeDaemonState(state_file, "connected", 0);
+    invokeRunnableObj(status_run);
+    writeDaemonState(state_file, "connected", 1);
+    static CallbackDuringCall during;
+    during.cb = vis;
+    memset(&during.value, 0, sizeof(during.value));
+    mockParcelCtorBool(&during.value, true);
+    during.returned = false;
+    g_callback_during_call = &during;
+    invokeRunnableObj(status_run);
+    CHECK(g_callback_during_call == NULL);  // the detach did happen
+    CHECK(during.returned);
+
     // 9. appOnFinalize -> BOTH listeners given back, and late statusRun does NOT re-detach.
     venv.calls.clear();
     on_finalize_hook(app);
@@ -5318,6 +5363,23 @@ TEST_CASE(hmiVoiceListenerCachesProcUnitFromOnInitAndRestoresOnAllExitPaths) {
     REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
     CHECK(venv.calls[0].attach);
     CHECK(venv.calls[1].attach);
+
+    // iDrive makes the app again in the same process: looked up afresh, and it works again.
+    mock_env.posted_runnables.clear();
+    void* app3 = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app3 != NULL);
+    venv.get_proc_unit_calls = 0;
+    venv.on_hmi_thread = true;
+    REQUIRE(on_init_hook(app3));
+    venv.on_hmi_thread = false;
+    CHECK_EQ(1, venv.get_proc_unit_calls);
+    REQUIRE(mock_env.posted_runnables.size() >= 2U);
+    venv.calls.clear();
+    invokeRunnableObj(mock_env.posted_runnables[1]);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    info->destroy(app3);
+    CHECK_EQ(static_cast<size_t>(4U), venv.calls.size());
 
     set_api(NULL, NULL, NULL, NULL, NULL);
     g_mock_voice = NULL;

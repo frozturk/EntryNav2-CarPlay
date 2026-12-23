@@ -2484,23 +2484,32 @@ bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
 #ifndef _WIN32
 pthread_mutex_t g_voice_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
-class VoiceLock {
+/// Never waits. iDrive's (un)register calls take its dispatcher's lock while this one is held, and
+/// iDrive may hold that lock while it calls us: waiting here could freeze iDrive for good.
+class VoiceTryLock {
 public:
-    VoiceLock() {
+    VoiceTryLock() : held_(true) {
 #ifndef _WIN32
-        pthread_mutex_lock(&g_voice_mu);
+        held_ = pthread_mutex_trylock(&g_voice_mu) == 0;
 #endif
     }
-    ~VoiceLock() {
+    ~VoiceTryLock() {
 #ifndef _WIN32
-        pthread_mutex_unlock(&g_voice_mu);
+        if (held_) {
+            pthread_mutex_unlock(&g_voice_mu);
+        }
 #endif
     }
+    bool held() const { return held_; }
 
 private:
-    VoiceLock(const VoiceLock&);
-    VoiceLock& operator=(const VoiceLock&);
+    VoiceTryLock(const VoiceTryLock&);
+    VoiceTryLock& operator=(const VoiceTryLock&);
+    bool held_;
 };
+
+/// Set without the lock: from then on the listeners are only given back.
+volatile bool g_voice_finalized = false;
 
 typedef void (*ProcUnitEventFn)(void* unit,
                                 void* target,
@@ -2512,7 +2521,6 @@ typedef void (*ProcUnitEventFn)(void* unit,
 struct VoiceListenerState {
     bool probed;
     bool available;
-    bool finalized;
     bool speech_detached;
     bool a4a_detached;
     bool logged_unprobed;
@@ -2530,12 +2538,16 @@ struct VoiceListenerState {
 };
 
 VoiceListenerState g_voice = {
-    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false,
     NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL
 };
 
 void resetVoiceListenerStateForTest() {
-    VoiceLock lock;
+    VoiceTryLock lock;
+    if (!lock.held()) {
+        return;
+    }
+    g_voice_finalized = false;
     memset(&g_voice, 0, sizeof(g_voice));
 }
 
@@ -2638,8 +2650,12 @@ void* resolveA4AVoiceSessionOnce(void* s_a4_fn,
 /// Must be called from appOnInit() on HmiMain3D's CHmiAppProcUnit thread: getHmiProcUnit()
 /// and CPluginInstanceCacheTLS are thread-local and return null in posted tasks / RHMI callbacks.
 void initVoiceListenerApi() {
-    VoiceLock lock;
-    if (g_voice.probed) {
+    VoiceTryLock lock;
+    if (lock.held() && g_voice_finalized) {
+        g_voice_finalized = false;  // iDrive made the app again: look everything up afresh
+        memset(&g_voice, 0, sizeof(g_voice));
+    }
+    if (!lock.held() || g_voice.probed) {
         return;
     }
     g_voice.probed = true;
@@ -2776,7 +2792,7 @@ void syncVoiceListenersLocked(bool want_speech_detached, bool want_a4a_detached)
     if (!g_voice.available) {
         return;
     }
-    if (g_voice.finalized && (want_speech_detached || want_a4a_detached)) {
+    if (g_voice_finalized && (want_speech_detached || want_a4a_detached)) {
         return;
     }
     if (want_speech_detached != g_voice.speech_detached) {
@@ -2824,14 +2840,33 @@ void syncVoiceListenersLocked(bool want_speech_detached, bool want_a4a_detached)
 }
 
 void syncVoiceListeners(bool want_speech_detached, bool want_a4a_detached) {
-    VoiceLock lock;
+    VoiceTryLock lock;
+    if (!lock.held()) {
+        return;  // another thread is at it: the next status poll puts it right within a second
+    }
     syncVoiceListenersLocked(want_speech_detached, want_a4a_detached);
+    __sync_synchronize();
+    if (g_voice_finalized) {
+        syncVoiceListenersLocked(false, false);  // the app went away meanwhile
+    }
 }
 
 void teardownVoiceListeners() {
-    VoiceLock lock;
-    g_voice.finalized = true;
-    syncVoiceListenersLocked(false, false);
+    g_voice_finalized = true;
+    __sync_synchronize();
+    for (int i = 0; i < 20; ++i) {
+        {
+            VoiceTryLock lock;
+            if (lock.held()) {
+                syncVoiceListenersLocked(false, false);
+                return;
+            }
+        }
+#ifndef _WIN32
+        usleep(5000);
+#endif
+    }
+    // Still held after 100 ms: that thread sees the flag and gives the listeners back itself.
 }
 
 bool onCarPlayVisible(void*, const BmwParcelStorage& p) {

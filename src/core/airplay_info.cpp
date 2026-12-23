@@ -142,6 +142,11 @@ Value audioFormats(const AirPlayConfig& c) {
     // lpcm_only (not in the reference): no Opus bit anywhere; the AAC-LC entries are dropped below.
     const int64_t opus = c.lpcm_only ? 0 : 0x70000000;
     const int64_t aac_lc = is48 ? 0x800000 : 0x400000;
+    // Restrict only the selected stream. 44.1 kHz LPCM mono is bit 10,
+    // stereo is bit 11. Leave media, compatibility and Siri unchanged.
+    const int64_t call_pcm = 0x400;
+    const int64_t nav_pcm = 0xc00;
+    const int64_t alt_out = c.nav_44100 ? nav_pcm : (speech | opus);
     const int64_t telephony_output = c.call_at_call_rate ? 0x154 : (pcm_mono | opus);
     const int64_t pcm_input = c.microphone ? pcm_mono : -1;
     const int64_t wireless_input =
@@ -155,9 +160,10 @@ Value audioFormats(const AirPlayConfig& c) {
     arr.push_back(format(100, "default", speech | opus, wireless_input));
     arr.push_back(format(100, "alert", speech | opus, -1));
     arr.push_back(format(100, "media", pcm, -1));
-    arr.push_back(format(100, "telephony", telephony_output, telephony_input));
+    arr.push_back(format(100, "telephony", c.call_44100 ? call_pcm : telephony_output,
+                         c.call_44100 && c.microphone ? call_pcm : telephony_input));
     arr.push_back(format(100, "speechRecognition", pcm_mono | opus, wireless_input));
-    arr.push_back(format(101, "default", speech | opus, -1));
+    arr.push_back(format(101, "default", alt_out, -1));
     if (c.lpcm_only) return a;  // no type-102 AAC-LC media, no type-103 mainBuffered
     arr.push_back(format(102, "media", aac_lc, -1));
     if (c.main_buffered_audio) {
@@ -379,6 +385,8 @@ AirPlayConfig::AirPlayConfig()
       oem_label("xcertplay"),
       main_buffered_audio(false),
       speech_without_8_and_16khz(false),
+      nav_44100(false),
+      call_44100(false),
       call_at_call_rate(false),
       hid_name_prefix("xcertplay"),
       lpcm_only(false) {}

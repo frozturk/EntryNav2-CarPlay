@@ -158,6 +158,8 @@ struct AirPlayConfig {
     std::vector<OemIcon> icons;
     bool main_buffered_audio;
     bool speech_without_8_and_16khz;
+    bool nav_44100;
+    bool call_44100;
     bool call_at_call_rate;
     /// Prefix of the HID device `name` strings ("<prefix> Touchscreen", ...). Reference: "xcertplay".
     std::string hid_name_prefix;

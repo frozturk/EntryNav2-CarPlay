@@ -358,6 +358,29 @@ TEST_CASE(speechWithout8And16KhzOnlyAffectsSpeechStreams) {
     CHECK_EQ(outFmt(base, 100, "media"), outFmt(on, 100, "media"));
 }
 
+TEST_CASE(menuRatesAreIndependentAndPreserveMediaAndMicPolicy) {
+    info::AirPlayConfig c = baseConfig();
+    c.entertainment_sample_rate = 44100;
+    c.microphone = true;
+    Value base;
+    REQUIRE(roundTrip(c, base));
+    for (int mask = 0; mask < 4; ++mask) {
+        c.nav_44100 = (mask & 1) != 0;
+        c.call_44100 = (mask & 2) != 0;
+        Value out;
+        REQUIRE(roundTrip(c, out));
+        CHECK_EQ(c.nav_44100 ? 0xc00 : outFmt(base,101,"default"),outFmt(out,101,"default"));
+        CHECK_EQ(c.call_44100 ? 0x400 : outFmt(base,100,"telephony"),outFmt(out,100,"telephony"));
+        CHECK_EQ(c.call_44100 ? 0x400 : inFmt(base,100,"telephony"),inFmt(out,100,"telephony"));
+        CHECK_EQ(outFmt(base,100,"media"),outFmt(out,100,"media"));
+        CHECK_EQ(outFmt(base,100,"speechRecognition"),outFmt(out,100,"speechRecognition"));
+    }
+    c.microphone = false;
+    Value noMic;
+    REQUIRE(roundTrip(c, noMic));
+    CHECK_EQ(-1, inFmt(noMic,100,"telephony"));
+}
+
 TEST_CASE(callAtCallRateRestrictsTelephonyOnly) {
     info::AirPlayConfig c = baseConfig();
     c.microphone = true;

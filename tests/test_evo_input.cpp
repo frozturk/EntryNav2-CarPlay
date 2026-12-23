@@ -3168,12 +3168,17 @@ TEST_CASE(evoKnobTiltLeftHeldRepeatAppKeyAndAudioButton) {
     CHECK_EQ(hid::zbe3::kDirLeft, rec.zbe3_dirs[0]);
     CHECK_EQ(0, static_cast<int>(rec.zbe3_dirs[1]));
 
-    // MENU press fires AppKey(keep=false) to unlink stale appkey synchronously.
+    // MENU keeps projection visible. OPTION releases it.
     const uint8_t menu_press[7] = {0U, 0U, 4U, 1U, 0U, 0x00U, plat::kCcsBtnMenu};
     knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, menu_press, 7U));
     REQUIRE(rec.app_keys.size() == 3U);
     CHECK_EQ(static_cast<int>(plat::kCcsKeyMenu), static_cast<int>(rec.app_keys[2]));
-    CHECK(!rec.app_keeps[2]);
+    CHECK(rec.app_keeps[2]);
+    const uint8_t option[7] = {0U, 0U, 5U, 1U, 0U, 0U, plat::kCcsBtnOption};
+    knob.onMessage(msgView(plat::kControllerFblock, 1U, 0xC20U, plat::kMostOpStatus, option, 7U));
+    REQUIRE(rec.app_keys.size() == 4U);
+    CHECK_EQ(plat::kCcsKeyOption, rec.app_keys[3]);
+    CHECK(!rec.app_keeps[3]);
 
     // Audio knob press (0x15.0C fkt 0xC04 == 1) fires AudioButtonCallback.
     const uint8_t audio_btn[1] = {1U};
@@ -3187,7 +3192,7 @@ TEST_CASE(evoKnobTiltLeftHeldRepeatAppKeyAndAudioButton) {
 }
 
 TEST_CASE(evoKnobMapStaysAndComReleaseDuringCallAndTouchReleaseOnHide) {
-    // 1. MAP keeps CarPlay on screen (AppKey keep=true), unlike MENU/OPTIONS.
+    // 1. MAP keeps CarPlay on screen (AppKey keep=true), unlike OPTION.
     struct Rec {
         std::vector<plat::CcsKey> app_keys;
         std::vector<bool> app_keeps;
@@ -3558,6 +3563,102 @@ TEST_CASE(evoKnobAndBridgeMflRotaryStepsTrackChange) {
     bridge.detach();
     server.stop();
     g_fake_vmost = NULL;
+}
+
+TEST_CASE(buttonMapSupportsRemappingAndRejectsBadFiles) {
+    typedef plat::ButtonMap Map;
+    Map m;
+    CHECK_EQ(Map::Home,m.action(plat::kCcsKeyMenu));
+    CHECK_EQ(Map::Idrive,m.action(plat::kCcsKeyOption));
+    CHECK(!m.parse("OPTION=phone"));
+    CHECK(!m.parse("MEDIA=phone\nMEDIA=home"));
+    CHECK(!m.parse("MAP=unknown"));
+    CHECK(!m.parse("MENU"));
+    CHECK(m.parse("# test\r\n MENU = idrive\r\nOPTION=home # swap\nMEDIA=play_pause\nNAV=phone\n"));
+    CHECK_EQ(Map::Home,m.action(plat::kCcsKeyOption));
+    CHECK_EQ(Map::Idrive,m.action(plat::kCcsKeyMenu));
+    CHECK_EQ(Map::Navigation,m.action(plat::kCcsKeyMap));
+    CHECK_EQ(Map::Phone,m.action(plat::kCcsKeyNav));
+    CHECK_EQ(Map::PlayPause,m.action(plat::kCcsKeyMedia));
+}
+
+TEST_CASE(consoleShortcutsUseHomeAndRequestUI) {
+    plat::Reactor reactor;
+    REQUIRE(reactor.init());
+
+    DetRng rng("evo-shortcuts");
+    pairing::Identity identity;
+    REQUIRE(pairing::generateIdentity(rng, identity));
+
+    pairing::InMemoryPairingStore store;
+    LoopbackPhone phone(reactor, "phone-shortcuts-ltsk", "11223344-5566-4777-8888-99AABBCCDDEE");
+    phone.acc_id = identity.pairing_id;
+    phone.acc_ltpk.assign(identity.keys.public_key, identity.keys.public_key + 32);
+    REQUIRE(store.save(phone.id, phone.ltsk.public_key));
+
+    session::SessionListener sess_listener;
+    session::MediaHandler media_handler;
+    const info::AirPlayConfig cfg = info::bmwEntryNav2_800x480(true);
+    plat::SessionServerConfig srv_cfg;
+    srv_cfg.control_port = 0;
+    srv_cfg.ntp_request_interval_ms = 0;
+    plat::SessionServer server(reactor, cfg, identity, store, rng, sess_listener, media_handler,
+                               NULL, srv_cfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0)));
+
+    REQUIRE(phone.connectControl(plat::Address::ipv4Loopback(server.controlPort())));
+    REQUIRE(phone.pairVerify());
+
+    plat::UdpSocket phone_timing;
+    REQUIRE(phone_timing.open(plat::Address::ipv4Loopback(0)));
+    int64_t srv_event_port = 0;
+    REQUIRE(phone.setupSession(phone_timing.port(), srv_event_port));
+    REQUIRE(phone.connectEvent(plat::Address::ipv4Loopback(static_cast<uint16_t>(srv_event_port))));
+    REQUIRE(server.hasEventConnection());
+
+    plat::EvoInputBridgeConfig br_cfg;
+    br_cfg.app_shortcuts = true;
+    plat::EvoInputBridge bridge(reactor, server, br_cfg);
+    bridge.handleHardKey(plat::kCcsKeyNav, true, "NAV"); // hidden
+    bridge.setOwned(true);
+    bridge.setPictureStarted(false);
+    bridge.handleHardKey(plat::kCcsKeyMedia, true, "MEDIA");
+    bridge.setPictureStarted(true);
+    bridge.setPhoneToIdrive(true);
+    bridge.handleHardKey(plat::kCcsKeyCom, true, "COM");
+    bridge.setPhoneToIdrive(false);
+    bridge.handleHardKey(plat::kCcsKeyOption, true, "OPTION");
+    const plat::CcsKey keys[] = {plat::kCcsKeyMap, plat::kCcsKeyNav, plat::kCcsKeyMedia, plat::kCcsKeyCom};
+    const char* urls[] = {"maps:", "maps:", "nowplaying:", "mobilephone:"};
+    for (size_t i = 0; i < 4; ++i) {
+        bridge.handleHardKey(keys[i], true, "KEY");
+        bridge.handleHardKey(keys[i], false, "KEY");
+    }
+    hid::Zbe3Event ev;
+    bridge.handleHardKey(plat::kCcsKeyMenu, true, "MENU");
+    bridge.handleHardKey(plat::kCcsKeyMenu, false, "MENU");
+    ev.button_mask = hid::zbe3::kBtnMenu | hid::zbe3::kBtnMedia | hid::zbe3::kBtnCom;
+    bridge.handleZbe3(ev);
+    ev.button_mask = 0;
+    bridge.handleZbe3(ev);
+    std::vector<bplist::Value> cmds;
+    REQUIRE(phone.readEventCommands(6U, cmds, 3000));
+    REQUIRE(cmds.size() == 6U);
+    for (size_t i = 0; i < 4; ++i) {
+        REQUIRE(strAt(cmds[i], "type") == "requestUI");
+        const bplist::Value* params = cmds[i].find("params");
+        REQUIRE(params != NULL);
+        CHECK(strAt(*params, "url") == urls[i]);
+    }
+    for (size_t i = 4; i < 6; ++i) {
+        const bplist::Value* report = cmds[i].find("hidReport");
+        REQUIRE(report && report->isData());
+        hid::KnobState expected;
+        expected.home = (i == 4);
+        CHECK(report->asData() == hid::knobReport(expected));
+    }
+    CHECK_EQ(0ULL, bridge.mediaReportsSent());
+    server.stop();
 }
 
 int main() {

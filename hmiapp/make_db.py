@@ -108,6 +108,9 @@ TEXTS = {
     65: "Wireless dongle",
     66: "Car speakers",
     67: "Navigation in instrument cluster",
+    68: "BMW call microphone",
+    69: "Navigation voice 44.1 kHz",
+    70: "Call audio 44.1 kHz",
 }
 
 # Per-language overrides for iDrive OSD menus (falls back to English TEXTS for any omitted ID).
@@ -162,6 +165,9 @@ LANG_TEXTS = {
         65: "WLAN-Dongle",
         66: "Autolautsprecher",
         67: "Navigation im Kombiinstrument",
+        68: "BMW-Anrufmikrofon",
+        69: "Navi-Ansagen 44,1 kHz",
+        70: "Telefonate 44,1 kHz",
     },
     "tr": {
         2: "Apple CarPlay: Bağlanıyor...",
@@ -213,6 +219,9 @@ LANG_TEXTS = {
         65: "Kablosuz dongle",
         66: "Araç hoparlörleri",
         67: "Gösterge panelinde navigasyon",
+        68: "BMW arama mikrofonu",
+        69: "Navigasyon sesi 44,1 kHz",
+        70: "Arama sesi 44,1 kHz",
     },
 }
 

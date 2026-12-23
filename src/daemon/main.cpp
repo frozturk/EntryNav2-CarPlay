@@ -227,6 +227,23 @@ int main(int argc, char** argv) {
     if (argc == 3 && strcmp(argv[1], carplay::platform::audio_source::kHelperFlag) == 0) {
         return carplay::platform::audioSourceHelperMain(argv[2]);
     }
+#ifdef __linux__
+    // Opt in with an adjacent helper and ALSA overlay. Do this before creating
+    // threads or opening ALSA. Respect an existing explicit audio configuration.
+    if (!getenv("ALSA_CONFIG_PATH") && !getenv("ENTRYNAV2_FACTORY_CALL")) {
+        char exe[1024];
+        const ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe));
+        if (len > 0 && len < static_cast<ssize_t>(sizeof(exe))) {
+            const std::string path(exe, static_cast<size_t>(len));
+            const std::string dir = path.substr(0, path.rfind('/') + 1);
+            const std::string overlay = dir + "bmw-call.conf";
+            if (!access((dir + "bmw_voice").c_str(), X_OK) && !access(overlay.c_str(), R_OK)
+                && !setenv("ALSA_CONFIG_PATH", overlay.c_str(), 0)) {
+                setenv("ENTRYNAV2_FACTORY_CALL", "mic", 0);
+            }
+        }
+    }
+#endif
     CliOverrides cli;
 
     for (int i = 1; i < argc; ++i) {
@@ -596,6 +613,12 @@ int main(int argc, char** argv) {
                              usb_flag.c_str());
         }
     }
+#ifdef __linux__
+    if (carplay::platform::pathExists(carplay::platform::joinPath(
+            cfg.data_dir, carplay::platform::contract::kBmwMicFlag))) {
+        unsetenv("ENTRYNAV2_FACTORY_CALL");
+    }
+#endif
     // iDrive menu "Car speakers": CarPlay's own sound, played by the car itself.
     if (carplay::platform::pathExists(carplay::platform::joinPath(
             cfg.data_dir, carplay::platform::contract::kSpeakersFlagName))) {

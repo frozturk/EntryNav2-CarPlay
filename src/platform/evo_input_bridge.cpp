@@ -441,6 +441,11 @@ void EvoInputBridge::handleZbe3(const hid::Zbe3Event& hw) {
         effective.button_mask = static_cast<uint8_t>(effective.button_mask & ~hid::zbe3::kBtnMenu);
     }
 
+    // Console shortcuts are sent on key-down in handleHardKey. Do not also
+    // toggle playback or send a hook switch. Steering-wheel reports are separate.
+    if (config_.app_shortcuts) {
+        effective.button_mask &= ~(hid::zbe3::kBtnMenu | hid::zbe3::kBtnMedia | hid::zbe3::kBtnCom);
+    }
     hid::KnobState mapped;
     int32_t media_idx = hid::MEDIA_NONE;
     int32_t tel_idx = hid::TELEPHONY_NONE;
@@ -627,6 +632,37 @@ void EvoInputBridge::handleHardKey(CcsKey key, bool pressed, const char* name) {
     if (listener_ != NULL) {
         listener_->onUiKey(key, pressed, name);
     }
+    if (!pressed || !owned_ || !picture_started_ || !config_.app_shortcuts) return;
+    if (key == kCcsKeyCom && config_.phone_to_idrive) return;
+    const char* url = NULL;
+    switch (config_.buttons.action(key)) {
+        case ButtonMap::Home: {
+            hid::KnobState home = last_knob_state_;
+            home.home = true;
+            const hid::KnobState rest = last_knob_state_;
+            sendKnobState(home);
+            sendKnobState(rest);
+            return;
+        }
+        case ButtonMap::PlayPause:
+            if (server_.sendHidReports(hid::kUidMedia, hid::mediaPressReports(hid::MEDIA_PLAY_PAUSE)))
+                media_reports_sent_ += 2U;
+            return;
+        case ButtonMap::Navigation: url = "maps:"; break;
+        case ButtonMap::NowPlaying: url = "nowplaying:"; break;
+        case ButtonMap::Phone:
+            if (config_.phone_to_idrive) return;
+            url = "mobilephone:";
+            break;
+        default: return;
+    }
+    bplist::Value params = bplist::Value::makeDict();
+    params.set("url", bplist::Value::makeString(url));
+    bplist::Value command = bplist::Value::makeDict();
+    command.set("type", bplist::Value::makeString("requestUI"));
+    command.set("params", params);
+    const bool sent = server_.sendEventCommand(command);
+    CARPLAY_LOG_INFO("input", "requestUI %s %s", url, sent ? "sent" : "unavailable");
 }
 
 void EvoInputBridge::touchThunk(const TouchEventOut& ev, void* user) {

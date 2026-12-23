@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "carplay/platform/log.hpp"
+#include "carplay/platform/factory_voice.hpp"
+#include <errno.h>
 #include "carplay/platform/thread.hpp"
 
 namespace carplay {
@@ -174,9 +176,9 @@ struct EvoMic::Impl {
         }
     }
 
-    int openCapture(const std::string& device, uint32_t channel_count, uint32_t rate, void*& pcm) {
+    int openCapture(const std::string& device, uint32_t channel_count, uint32_t rate, void*& pcm, bool nonblock = false) {
         pcm = NULL;
-        int err = api.snd_pcm_open(&pcm, device.c_str(), alsa::kStreamCapture, alsa::kOpenBlock);
+        int err = api.snd_pcm_open(&pcm, device.c_str(), alsa::kStreamCapture, nonblock ? 1 : alsa::kOpenBlock);
         if (err < 0) {
             pcm = NULL;
             return err;
@@ -249,18 +251,30 @@ struct EvoMic::Impl {
             void* pcm = NULL;
             int err = 0;
             EchoCanceller* echo = NULL;
-            if (call && ch == 1U && !config.echo_device.empty()) {
+            FactoryVoice lease;
+            bool factory = call && ch == 1U && factoryVoiceEnabled();
+            if (factory) {
+                err = lease.begin() ? openCapture("bmw_call", ch, rate, pcm, true) : -ENODEV;
+                if (err < 0 || !pcm) {
+                    lease.end();
+                    factory = false;
+                    CARPLAY_LOG_WARN(kTag, "BMW profile unavailable, using configured microphone");
+                }
+            }
+            if (!factory && call && ch == 1U && !config.echo_device.empty()) {
                 echo = openEcho(rate, pcm);
             }
-            if (echo == NULL) {
-                err = openCapture(config.mic_device, ch, rate, pcm);
+            const std::string device = factory ? "bmw_call" :
+                (echo != NULL ? config.echo_device : config.mic_device);
+            if (!factory && echo == NULL) {
+                err = openCapture(device, ch, rate, pcm);
             }
-            const std::string& device = echo != NULL ? config.echo_device : config.mic_device;
             const uint32_t read_ch = echo != NULL ? 2U : ch;
 
             if (err < 0 || pcm == NULL) {
                 CARPLAY_LOG_ERROR(kTag, "cannot open ALSA capture %s (%u Hz, %u ch): %s",
-                                  config.mic_device.c_str(), rate, ch, api.snd_strerror(err));
+                                  device.c_str(), rate, ch, api.snd_strerror(err));
+                lease.end();
                 MicScopedLock lock(sync);
                 stats.open_failures += 1;
                 while (!quit && want_capture && capture_gen == my_gen) {
@@ -302,6 +316,15 @@ struct EvoMic::Impl {
                     }
                 }
                 const long n = api.snd_pcm_readi(pcm, &buf[0], fpr);
+                if (factory && (n == -EAGAIN || n == 0)) {
+                    if (++zero_reads > 500) {
+                        CARPLAY_LOG_ERROR(kTag, "BMW microphone timed out");
+                        fatal_read_error = true;
+                        break;
+                    }
+                    factoryVoicePause();
+                    continue;
+                }
                 if (n < 0) {
                     const int rerr = static_cast<int>(n);
                     const int rec = api.snd_pcm_recover(pcm, rerr, 1);
@@ -364,6 +387,7 @@ struct EvoMic::Impl {
             }
 
             api.snd_pcm_close(pcm);
+            lease.end();
             if (echo != NULL) {
                 logEcho(*echo);
                 delete echo;

@@ -109,8 +109,8 @@ struct CarPlayDaemonConfig {
     int32_t display_width_mm;   // 0 = auto from display profile
     int32_t display_height_mm;  // 0 = auto from display profile
     bool touch_enabled;
-    /// When true (default on vehicle), pressing physical MENU / MAP / OPTIONS while CarPlay is on
-    /// screen steps the CarPlay surface aside and returns focus to iDrive (while BACK, MEDIA, NAV,
+    /// When true (default on vehicle), pressing OPTION while CarPlay is on
+    /// screen steps the CarPlay surface aside and returns focus to iDrive (while MENU, MAP, BACK, MEDIA, NAV,
     /// COM stay in CarPlay and write `kAppKeyFile`).
     bool menu_exits_to_idrive;
 
@@ -142,6 +142,7 @@ struct CarPlayDaemonConfig {
     bool own_audio_source;
     std::string settings_restart_file;
     EvoMicConfig mic_config;
+    ButtonMap buttons;
     EvoKnobConfig knob_config;
     SessionServerConfig server_config;
     MediaEngineConfig media_config;

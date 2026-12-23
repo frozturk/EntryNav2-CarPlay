@@ -12,6 +12,7 @@
 #include <process.h>
 #endif
 
+#include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log.hpp"
@@ -319,6 +320,8 @@ bool CarPlayDaemon::start() {
     // receiver offers no CarPlay audio (DiPlay disableAudioOutput: audio feature bits cleared, no
     // audioFormats/audioLatencies), so the iPhone keeps media and calls on its Bluetooth link and
     // BMW's own Bluetooth source plays them.
+    airplay_config_.nav_44100 = pathExists(joinPath(config_.data_dir, contract::kNavRateFlag));
+    airplay_config_.call_44100 = pathExists(joinPath(config_.data_dir, contract::kCallRateFlag));
     airplay_config_.disable_audio_output = config_.audio_over_bluetooth;
     if (config_.audio_over_bluetooth) {
         CARPLAY_LOG_INFO("audio", "audio route: audio_output=bluetooth: CarPlay audio not offered; "
@@ -438,7 +441,18 @@ bool CarPlayDaemon::start() {
         EvoInputBridgeConfig br_cfg;
         br_cfg.display_width = static_cast<int32_t>(display_width_);
         br_cfg.display_height = static_cast<int32_t>(display_height_);
-        br_cfg.menu_to_carplay = !config_.menu_exits_to_idrive;
+        br_cfg.menu_to_carplay = true;
+        br_cfg.app_shortcuts = true;
+        std::vector<uint8_t> bytes;
+        const FileReadResult result = readFileBounded(
+            joinPath(config_.data_dir, "buttons.conf"), 4096U, bytes);
+        config_.buttons = ButtonMap();
+        if (result == kFileReadOk && config_.buttons.parse(std::string(bytes.begin(), bytes.end()))) {
+            CARPLAY_LOG_INFO("input", "buttons.conf loaded");
+        } else if (result != kFileMissing) {
+            CARPLAY_LOG_WARN("input", "Invalid buttons.conf, using defaults");
+        }
+        br_cfg.buttons = config_.buttons;
         br_cfg.phone_to_idrive = in_call_;
         input_bridge_ = new EvoInputBridge(reactor_, *server_, br_cfg, this);
         touch_.setDisplaySize(display_width_, display_height_);
@@ -1564,11 +1578,11 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
         return;
     }
 
-    // Keys that leave CarPlay and return the screen to iDrive (MENU, OPTIONS, or COM during a native call).
+    // Keys that leave CarPlay and return the screen to iDrive (OPTION or COM during a native call).
     // MAP stays in CarPlay alongside NAV (matching OEM BMW CarPlay and EntryNav2-AA 0.13.0-rc.1 #1).
     const bool is_leave_key =
         config_.menu_exits_to_idrive &&
-        (key == kCcsKeyMenu || key == kCcsKeyOption ||
+        (config_.buttons.action(key) == ButtonMap::Idrive ||
          (key == kCcsKeyCom && in_call_));
     if (is_leave_key) {
         writeAppKeyFile(contract::kHardKeyFile, name ? name : "KEY");
@@ -1589,18 +1603,22 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
 
     // Keys that stay in CarPlay and notify the HMI plugin to keep iDrive on blank state 13 underneath.
     const bool is_app_key =
-        key == kCcsKeyBack || key == kCcsKeyLeft || key == kCcsKeyMedia ||
-        key == kCcsKeyNav || key == kCcsKeyMap || (key == kCcsKeyCom && !in_call_);
+        key == kCcsKeyBack || key == kCcsKeyLeft || config_.buttons.action(key) != ButtonMap::Other;
     if (is_app_key && !config_.app_key_file.empty()) {
         writeAppKeyFile(config_.app_key_file.c_str(), name ? name : "KEY");
     }
 }
 
-void CarPlayDaemon::appKeyThunk(CcsKey /*key*/, bool keep_carplay, const char* name, void* user) {
+void CarPlayDaemon::appKeyThunk(CcsKey key, bool keep_carplay, const char* name, void* user) {
     CarPlayDaemon* self = static_cast<CarPlayDaemon*>(user);
     if (self == NULL || self->config_.app_key_file.empty()) {
         return;
     }
+    // Use the same mapping on the receive thread and reactor. A native
+    // call always keeps its COM key, even if the driver remapped it.
+    const ButtonMap::Action action = self->config_.buttons.action(key);
+    if (action != ButtonMap::Other && !(key == kCcsKeyCom && !keep_carplay))
+        keep_carplay = action != ButtonMap::Idrive;
     if (keep_carplay) {
         writeAppKeyFile(self->config_.app_key_file.c_str(), name != NULL ? name : "KEY");
     } else if (self->config_.menu_exits_to_idrive) {

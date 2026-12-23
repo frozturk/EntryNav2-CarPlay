@@ -1119,6 +1119,9 @@ void syncSettingsModels(void* app) {
     g_fw.update_model_bool(app, rhmi::kDongleModel, pathExists(dataPath(contract::kDongleFlagName)));
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
                            pathExists(dataPath(contract::kSpeakersFlagName)));
+    g_fw.update_model_bool(app, rhmi::kBmwMicModel, !pathExists(dataPath(contract::kBmwMicFlag)));
+    g_fw.update_model_bool(app, rhmi::kNavRateModel, pathExists(dataPath(contract::kNavRateFlag)));
+    g_fw.update_model_bool(app, rhmi::kCallRateModel, pathExists(dataPath(contract::kCallRateFlag)));
     g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
 }
 
@@ -2076,6 +2079,30 @@ bool onDongleToggle(void*, const BmwParcelStorage&) {
     }
 }
 
+bool toggleAudioOption(const char* flag) {
+    try {
+        if (!guardedByOverlay()) {
+            toggleFlag(flag);
+            syncSettingsModels(g_run_app);
+        }
+    } catch (...) {
+        appLog("unable to toggle audio setting %s", flag);
+    }
+    return true;
+}
+
+bool onBmwMicToggle(void*, const BmwParcelStorage&) {
+    return toggleAudioOption(contract::kBmwMicFlag);
+}
+
+bool onNavRateToggle(void*, const BmwParcelStorage&) {
+    return toggleAudioOption(contract::kNavRateFlag);
+}
+
+bool onCallRateToggle(void*, const BmwParcelStorage&) {
+    return toggleAudioOption(contract::kCallRateFlag);
+}
+
 bool onSpeakersToggle(void*, const BmwParcelStorage&) {
     try {
         if (guardedByOverlay()) {
@@ -2931,6 +2958,12 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActDongle, d);
             d.stub = &onSpeakersToggle;
             g_fw.add_action_handler(self, rhmi::kActSpeakers, d);
+            d.stub = &onBmwMicToggle;
+            g_fw.add_action_handler(self, rhmi::kActBmwMic, d);
+            d.stub = &onNavRateToggle;
+            g_fw.add_action_handler(self, rhmi::kActNavRate, d);
+            d.stub = &onCallRateToggle;
+            g_fw.add_action_handler(self, rhmi::kActCallRate, d);
             d.stub = &onKombiToggle;
             g_fw.add_action_handler(self, rhmi::kActKombi, d);
         }

@@ -160,8 +160,8 @@ public:
     typedef void (*MflRotaryStepsCallback)(unsigned steps, uint8_t direction, void* user);
     typedef void (*HardKeyCallback)(CcsKey key, bool pressed, const char* name, void* user);
     /// Synchronous callback invoked on the vMOST receive thread as soon as an app-keeping
-    /// key (`keep_carplay == true`: BACK, TILT_LEFT, MEDIA, NAV, COM outside call, or held
-    /// BACK/TILT_LEFT repeat) or a leave key (`keep_carplay == false`: MENU, MAP, OPTION,
+    /// key (`keep_carplay == true`: MENU, BACK, TILT_LEFT, MEDIA, NAV, MAP, COM outside call, or held
+    /// BACK/TILT_LEFT repeat) or a leave key (`keep_carplay == false`: OPTION,
     /// COM during call) arrives while owned. Allows writing/removing `kAppKeyFile` before
     /// HmiMain3D finishes processing the same vMOST message.
     typedef void (*AppKeyCallback)(CcsKey key, bool keep_carplay, const char* name, void* user);

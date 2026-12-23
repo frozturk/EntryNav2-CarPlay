@@ -4407,7 +4407,6 @@ plat::DbusMessage* btOrderNewCall(const char*, const char*, const char*, const c
     return reinterpret_cast<plat::DbusMessage*>(m);
 }
 void btOrderUnref(plat::DbusMessage* dm) { delete reinterpret_cast<BtOrderMsg*>(dm); }
-void btOrderSetNoReply(plat::DbusMessage*, plat::dbus_bool_raw) {}
 void btOrderIterInitAppend(plat::DbusMessage* dm, plat::DbusMessageIterRaw* it) {
     BtOrderIter* bi = reinterpret_cast<BtOrderIter*>(it);
     bi->m = reinterpret_cast<BtOrderMsg*>(dm);
@@ -4502,6 +4501,12 @@ private:
     bool refuse_;
 };
 
+plat::DbusMessage* btOrderSendWithReply(plat::DbusConnection* conn, plat::DbusMessage* msg, int,
+                                        plat::DbusErrorRaw*) {
+    btOrderSend(conn, msg, NULL);
+    return NULL;  // no answer: the request itself still counts
+}
+
 plat::DbusApi makeBtOrderDbusApi() {
     plat::DbusApi api;
     api.threads_init_default = &stubThreadsInit;
@@ -4515,11 +4520,10 @@ plat::DbusApi makeBtOrderDbusApi() {
     api.connection_unref = &btOrderNoopConn;
     api.connection_add_filter = &btOrderAddFilter;
     api.connection_remove_filter = &btOrderRemoveFilter;
-    api.connection_send = &btOrderSend;
+    api.connection_send_with_reply_and_block = &btOrderSendWithReply;
     api.connection_read_write_dispatch = &btOrderDispatch;
     api.message_new_method_call = &btOrderNewCall;
     api.message_unref = &btOrderUnref;
-    api.message_set_no_reply = &btOrderSetNoReply;
     api.message_is_signal = &btOrderIsSignal;
     api.message_has_signature = &btOrderHasSig;
     api.message_iter_init = &btOrderIterInit;

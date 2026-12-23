@@ -3550,6 +3550,30 @@ TEST_CASE(evoKnobAndBridgeMflRotaryStepsTrackChange) {
     reactor.runOnce(50);
     CHECK_EQ(after_clamp + 2ULL, bridge.mediaReportsSent());
 
+    // The radio panel's next, then previous key (#47), with the values captured on the car.
+    bridge.setPhoneToIdrive(false);
+    const uint8_t panel_presses[5][1] = {{3U}, {2U}, {0U}, {1U}, {0U}};
+    for (size_t i = 0; i < 5U; ++i) {
+        REQUIRE(fake.inject(plat::kVolumeFblock, plat::kVolumeCsInstance, plat::kPanelSearchFkt,
+                            plat::kMostOpStatus, panel_presses[i], 1U));
+    }
+    std::vector<bplist::Value> cmds_panel;
+    REQUIRE(phone.readEventCommands(4U, cmds_panel, 2000));
+    const hid::MediaIndex panel_keys[4] = {hid::MEDIA_NEXT, hid::MEDIA_NONE, hid::MEDIA_PREVIOUS,
+                                           hid::MEDIA_NONE};
+    for (size_t i = 0; i < 4U; ++i) {
+        const bplist::Value* rep = cmds_panel[i].find("hidReport");
+        REQUIRE(rep != NULL && rep->isData());
+        CHECK(rep->asData() == hid::mediaReport(panel_keys[i]));
+    }
+    CHECK_EQ(after_clamp + 6ULL, bridge.mediaReportsSent());
+    // The wheel's release does not end a press on the panel.
+    bridge.handleMflSkip(2, true);
+    bridge.handleMflSkip(0);
+    CHECK_EQ(after_clamp + 6ULL, bridge.mediaReportsSent());
+    bridge.handleMflSkip(0, true);
+    CHECK_EQ(after_clamp + 8ULL, bridge.mediaReportsSent());
+
     knob.stop();
     bridge.detach();
     server.stop();

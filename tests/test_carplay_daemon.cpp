@@ -1148,6 +1148,43 @@ TEST_CASE(evoSplashRedrawsOnlyTheTitleAtAFixedPace) {
     CHECK_EQ(-1, plat::EvoSplash::freeBuffer(true, true, 1));
 }
 
+TEST_CASE(evoSplashNeverShowsAnOldBufferAroundTheTitle) {
+    // The car's compositor keeps its own copy of each buffer and reads only the damaged part again.
+    // The first commit is transparent, so a title-only damage of that buffer let CarPlay through
+    // around a black box on every second frame.
+    const uint32_t w = 800U;
+    const uint32_t h = 480U;
+    const uint32_t alphas[13] = {0U, 256U, 256U, 256U, 256U, 208U, 104U,
+                                 0U, 256U, 256U, 256U, 52U,  256U};
+    std::vector<uint32_t> drawn[2];
+    std::vector<uint32_t> read[2];
+    bool buffer_full[2] = {false, false};
+    for (int i = 0; i < 2; ++i) {
+        drawn[i].assign(w * h, 0U);
+        read[i].assign(w * h, 0U);
+    }
+    bool shown_full = false;
+    size_t title_only = 0U;
+    for (size_t n = 0U; n < 13U; ++n) {
+        const size_t b = n % 2U;
+        const bool full = alphas[n] == 256U;
+        const uint32_t level = 100U + static_cast<uint32_t>(n) * 10U;
+        plat::EvoSplash::renderFrame(&drawn[b][0], w, h, level, alphas[n]);
+        const plat::EvoSplash::Area a =
+            plat::EvoSplash::changedArea(w, h, full, buffer_full[b], shown_full);
+        for (uint32_t y = a.y; y < a.y + a.h; ++y) {
+            for (uint32_t x = a.x; x < a.x + a.w; ++x) {
+                read[b][y * w + x] = drawn[b][y * w + x];
+            }
+        }
+        CHECK(read[b] == drawn[b]);
+        title_only += a.w < w ? 1U : 0U;
+        buffer_full[b] = full;
+        shown_full = full;
+    }
+    CHECK_EQ(3U, title_only);  // breathing frames stay cheap once both buffers are whole
+}
+
 // =================================================================================================
 // 5. HMI Plugin Shared Library (libEntryCarPlay.so) ABI, Guards & Mock Framework Lifecycle
 // =================================================================================================

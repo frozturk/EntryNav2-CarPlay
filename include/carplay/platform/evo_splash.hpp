@@ -85,6 +85,16 @@ public:
     /// only titleArea() again. The rest of the buffer is the cached picture.
     static void repaintTitle(uint32_t* pixels, uint32_t width, uint32_t height, uint32_t title_level);
 
+    /// The part of a buffer the compositor has to read again when it is committed. The car's
+    /// compositor behaves as if it kept what it read from each buffer (car video, 2026-12-23), so
+    /// the title alone is enough only when that buffer (`buffer_full`), and not just the picture on
+    /// screen (`shown_full`), held the picture at alpha 256 before.
+    static Area changedArea(uint32_t width,
+                            uint32_t height,
+                            bool full,
+                            bool buffer_full,
+                            bool shown_full);
+
     /// Time between two frames: 25 per second. The CPU draws them while CarPlay is starting.
     static const uint32_t kFrameMs = 40U;
     /// When the frame after the one that was due at `due_ms` is due. Keeps the pace of the clock

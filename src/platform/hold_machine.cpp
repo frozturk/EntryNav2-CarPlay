@@ -304,6 +304,7 @@ void HoldMachine::carPlayFocus(bool focused) {
     cp_focused_ = focused;
     if (focused) {
         closeOwnPopup();
+        call_step_ = kCallIdle;
         screen_ = kScreenUnknown;
         menu_focused_ = false;
         cp_visible_ = true;
@@ -551,10 +552,14 @@ void HoldMachine::stepCall(bool covered, long now) {
     const bool ringing = screen_ == kIncomingCallScreen;
     int& tries = ringing ? ring_tries_ : call_tries_;
     switch (call_step_) {
-        case kCallIdle:
-            // Any other popup over our blank state is the car's business.
-            if (tries >= kCallReclaims || (ringing && ring_refused_) ||
-                (!ringing && screen_ != kActiveCallsScreen && cp_visible_ && !phone_warning_)) {
+        case kCallIdle: {
+            // Any other iDrive popup over our blank state is the car's business; a leftover
+            // own-popup screen or an unchanged CDS screen during an active call is not (#24).
+            const bool other_popup =
+                !ringing && !phone_warning_ && cp_visible_ && screen_ != kActiveCallsScreen &&
+                ((ring_refused_ && ring_attempt_) ||
+                 (screen_ != kScreenUnknown && screen_ < kOurScreensFrom));
+            if (tries >= kCallReclaims || (ringing && ring_refused_) || other_popup) {
                 ring_refused_ = ring_refused_ || ringing;
                 return;
             }
@@ -567,6 +572,7 @@ void HoldMachine::stepCall(bool covered, long now) {
                 screen_, rhmi::kEvOwnPopup, tries, kCallReclaims);
             call_step_ = kCallOwnPopup;
             break;
+        }
         case kCallOwnPopup:
             if (waited < 1) {
                 return;

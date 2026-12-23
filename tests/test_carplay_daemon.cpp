@@ -1092,6 +1092,91 @@ TEST_CASE(activeCallAsksUnderOurPopupThenStaysAside) {
     CHECK_EQ(1U, r.popupsOpened());
 }
 
+// Issue #24 (uif2 app.log 874-905): screen 508 displaces our own popup on try 1, then returns
+// on the next call (or stays after our popup closes) without a fresh CDS visibleContext=508.
+TEST_CASE(activeCallReclaimsWhen508DisplacesOwnPopupOrCdsRepeats) {
+    // 1. uif2 Call #1 (874-879): 508 opens -> our popup opens (50004) -> 508 populates and steals
+    //    focus back before event 52 -> try 1 refused -> try 2 succeeds and returns CarPlay.
+    {
+        CallRig r;
+        r.hold.callChanged(true, 874L);
+        r.callScreen(plat::kActiveCallsScreen);
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+        r.hold.screenChanged(50004);
+        r.poll(874L);
+        r.hold.screenChanged(plat::kActiveCallsScreen);  // 508 displaces our popup
+        r.poll(875L);
+        CHECK_EQ(1U, r.holdsAsked());
+        r.poll(876L);
+        r.poll(877L);
+        r.poll(878L);
+        CHECK_EQ(2U, r.popupsOpened());
+        r.hold.screenChanged(50004);
+        r.poll(879L);
+        CHECK_EQ(2U, r.holdsAsked());
+        r.hold.carPlayFocus(true);
+        CHECK(r.hold.pictureOnTop(r.io.service));
+        CHECK_EQ(1U, r.count("popup 0"));
+
+        // 2. uif2 Call #2 (893-905): state 13 regained focus without CDS 50002; if the next call's
+        //    508 also arrives without a new CDS visibleContext, poll() still reclaims (bounded).
+        r.hold.callChanged(false, 884L);
+        r.poll(885L);
+        r.io.clearOutputs();
+        r.hold.callChanged(true, 893L);
+        r.hold.carPlayFocus(false);
+        r.poll(893L);
+        CHECK_EQ(1U, r.count("popup 1"));
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+        r.hold.screenChanged(50004);
+        r.poll(894L);
+        CHECK_EQ(1U, r.holdsAsked());
+        r.hold.carPlayFocus(true);
+        CHECK(r.hold.pictureOnTop(r.io.service));
+        CHECK_EQ(1U, r.count("popup 0"));
+    }
+
+    // 3. Refused try 1 where iDrive does not re-emit 508 after our popup closes (screen_ stays
+    //    50004): tries 2 and 3 still run and remain bounded at kCallReclaims.
+    {
+        CallRig r;
+        r.hold.callChanged(true, 102L);
+        r.callScreen(plat::kActiveCallsScreen);
+        r.hold.screenChanged(50004);
+        for (long t = 102L; t < 130L; ++t) {
+            r.poll(t);
+            CHECK(!r.hold.pictureOnTop(r.io.service));
+        }
+        CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.popupsOpened());
+        CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    }
+
+    // 4. Ringing refused without iDrive re-emitting 510 (screen_ stays 50004): must not retry
+    //    ringing; once answered (508), active-call retries still work even without re-emitting 508.
+    {
+        CallRig r;
+        r.hold.callChanged(true, 102L);
+        r.callScreen(plat::kIncomingCallScreen);
+        r.hold.screenChanged(50004);
+        for (long t = 102L; t < 115L; ++t) {
+            r.poll(t);
+        }
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK_EQ(1U, r.holdsAsked());
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+
+        r.hold.screenChanged(plat::kActiveCallsScreen);
+        r.hold.screenChanged(50004);
+        for (long t = 115L; t < 140L; ++t) {
+            r.poll(t);
+        }
+        CHECK_EQ(static_cast<size_t>(1 + plat::HoldMachine::kCallReclaims), r.popupsOpened());
+        CHECK_EQ(static_cast<size_t>(1 + plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    }
+}
+
 TEST_CASE(answeredOnTheWheelDuringTheAttempt) {
     CallRig r;
     r.hold.callChanged(true, 102L);
@@ -3936,6 +4021,50 @@ TEST_CASE(hmiEntryMenuDefaultAndEntryDirectOptIn) {
     plat::removeFile(stop_file);
     CHECK(mock_env.invokeAction(plat::rhmi::kActStop));
     CHECK(!plat::pathExists(stop_file));
+
+    // Issue #24 (uif2 875-893): state 13 regains focus after screen 508 without CDS emitting
+    // 50002, so g_last_screen must be cleared; otherwise a second 508 is dropped by onScreenChanged.
+    {
+        const plat::BmwActionDelegate* cp_vis =
+            mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerVisible);
+        const plat::BmwActionDelegate* cp_focus =
+            mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerFocus);
+        REQUIRE(cp_vis != NULL && cp_focus != NULL);
+        plat::BmwParcelStorage yes;
+        memset(&yes, 0, sizeof(yes));
+        mockParcelCtorBool(&yes, true);
+        cp_vis->stub(cp_vis->object, yes);
+        mockParcelCtorBool(&yes, true);
+        cp_focus->stub(cp_focus->object, yes);
+        REQUIRE(mock_env.posted_runnables.size() > 1U);
+        invokeRunnableObj(mock_env.posted_runnables[1]);  // statusRun sees overlay=1
+
+        // Call #1: 508 takes focus, then state 13 regains focus WITHOUT CDS visibleContext=50002.
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":2}}");
+        sendCds(mock_env, 2U, "{\"graphicalContext\":{\"visibleContext\":508}}");
+        plat::BmwParcelStorage no;
+        memset(&no, 0, sizeof(no));
+        mockParcelCtorBool(&no, false);
+        cp_focus->stub(cp_focus->object, no);
+        mockParcelCtorBool(&yes, true);
+        cp_focus->stub(cp_focus->object, yes);
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        invokeRunnableObj(mock_env.posted_runnables[1]);  // statusRun between calls
+
+        // Call #2: 508 opens again -> must NOT be dropped as a duplicate of stale g_last_screen.
+        mock_env.triggered_events.clear();
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":2}}");
+        sendCds(mock_env, 2U, "{\"graphicalContext\":{\"visibleContext\":508}}");
+        mockParcelCtorBool(&no, false);
+        cp_focus->stub(cp_focus->object, no);
+        REQUIRE(!mock_env.triggered_events.empty());
+        CHECK_EQ(plat::rhmi::kEvOwnPopup, mock_env.triggered_events[0]);
+        const std::string log = readTextFile(dir + "/app.log");
+        CHECK_EQ(2U, countText(log, "\"visibleContext\":508"));
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        mockParcelCtorBool(&yes, true);
+        cp_focus->stub(cp_focus->object, yes);
+    }
 
     void (*on_fin_hook)(void*) = NULL;
     memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));

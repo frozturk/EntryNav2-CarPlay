@@ -2460,6 +2460,12 @@ bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
 #if CARPLAY_START_ON_OPEN
         notePageFocus(focused);
 #endif
+        if (focused) {
+            // iDrive often returns focus to state 13 without emitting visibleContext=50002;
+            // clear the dedup cache so the same popup (e.g. active-call screen 508) is not
+            // dropped on the next call (#24).
+            g_last_screen = -1000;
+        }
         g_hold.carPlayFocus(focused);
         return true;
     } catch (...) {

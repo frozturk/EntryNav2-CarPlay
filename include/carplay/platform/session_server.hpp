@@ -275,6 +275,8 @@ private:
     void updateControlInterest();
     void updateEventInterest();
     void destroySessionIfNeeded();
+    void logMediaReport(const std::vector<uint8_t>& report);
+    void logMediaReports(const hid::ReportSequence& reports);
 
     Reactor& reactor_;
     info::AirPlayConfig config_;
@@ -315,6 +317,7 @@ private:
 
     bool has_saved_night_mode_;
     bool saved_night_mode_;
+    uint8_t last_media_key_;
 
     std::vector<int64_t> accept_timestamps_ms_;
     uint64_t rate_limited_accepts_;

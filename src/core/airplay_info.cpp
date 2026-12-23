@@ -316,6 +316,7 @@ AirPlayConfig bmwProfile(int32_t width, int32_t height, int32_t width_mm, bool t
     c.microphone = true;
     c.entertainment_sample_rate = 44100;  // Dirana TDM domain (docs/TARGET_HARDWARE.md section 7)
     c.lpcm_only = true;                   // no AAC-LC / Opus decoder on the head unit image
+    c.speech_without_8_and_16khz = true;  // without Opus, iOS picks 8 kHz for alt/guidance (101)
     c.hevc = false;
     c.has_cluster = false;
     return c;

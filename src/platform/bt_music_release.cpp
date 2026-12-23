@@ -89,6 +89,7 @@ BtMusicRelease::BtMusicRelease(const DbusApi* api_override)
       wanted_(false),
       stopping_(false),
       finished_(false),
+      release_gen_(0U),
       thread_() {}
 
 BtMusicRelease::~BtMusicRelease() {
@@ -99,12 +100,16 @@ void BtMusicRelease::release() {
     {
         LockGuard g(mu_);
         wanted_ = true;
+        ++release_gen_;
         if (thread_.running() && !finished_) {
             return;
         }
     }
     thread_.join();  // one that gave up (no bus): try again for this session
-    finished_ = false;
+    {
+        LockGuard g(mu_);
+        finished_ = false;
+    }
     if (!thread_.start(&BtMusicRelease::threadMain, this)) {
         CARPLAY_LOG_WARN("bt_music", "no thread: the car's Bluetooth music stays connected");
     }
@@ -128,9 +133,19 @@ void BtMusicRelease::stop() {
 
 void BtMusicRelease::threadMain(void* arg) {
     BtMusicRelease* self = static_cast<BtMusicRelease*>(arg);
-    self->run();
-    LockGuard g(self->mu_);
-    self->finished_ = true;
+    for (;;) {
+        uint64_t gen;
+        {
+            LockGuard g(self->mu_);
+            gen = self->release_gen_;
+        }
+        self->run();
+        LockGuard g(self->mu_);
+        if (self->stopping_ || self->release_gen_ == gen) {
+            self->finished_ = true;
+            return;
+        }
+    }
 }
 
 int BtMusicRelease::onMessage(DbusConnection* /*conn*/, DbusMessage* msg, void* arg) {
@@ -174,9 +189,10 @@ void BtMusicRelease::handle(DbusMessage* msg) {
     api_.message_iter_get_basic(&it, &instance);
 
     // No address in the log. Function 1 is a serial link, 2 calls, 4 music.
-    CARPLAY_LOG_INFO("bt_music", "car Bluetooth: function %llu %s (status %u, reason %u)",
-                     static_cast<unsigned long long>(function), up ? "connected" : "disconnected",
-                     static_cast<unsigned>(status), static_cast<unsigned>(reason));
+    CARPLAY_LOG_INFO("bt_music", "car Bluetooth: function %llu inst %u %s (status %u, reason %u)",
+                     static_cast<unsigned long long>(function), static_cast<unsigned>(instance),
+                     up ? "connected" : "disconnected", static_cast<unsigned>(status),
+                     static_cast<unsigned>(reason));
     if (up) {
         policy_.onConnected(function, instance, status);
     } else if (policy_.onDisconnected(function, instance, status, addr, monotonicMillis())) {
@@ -213,12 +229,16 @@ bool BtMusicRelease::send(BtMusicPolicy::Action action) {
          api_.message_iter_append_basic(&it, kTypeByte, &instance) != 0 &&
          api_.connection_send(conn_, m, NULL) != 0;
     api_.message_unref(m);
+    if (ok && api_.connection_flush != NULL) {
+        api_.connection_flush(conn_);
+    }
     CARPLAY_LOG_INFO("bt_music", "asked the car to %s Bluetooth music%s",
                      connect ? "connect" : "disconnect", ok ? "" : ": not sent");
     return ok;
 }
 
 void BtMusicRelease::run() {
+    policy_ = BtMusicPolicy();
     void* lib = NULL;
     std::string error;
     if (api_override_ != NULL) {
@@ -264,16 +284,19 @@ void BtMusicRelease::run() {
         }
         const BtMusicPolicy::Action action = policy_.next(now, stopping);
         if (action != BtMusicPolicy::kNone) {
-            send(action);
-            if (action == BtMusicPolicy::kDisconnect) {
+            const bool sent = send(action);
+            if (action == BtMusicPolicy::kDisconnect && sent) {
                 last_drop = now;
+            } else if (action == BtMusicPolicy::kConnect && stopping) {
+                leave_at = now;
             }
         }
-        if (!api_.connection_read_write_dispatch(conn_, kTurnMs)) {
+        const bool done = stopping && now >= leave_at && !policy_.dropped();
+        if (!api_.connection_read_write_dispatch(conn_, done ? 0 : kTurnMs)) {
             CARPLAY_LOG_WARN("bt_music", "system bus closed");
             break;
         }
-        if (stopping && now >= leave_at && !policy_.dropped()) {
+        if (done && !policy_.dropped()) {
             break;
         }
     }

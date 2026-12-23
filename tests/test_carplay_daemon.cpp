@@ -4208,6 +4208,302 @@ TEST_CASE(daemonReleasesBluetoothMusicOnlyWithCarSpeakers) {
     }
 }
 
+#ifndef _WIN32
+struct BtOrderState {
+    plat::Mutex mu;
+    std::vector<std::string> events;
+    plat::DbusHandleMessageFn filter_fn;
+    void* filter_ud;
+    bool disconnect_sent;
+    bool disconnect_pushed;
+
+    BtOrderState()
+        : filter_fn(NULL), filter_ud(NULL), disconnect_sent(false), disconnect_pushed(false) {}
+
+    bool hasEvent(const char* ev) const {
+        for (size_t i = 0; i < events.size(); ++i) {
+            if (events[i] == ev) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void record(const char* ev) {
+        plat::LockGuard g(mu);
+        events.push_back(ev);
+    }
+};
+
+BtOrderState* g_bt_order = NULL;
+
+struct BtOrderMsg {
+    std::string member;
+    bool is_signal;
+    std::string sig;
+    uint8_t addr[6];
+    BtOrderMsg() : is_signal(false) { memset(addr, 0x22, sizeof(addr)); }
+};
+
+struct BtOrderIter {
+    BtOrderMsg* m;
+    int idx;
+};
+
+void btOrderErrInit(plat::DbusErrorRaw* e) { if (e != NULL) memset(e, 0, sizeof(*e)); }
+plat::dbus_bool_raw btOrderErrIsSet(const plat::DbusErrorRaw*) { return 0U; }
+plat::DbusConnection* btOrderBusGet(int, plat::DbusErrorRaw*) {
+    return reinterpret_cast<plat::DbusConnection*>(g_bt_order);
+}
+void btOrderNoopConn(plat::DbusConnection*) {}
+void btOrderNoopConnBool(plat::DbusConnection*, plat::dbus_bool_raw) {}
+void btOrderAddMatch(plat::DbusConnection*, const char*, plat::DbusErrorRaw*) {}
+plat::dbus_bool_raw btOrderAddFilter(plat::DbusConnection*,
+                                     plat::DbusHandleMessageFn fn,
+                                     void* ud,
+                                     plat::DbusFreeFn) {
+    plat::LockGuard g(g_bt_order->mu);
+    g_bt_order->filter_fn = fn;
+    g_bt_order->filter_ud = ud;
+    return 1U;
+}
+void btOrderRemoveFilter(plat::DbusConnection*, plat::DbusHandleMessageFn, void*) {
+    plat::LockGuard g(g_bt_order->mu);
+    g_bt_order->filter_fn = NULL;
+    g_bt_order->filter_ud = NULL;
+}
+plat::DbusMessage* btOrderNewCall(const char*, const char*, const char*, const char* method) {
+    BtOrderMsg* m = new BtOrderMsg();
+    m->member = method != NULL ? method : "";
+    return reinterpret_cast<plat::DbusMessage*>(m);
+}
+void btOrderUnref(plat::DbusMessage* dm) { delete reinterpret_cast<BtOrderMsg*>(dm); }
+void btOrderSetNoReply(plat::DbusMessage*, plat::dbus_bool_raw) {}
+void btOrderIterInitAppend(plat::DbusMessage* dm, plat::DbusMessageIterRaw* it) {
+    BtOrderIter* bi = reinterpret_cast<BtOrderIter*>(it);
+    bi->m = reinterpret_cast<BtOrderMsg*>(dm);
+    bi->idx = 0;
+}
+plat::dbus_bool_raw btOrderIterOpen(plat::DbusMessageIterRaw*, int, const char*,
+                                    plat::DbusMessageIterRaw*) { return 1U; }
+plat::dbus_bool_raw btOrderIterClose(plat::DbusMessageIterRaw*, plat::DbusMessageIterRaw*) { return 1U; }
+plat::dbus_bool_raw btOrderIterAppendArr(plat::DbusMessageIterRaw*, int, const void*, int) { return 1U; }
+plat::dbus_bool_raw btOrderIterAppendBasic(plat::DbusMessageIterRaw*, int, const void*) { return 1U; }
+plat::dbus_bool_raw btOrderSend(plat::DbusConnection*, plat::DbusMessage* dm, uint32_t*) {
+    BtOrderMsg* m = reinterpret_cast<BtOrderMsg*>(dm);
+    if (m->member == "BtApplDeviceDisconnectReq") {
+        plat::LockGuard g(g_bt_order->mu);
+        g_bt_order->events.push_back("bt_disconnect");
+        g_bt_order->disconnect_sent = true;
+    } else if (m->member == "BtApplDeviceConnectReq") {
+        g_bt_order->record("bt_connect");
+    }
+    return 1U;
+}
+plat::dbus_bool_raw btOrderIsSignal(plat::DbusMessage* dm, const char*, const char* name) {
+    BtOrderMsg* m = reinterpret_cast<BtOrderMsg*>(dm);
+    return (m->is_signal && name != NULL && m->member == name) ? 1U : 0U;
+}
+plat::dbus_bool_raw btOrderHasSig(plat::DbusMessage* dm, const char* s) {
+    BtOrderMsg* m = reinterpret_cast<BtOrderMsg*>(dm);
+    return (s != NULL && m->sig == s) ? 1U : 0U;
+}
+plat::dbus_bool_raw btOrderIterInit(plat::DbusMessage* dm, plat::DbusMessageIterRaw* it) {
+    BtOrderIter* bi = reinterpret_cast<BtOrderIter*>(it);
+    bi->m = reinterpret_cast<BtOrderMsg*>(dm);
+    bi->idx = 0;
+    return 1U;
+}
+plat::dbus_bool_raw btOrderIterNext(plat::DbusMessageIterRaw* it) {
+    ++reinterpret_cast<BtOrderIter*>(it)->idx;
+    return 1U;
+}
+void btOrderIterGetBasic(plat::DbusMessageIterRaw* it, void* out) {
+    BtOrderIter* bi = reinterpret_cast<BtOrderIter*>(it);
+    if (bi->idx == 0 || bi->idx == 2 || bi->idx == 4) {
+        *static_cast<uint8_t*>(out) = 0U;
+    } else if (bi->idx == 3) {
+        *static_cast<uint64_t*>(out) = 4ULL;
+    }
+}
+void btOrderIterRecurse(plat::DbusMessageIterRaw* it, plat::DbusMessageIterRaw* sub) {
+    *reinterpret_cast<BtOrderIter*>(sub) = *reinterpret_cast<BtOrderIter*>(it);
+}
+void btOrderIterGetArr(plat::DbusMessageIterRaw* it, void* val, int* len) {
+    BtOrderIter* bi = reinterpret_cast<BtOrderIter*>(it);
+    *static_cast<const uint8_t**>(val) = bi->m->addr;
+    *len = 6;
+}
+plat::dbus_bool_raw btOrderDispatch(plat::DbusConnection* conn, int) {
+    plat::DbusHandleMessageFn fn = NULL;
+    void* ud = NULL;
+    bool push = false;
+    {
+        plat::LockGuard g(g_bt_order->mu);
+        if (g_bt_order->disconnect_sent && !g_bt_order->disconnect_pushed) {
+            g_bt_order->disconnect_pushed = true;
+            fn = g_bt_order->filter_fn;
+            ud = g_bt_order->filter_ud;
+            push = (fn != NULL);
+        }
+    }
+    if (push) {
+        BtOrderMsg sig;
+        sig.is_signal = true;
+        sig.member = "BtApplDeviceDisconnectInd";
+        sig.sig = "yayyty";
+        fn(conn, reinterpret_cast<plat::DbusMessage*>(&sig), ud);
+        g_bt_order->record("bt_dropped");
+    } else {
+        ::usleep(10000);
+    }
+    return 1U;
+}
+
+class OrderRouteRunner : public plat::AudioRouteRunner {
+public:
+    explicit OrderRouteRunner(BtOrderState& st) : st_(st), refuse_(false) {}
+    void setRefuse(bool r) { refuse_ = r; }
+    virtual plat::AudioRouteResult run(bool build, uint16_t, std::string&) {
+        st_.record(build ? "route_build" : "route_remove");
+        return (build && refuse_) ? plat::kAudioRouteRefused : plat::kAudioRouteGranted;
+    }
+private:
+    BtOrderState& st_;
+    bool refuse_;
+};
+
+plat::DbusApi makeBtOrderDbusApi() {
+    plat::DbusApi api;
+    api.threads_init_default = &stubThreadsInit;
+    api.error_init = &btOrderErrInit;
+    api.error_is_set = &btOrderErrIsSet;
+    api.error_free = &btOrderErrInit;
+    api.bus_get_private = &btOrderBusGet;
+    api.bus_add_match = &btOrderAddMatch;
+    api.connection_set_exit_on_disconnect = &btOrderNoopConnBool;
+    api.connection_close = &btOrderNoopConn;
+    api.connection_unref = &btOrderNoopConn;
+    api.connection_add_filter = &btOrderAddFilter;
+    api.connection_remove_filter = &btOrderRemoveFilter;
+    api.connection_send = &btOrderSend;
+    api.connection_read_write_dispatch = &btOrderDispatch;
+    api.message_new_method_call = &btOrderNewCall;
+    api.message_unref = &btOrderUnref;
+    api.message_set_no_reply = &btOrderSetNoReply;
+    api.message_is_signal = &btOrderIsSignal;
+    api.message_has_signature = &btOrderHasSig;
+    api.message_iter_init = &btOrderIterInit;
+    api.message_iter_next = &btOrderIterNext;
+    api.message_iter_get_basic = &btOrderIterGetBasic;
+    api.message_iter_recurse = &btOrderIterRecurse;
+    api.message_iter_get_fixed_array = &btOrderIterGetArr;
+    api.message_iter_init_append = &btOrderIterInitAppend;
+    api.message_iter_open_container = &btOrderIterOpen;
+    api.message_iter_close_container = &btOrderIterClose;
+    api.message_iter_append_fixed_array = &btOrderIterAppendArr;
+    api.message_iter_append_basic = &btOrderIterAppendBasic;
+    return api;
+}
+
+// Issue #51: daemon stop must remove vMOST route 0x315 before reconnecting Bluetooth music, and
+// falling back from refused Car speakers must stop dropping Bluetooth music.
+TEST_CASE(daemonGivesBackBtMusicAfterRouteShutdownAndOnFallback) {
+    // 1. On daemon.stop(), route_remove must precede bt_connect.
+    {
+        BtOrderState st;
+        g_bt_order = &st;
+        const std::string dir = makeTempDir("daemon_bt_order");
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.enable_audio = true;
+        cfg.audio_over_bluetooth = false;
+        cfg.vmost_audio_route = true;
+        cfg.own_audio_source = true;
+        cfg.release_bt_music = true;
+        cfg.audio_config.media_device = "entertainment";
+        cfg.audio_config.alt_device = "carplay_alt";
+        cfg.settings_restart_file = plat::joinPath(dir, "restart");
+
+        OrderRouteRunner runner(st);
+        const plat::DbusApi api = makeBtOrderDbusApi();
+        plat::CarPlayDaemon daemon(cfg);
+        daemon.setAudioRouteRunnerForTest(&runner);
+        daemon.setBtMusicDbusForTest(&api);
+        REQUIRE(daemon.start());
+        REQUIRE(daemon.audioRoutes() != NULL);
+
+        daemon.audioRoutes()->acquire(plat::kAudioRouteMedia);
+        REQUIRE(daemon.audioRoutes()->waitIdle(2000U));
+
+        carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+        daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
+        for (int i = 0; i < 200; ++i) {
+            {
+                plat::LockGuard g(st.mu);
+                if (st.hasEvent("bt_dropped")) {
+                    break;
+                }
+            }
+            ::usleep(10000);
+        }
+        daemon.stop();
+
+        size_t idx_remove = st.events.size();
+        size_t idx_connect = st.events.size();
+        for (size_t i = 0; i < st.events.size(); ++i) {
+            if (st.events[i] == "route_remove") idx_remove = i;
+            if (st.events[i] == "bt_connect") idx_connect = i;
+        }
+        REQUIRE(idx_remove < st.events.size());
+        REQUIRE(idx_connect < st.events.size());
+        CHECK(idx_remove < idx_connect);
+        g_bt_order = NULL;
+        removeTempDir(dir);
+    }
+
+    // 2. After Car speakers are refused (speakers_off_), disableBluetooth must not drop BT music.
+    {
+        BtOrderState st;
+        g_bt_order = &st;
+        const std::string dir = makeTempDir("daemon_bt_fallback");
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.enable_audio = true;
+        cfg.audio_over_bluetooth = false;
+        cfg.vmost_audio_route = true;
+        cfg.own_audio_source = true;
+        cfg.release_bt_music = true;
+        cfg.audio_config.media_device = "entertainment";
+        cfg.audio_config.alt_device = "carplay_alt";
+        cfg.settings_restart_file = plat::joinPath(dir, "restart");
+
+        OrderRouteRunner runner(st);
+        runner.setRefuse(true);
+        const plat::DbusApi api = makeBtOrderDbusApi();
+        plat::CarPlayDaemon daemon(cfg);
+        daemon.setAudioRouteRunnerForTest(&runner);
+        daemon.setBtMusicDbusForTest(&api);
+        REQUIRE(daemon.start());
+        REQUIRE(daemon.audioRoutes() != NULL);
+
+        daemon.audioRoutes()->acquire(plat::kAudioRouteMedia);
+        const int64_t dl = plat::monotonicMillis() + 3000;
+        while (plat::monotonicMillis() < dl && !plat::pathExists(cfg.settings_restart_file)) {
+            daemon.reactor().runOnce(10);
+        }
+        REQUIRE(plat::pathExists(cfg.settings_restart_file));
+
+        carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+        daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
+        ::usleep(100000);
+        daemon.stop();
+
+        CHECK(!st.hasEvent("bt_disconnect"));
+        g_bt_order = NULL;
+        removeTempDir(dir);
+    }
+}
+#endif
+
 TEST_CASE(daemonLogsModesAndDisableBluetoothWithoutMacs) {
     typedef carplay::bplist::Value Value;
     const std::string dir = makeTempDir("daemon_cmd_log");

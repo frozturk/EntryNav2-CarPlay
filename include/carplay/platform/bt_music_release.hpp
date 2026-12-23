@@ -70,9 +70,10 @@ private:
     DbusConnection* conn_;
     BtMusicPolicy policy_;  // worker thread only
     Mutex mu_;
-    bool wanted_;    // under mu_
-    bool stopping_;  // under mu_
-    bool finished_;  // under mu_
+    bool wanted_;           // under mu_
+    bool stopping_;         // under mu_
+    bool finished_;         // under mu_
+    uint64_t release_gen_;  // under mu_
     Thread thread_;
 };
 

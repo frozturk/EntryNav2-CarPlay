@@ -99,6 +99,7 @@ struct DbusApi {
     dbus_bool_raw (*connection_send)(DbusConnection* conn,
                                      DbusMessage* msg,
                                      uint32_t* serial_out);
+    void (*connection_flush)(DbusConnection* conn);  // optional: resolved when present in libdbus-1
     DbusMessage* (*connection_send_with_reply_and_block)(DbusConnection* conn,
                                                          DbusMessage* msg,
                                                          int timeout_ms,

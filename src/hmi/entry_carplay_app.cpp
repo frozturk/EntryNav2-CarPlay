@@ -2481,35 +2481,17 @@ bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
     }
 }
 
-#ifndef _WIN32
-pthread_mutex_t g_voice_mu = PTHREAD_MUTEX_INITIALIZER;
-#endif
-/// Never waits. iDrive's (un)register calls take its dispatcher's lock while this one is held, and
-/// iDrive may hold that lock while it calls us: waiting here could freeze iDrive for good.
-class VoiceTryLock {
-public:
-    VoiceTryLock() : held_(true) {
-#ifndef _WIN32
-        held_ = pthread_mutex_trylock(&g_voice_mu) == 0;
-#endif
-    }
-    ~VoiceTryLock() {
-#ifndef _WIN32
-        if (held_) {
-            pthread_mutex_unlock(&g_voice_mu);
-        }
-#endif
-    }
-    bool held() const { return held_; }
+// ---- iDrive's own use of the wheel's voice key, set aside while CarPlay is on screen (#32) ----
+// iDrive's voice dialog and its phone voice control listen to CHmiMFLControllerEvent on iDrive's proc
+// unit. They are taken off and given back only inside a press of the voice key, by a listener of our
+// own, so always on iDrive's thread and inside its dispatcher, which puts a removal off until the
+// event is over (EntryNav2-Android-Auto, hmiapp/voice_key.hpp, tried on software 202402191339). Both
+// ignore a short press and act on its release or on the long press that follows. Never change the
+// list from our callbacks or the status poll: that waits for iDrive's dispatcher lock on another
+// thread. Suspected, not proven, in iDrive's restart after a driving mode change on 2026-12-23.
 
-private:
-    VoiceTryLock(const VoiceTryLock&);
-    VoiceTryLock& operator=(const VoiceTryLock&);
-    bool held_;
-};
-
-/// Set without the lock: from then on the listeners are only given back.
-volatile bool g_voice_finalized = false;
+/// Whether CarPlay's picture has the screen. Written by any callback, read at a press.
+volatile bool g_voice_carplay_on_top = false;
 
 typedef void (*ProcUnitEventFn)(void* unit,
                                 void* target,
@@ -2523,12 +2505,13 @@ struct VoiceListenerState {
     bool available;
     bool speech_detached;
     bool a4a_detached;
-    bool logged_unprobed;
+    bool listening;  // our own listener is registered
     bool logged_speech_null;
     bool logged_call_fail;
     void* proc_unit;
     ProcUnitEventFn reg_fn;
     ProcUnitEventFn unreg_fn;
+    const void* event_vptr;  // what the first word of a CHmiMFLControllerEvent holds
     const uint16_t* event_group;
     void* speech_fn;
     void** speech_inst_ptr;
@@ -2539,17 +2522,16 @@ struct VoiceListenerState {
 
 VoiceListenerState g_voice = {
     false, false, false, false, false, false, false,
-    NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL
+    NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL
 };
+char g_voice_listener_target;  // only its address is used, as our listener's object
 
 void resetVoiceListenerStateForTest() {
-    VoiceTryLock lock;
-    if (!lock.held()) {
-        return;
-    }
-    g_voice_finalized = false;
+    g_voice_carplay_on_top = false;
     memset(&g_voice, 0, sizeof(g_voice));
 }
+
+void onWheelKeyEvent(void* target, const void* event);
 
 void* voiceResolveSym(const char* name) {
 #ifdef _WIN32
@@ -2646,16 +2628,36 @@ void* resolveA4AVoiceSessionOnce(void* s_a4_fn,
 #endif
 }
 
-/// Probes and caches iDrive's proc unit and voice-listener pointers.
+bool callProcUnitEvent(bool attach, void* target, void* fn_ptr) {
+#ifdef _WIN32
+    (void)attach;
+    (void)target;
+    (void)fn_ptr;
+    return false;
+#else
+    ProcUnitEventFn call_fn = attach ? g_voice.reg_fn : g_voice.unreg_fn;
+    if (!g_voice.available || !g_voice.proc_unit || !target || !fn_ptr || !call_fn ||
+        !g_voice.event_group) {
+        if (!g_voice.logged_call_fail) {
+            g_voice.logged_call_fail = true;
+            appLog("voice_key: proc unit call skipped (avail=%d unit=%p target=%p fn=%p call=%d "
+                   "group=%p)",
+                   g_voice.available ? 1 : 0, g_voice.proc_unit, target, fn_ptr,
+                   call_fn != NULL ? 1 : 0, static_cast<const void*>(g_voice.event_group));
+        }
+        return false;
+    }
+    call_fn(g_voice.proc_unit, target, reinterpret_cast<uintptr_t>(fn_ptr), 0,
+            static_cast<unsigned>(*g_voice.event_group), 0xFFFFU);
+    return true;
+#endif
+}
+
+/// Probes and caches iDrive's proc unit and voice-listener pointers, and registers our listener.
 /// Must be called from appOnInit() on HmiMain3D's CHmiAppProcUnit thread: getHmiProcUnit()
 /// and CPluginInstanceCacheTLS are thread-local and return null in posted tasks / RHMI callbacks.
 void initVoiceListenerApi() {
-    VoiceTryLock lock;
-    if (lock.held() && g_voice_finalized) {
-        g_voice_finalized = false;  // iDrive made the app again: look everything up afresh
-        memset(&g_voice, 0, sizeof(g_voice));
-    }
-    if (!lock.held() || g_voice.probed) {
+    if (g_voice.probed) {
         return;
     }
     g_voice.probed = true;
@@ -2668,6 +2670,7 @@ void initVoiceListenerApi() {
     }
     void* s_pu = voiceResolveSym("_Z14getHmiProcUnitv");
     void* s_eg = voiceResolveSym("_ZN22CHmiMFLControllerEvent10EVENTGROUPE");
+    void* s_ev_vt = voiceResolveSym("_ZTV22CHmiMFLControllerEvent");
     void* s_sp_fn = voiceResolveSym(
         "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent");
     void* s_sp_in = voiceResolveSym(
@@ -2681,7 +2684,7 @@ void initVoiceListenerApi() {
     void* s_a4_req = voiceResolveSym(
         "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI19IDevA4AVoiceSessionEEvv");
 
-    if (!s_pu || !s_eg || !s_sp_fn || !s_sp_in || !s_reg || !s_unreg) {
+    if (!s_pu || !s_eg || !s_ev_vt || !s_sp_fn || !s_sp_in || !s_reg || !s_unreg) {
         char missing[256];
         size_t pos = 0U;
         missing[0] = '\0';
@@ -2691,6 +2694,7 @@ void initVoiceListenerApi() {
         } req_syms[] = {
             {s_pu, "getHmiProcUnit"},
             {s_eg, "CHmiMFLControllerEvent::EVENTGROUP"},
+            {s_ev_vt, "CHmiMFLControllerEvent vtable"},
             {s_sp_fn, "Speech::CDevControllerInteraction::onMFLControllerEvent"},
             {s_sp_in, "TDeviceSingleton<Speech::CDevControllerInteraction>::s_pInstance"},
             {s_reg, "CHmiProcUnit::doRegisterEvent"},
@@ -2737,6 +2741,7 @@ void initVoiceListenerApi() {
     g_voice.proc_unit = unit;
     memcpy(&g_voice.reg_fn, &vtbl[9], sizeof(g_voice.reg_fn));
     memcpy(&g_voice.unreg_fn, &vtbl[10], sizeof(g_voice.unreg_fn));
+    g_voice.event_vptr = static_cast<void**>(s_ev_vt) + 2;  // past offset to top and type info
     g_voice.event_group = event_group;
     g_voice.speech_fn = s_sp_fn;
     g_voice.speech_inst_ptr = static_cast<void**>(s_sp_in);
@@ -2747,6 +2752,8 @@ void initVoiceListenerApi() {
     g_voice.a4a_inst =
         resolveA4AVoiceSessionOnce(s_a4_fn, s_bn, s_a4_req, a4a_reason, sizeof(a4a_reason));
     g_voice.available = true;
+    g_voice.listening =
+        callProcUnitEvent(true, &g_voice_listener_target, reinterpret_cast<void*>(&onWheelKeyEvent));
     appLog("voice_key: ready (unit=%p group=0x%x speech_inst=%p a4a_inst=%p%s)",
            g_voice.proc_unit,
            static_cast<unsigned>(*g_voice.event_group),
@@ -2756,50 +2763,14 @@ void initVoiceListenerApi() {
 #endif
 }
 
-bool callProcUnitEventLocked(bool attach, void* target, void* fn_ptr) {
-#ifdef _WIN32
-    (void)attach;
-    (void)target;
-    (void)fn_ptr;
-    return false;
-#else
-    ProcUnitEventFn call_fn = attach ? g_voice.reg_fn : g_voice.unreg_fn;
-    if (!g_voice.available || !g_voice.proc_unit || !target || !fn_ptr || !call_fn ||
-        !g_voice.event_group) {
-        if (!g_voice.logged_call_fail) {
-            g_voice.logged_call_fail = true;
-            appLog("voice_key: proc unit call skipped (avail=%d unit=%p target=%p fn=%p call=%d "
-                   "group=%p)",
-                   g_voice.available ? 1 : 0, g_voice.proc_unit, target, fn_ptr,
-                   call_fn != NULL ? 1 : 0, static_cast<const void*>(g_voice.event_group));
-        }
-        return false;
-    }
-    call_fn(g_voice.proc_unit, target, reinterpret_cast<uintptr_t>(fn_ptr), 0,
-            static_cast<unsigned>(*g_voice.event_group), 0xFFFFU);
-    return true;
-#endif
-}
-
-void syncVoiceListenersLocked(bool want_speech_detached, bool want_a4a_detached) {
-    if (!g_voice.probed) {
-        if ((want_speech_detached || want_a4a_detached) && !g_voice.logged_unprobed) {
-            g_voice.logged_unprobed = true;
-            appLog("voice_key: sync called before onInit; keeping iDrive voice listener");
-        }
-        return;
-    }
-    if (!g_voice.available) {
-        return;
-    }
-    if (g_voice_finalized && (want_speech_detached || want_a4a_detached)) {
-        return;
-    }
-    if (want_speech_detached != g_voice.speech_detached) {
-        void* const cur_inst = g_voice.speech_inst_ptr ? *g_voice.speech_inst_ptr : NULL;
-        if (want_speech_detached) {
+/// Takes iDrive's two listeners off or gives them back. Only inside a press of the voice key, or once
+/// our own listener is off.
+void setIdriveVoiceAside(bool aside) {
+    if (aside != g_voice.speech_detached) {
+        void* const cur_inst = *g_voice.speech_inst_ptr;
+        if (aside) {
             if (cur_inst != NULL) {
-                if (callProcUnitEventLocked(false, cur_inst, g_voice.speech_fn)) {
+                if (callProcUnitEvent(false, cur_inst, g_voice.speech_fn)) {
                     g_voice.speech_detached = true;
                     g_voice.speech_detached_inst = cur_inst;
                     appLog("voice_key: speech listener detached");
@@ -2810,63 +2781,64 @@ void syncVoiceListenersLocked(bool want_speech_detached, bool want_a4a_detached)
                        "keeping iDrive voice listener");
             }
         } else {
-            void* const target =
-                (cur_inst != NULL &&
-                 (g_voice.speech_detached_inst == NULL || cur_inst == g_voice.speech_detached_inst))
-                    ? cur_inst
-                    : NULL;
-            if (target != NULL) {
-                if (callProcUnitEventLocked(true, target, g_voice.speech_fn)) {
-                    g_voice.speech_detached = false;
-                    g_voice.speech_detached_inst = NULL;
-                    appLog("voice_key: speech listener attached");
-                }
-            } else {
-                g_voice.speech_detached = false;
-                g_voice.speech_detached_inst = NULL;
+            // Another object since then registered itself: the old one must not come back.
+            if (cur_inst != NULL && cur_inst == g_voice.speech_detached_inst &&
+                callProcUnitEvent(true, cur_inst, g_voice.speech_fn)) {
+                appLog("voice_key: speech listener attached");
             }
+            g_voice.speech_detached = false;
+            g_voice.speech_detached_inst = NULL;
         }
     }
-    if (want_a4a_detached != g_voice.a4a_detached && g_voice.a4a_fn != NULL) {
-        if (g_voice.a4a_inst != NULL) {
-            if (callProcUnitEventLocked(!want_a4a_detached, g_voice.a4a_inst, g_voice.a4a_fn)) {
-                g_voice.a4a_detached = want_a4a_detached;
-                appLog("voice_key: a4a listener %s", want_a4a_detached ? "detached" : "attached");
-            }
-        } else if (!want_a4a_detached) {
-            g_voice.a4a_detached = false;
-        }
+    if (aside != g_voice.a4a_detached && g_voice.a4a_fn != NULL && g_voice.a4a_inst != NULL &&
+        callProcUnitEvent(!aside, g_voice.a4a_inst, g_voice.a4a_fn)) {
+        g_voice.a4a_detached = aside;
+        appLog("voice_key: a4a listener %s", aside ? "detached" : "attached");
     }
 }
 
-void syncVoiceListeners(bool want_speech_detached, bool want_a4a_detached) {
-    VoiceTryLock lock;
-    if (!lock.held()) {
-        return;  // another thread is at it: the next status poll puts it right within a second
+/// A short press of the voice key: CHmiMFLControllerEvent holds the key at +0x18, pressed at +0x1c and
+/// long at +0x24 (read there by CDevControllerInteraction::onMFLControllerEvent, 0x30253fc, and
+/// CDevA4AVoiceSession::onMFLEvent, 0x36a0146).
+bool isVoiceKeyPress(const void* event) {
+    static const uint32_t kVoiceKey = 0x3aU;
+    if (event == NULL || g_voice.event_vptr == NULL) {
+        return false;
     }
-    syncVoiceListenersLocked(want_speech_detached, want_a4a_detached);
-    __sync_synchronize();
-    if (g_voice_finalized) {
-        syncVoiceListenersLocked(false, false);  // the app went away meanwhile
+    const char* const e = static_cast<const char*>(event);
+    const void* vptr = NULL;
+    uint32_t key = 0U;
+    memcpy(&vptr, e, sizeof(vptr));
+    if (vptr != g_voice.event_vptr) {
+        return false;
+    }
+    memcpy(&key, e + 0x18, sizeof(key));
+    return key == kVoiceKey && e[0x1c] != 0 && e[0x24] == 0;
+}
+
+/// Our own listener: called by iDrive's dispatcher, on iDrive's thread, with each wheel key.
+void onWheelKeyEvent(void*, const void* event) {
+    try {
+        if (isVoiceKeyPress(event)) {
+            const bool aside = g_voice_carplay_on_top;
+            if (aside != g_voice.speech_detached) {
+                appLog("voice_key: press, CarPlay %s", aside ? "on screen" : "not on screen");
+            }
+            setIdriveVoiceAside(aside);
+        }
+    } catch (...) {
+        appLog("onWheelKeyEvent: caught unexpected exception");
     }
 }
 
 void teardownVoiceListeners() {
-    g_voice_finalized = true;
-    __sync_synchronize();
-    for (int i = 0; i < 20; ++i) {
-        {
-            VoiceTryLock lock;
-            if (lock.held()) {
-                syncVoiceListenersLocked(false, false);
-                return;
-            }
-        }
-#ifndef _WIN32
-        usleep(5000);
-#endif
+    if (g_voice.listening) {
+        // Once this returns, our listener is neither running nor called again.
+        callProcUnitEvent(false, &g_voice_listener_target,
+                          reinterpret_cast<void*>(&onWheelKeyEvent));
+        setIdriveVoiceAside(false);
     }
-    // Still held after 100 ms: that thread sees the flag and gives the listeners back itself.
+    memset(&g_voice, 0, sizeof(g_voice));  // iDrive may make the app again
 }
 
 bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
@@ -2878,8 +2850,7 @@ bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
             g_page_visible = visible;
             logTouchAction(g_touch.shown(visible, g_hold.pictureKeptAside(), &touchPortKeptOnce));
         }
-        const bool on_top = visible ? g_hold.pictureOnTop(readCurrentServiceState()) : false;
-        syncVoiceListeners(on_top, on_top);
+        g_voice_carplay_on_top = visible && g_hold.pictureOnTop(readCurrentServiceState());
         return true;
     } catch (...) {
         appLog("onCarPlayVisible: caught unexpected exception");
@@ -2984,7 +2955,7 @@ bool onGearChanged(void*, const BmwBasicStringU16& value) {
                 sendControl(g_control_name, msg);
             }
             if (g_hold.pictureKeptAside()) {
-                syncVoiceListeners(false, false);
+                g_voice_carplay_on_top = false;
             }
         }
         return true;
@@ -3004,7 +2975,7 @@ bool onPdcChanged(void*, const BmwBasicStringU16& value) {
             g_last_pdc = pdc;
             g_hold.pdcChanged(pdc);
             if (g_hold.pictureKeptAside()) {
-                syncVoiceListeners(false, false);
+                g_voice_carplay_on_top = false;
             }
         }
         return true;
@@ -3021,7 +2992,7 @@ void announceDriveMode(int mode) {
     snprintf(msg, sizeof(msg), "drivemode %d", mode);
     sendControl(g_control_name, msg);
     g_hold.driveModeChanged(monoSeconds());
-    syncVoiceListeners(false, false);
+    appLog("drive mode %d: CarPlay makes room for iDrive's popup", mode);
 }
 
 bool onScreenChanged(void*, const BmwBasicStringU16& value) {
@@ -3127,6 +3098,7 @@ bool onDriveModeProp(int prop, const BmwBasicStringU16& value) {
     if (!change) {
         return true;
     }
+    appLog("drive mode %d -> %d", was, v);
     const DriveModePopupSetting popup = readDriveModePopup();
     if (!driveModePopupExpected(popup.setting, popup.forced)) {
         appLog("drive mode change: iDrive driving mode popup is off; CarPlay stays on screen");
@@ -3330,7 +3302,7 @@ void statusRun(void*) {
 
         g_hold.poll(d, monoSeconds());
         const bool on_top = g_hold.pictureOnTop(d);
-        syncVoiceListeners(on_top, on_top);
+        g_voice_carplay_on_top = on_top;
         {
             TouchLock lock;
             logTouchAction(g_touch.poll(g_page_visible, on_top, &touchPortKeptOnce));

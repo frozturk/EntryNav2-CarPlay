@@ -4691,6 +4691,7 @@ struct MockVoiceEnv {
     bool bad_vtbl_layout;
     bool missing_speech_sym;
     bool missing_reg_sym;
+    bool missing_event_vtbl;
     bool a4a_missing;
     bool a4a_null_initially;
     int get_proc_unit_calls;
@@ -4698,6 +4699,10 @@ struct MockVoiceEnv {
     uint16_t event_group;
     void* speech_inst;
     void* a4a_target_obj;
+    void* event_vtbl[4];  // CHmiMFLControllerEvent's: offset to top, type info, functions
+    void* app_target;     // the app's own wheel key listener, kept out of `calls`
+    uintptr_t app_fn;
+    unsigned app_changes;
     void* proc_unit_vtbl[16];
     void* proc_unit_obj;
     void* cache_vtbl[4];
@@ -4716,6 +4721,7 @@ struct MockVoiceEnv {
           bad_vtbl_layout(false),
           missing_speech_sym(false),
           missing_reg_sym(false),
+          missing_event_vtbl(false),
           a4a_missing(false),
           a4a_null_initially(true),
           get_proc_unit_calls(0),
@@ -4723,10 +4729,14 @@ struct MockVoiceEnv {
           event_group(0x1cffU),
           speech_inst(&speech_dummy),
           a4a_target_obj(&a4a_dummy),
+          app_target(NULL),
+          app_fn(0U),
+          app_changes(0U),
           proc_unit_obj(NULL),
           cache_obj(NULL),
           speech_dummy(1),
           a4a_dummy(2) {
+        memset(event_vtbl, 0, sizeof(event_vtbl));
         memset(proc_unit_vtbl, 0, sizeof(proc_unit_vtbl));
         memset(cache_vtbl, 0, sizeof(cache_vtbl));
         memset(a4a_tls_entry.pad, 0, sizeof(a4a_tls_entry.pad));
@@ -4736,12 +4746,27 @@ struct MockVoiceEnv {
 
 MockVoiceEnv* g_mock_voice = NULL;
 
+bool isIdriveVoiceTarget(const void* target) {
+    return target == &g_mock_voice->speech_dummy || target == &g_mock_voice->a4a_dummy;
+}
+
 void mockProcUnitRegister(void* unit,
                           void* target,
                           uintptr_t fn_ptr,
                           intptr_t adj,
                           unsigned group,
                           unsigned subtype) {
+    if (g_mock_voice != NULL && !isIdriveVoiceTarget(target)) {
+        CHECK(g_mock_voice->on_hmi_thread);
+        CHECK(g_mock_voice->app_target == NULL);
+        CHECK_EQ(static_cast<unsigned>(g_mock_voice->event_group), group);
+        CHECK_EQ(0xFFFFU, subtype);
+        CHECK(adj == 0);
+        g_mock_voice->app_target = target;
+        g_mock_voice->app_fn = fn_ptr;
+        ++g_mock_voice->app_changes;
+        return;
+    }
     if (g_mock_voice != NULL) {
         VoiceCallRecord rec;
         rec.attach = true;
@@ -4755,39 +4780,18 @@ void mockProcUnitRegister(void* unit,
     }
 }
 
-// iDrive holds its dispatcher's lock while it calls the app: a callback that arrives while the app
-// is inside an (un)register call must come back without waiting for that call to end.
-struct CallbackDuringCall {
-    const plat::BmwActionDelegate* cb;
-    plat::BmwParcelStorage value;
-    volatile bool returned;
-};
-CallbackDuringCall* g_callback_during_call = NULL;
-
-void* runCallbackDuringCall(void* arg) {
-    CallbackDuringCall* c = static_cast<CallbackDuringCall*>(arg);
-    c->cb->stub(c->cb->object, c->value);
-    __sync_synchronize();
-    c->returned = true;
-    return NULL;
-}
-
 void mockProcUnitUnregister(void* unit,
                             void* target,
                             uintptr_t fn_ptr,
                             intptr_t adj,
                             unsigned group,
                             unsigned subtype) {
-    if (g_callback_during_call != NULL) {
-        CallbackDuringCall* const c = g_callback_during_call;
-        g_callback_during_call = NULL;
-        pthread_t t;
-        REQUIRE(pthread_create(&t, NULL, &runCallbackDuringCall, c) == 0);
-        pthread_detach(t);
-        for (int k = 0; k < 200 && !c->returned; ++k) {
-            usleep(10000);
-        }
-        CHECK(c->returned);
+    if (g_mock_voice != NULL && !isIdriveVoiceTarget(target)) {
+        CHECK_EQ(g_mock_voice->app_target, target);
+        CHECK(g_mock_voice->app_fn == fn_ptr);
+        g_mock_voice->app_target = NULL;
+        ++g_mock_voice->app_changes;
+        return;
     }
     if (g_mock_voice != NULL) {
         VoiceCallRecord rec;
@@ -4858,6 +4862,44 @@ void mockRequestA4A(void* entry) {
     }
 }
 
+/// One wheel key as iDrive's dispatcher hands it to the app, on iDrive's own thread.
+void wheelKeyEvent(MockVoiceEnv& venv, unsigned key, bool down, bool held, bool other_class = false) {
+    if (venv.app_target == NULL) {
+        return;
+    }
+    char event[0x40];
+    memset(event, 0, sizeof(event));
+    const void* const vptr = other_class ? &venv.event_vtbl[3] : &venv.event_vtbl[2];
+    memcpy(event, &vptr, sizeof(vptr));
+    const uint32_t key32 = key;
+    memcpy(event + 0x18, &key32, sizeof(key32));
+    event[0x1c] = down ? 1 : 0;
+    event[0x24] = held ? 1 : 0;
+    void (*handler)(void*, const void*) = NULL;
+    memcpy(&handler, &venv.app_fn, sizeof(handler));
+    venv.on_hmi_thread = true;
+    handler(venv.app_target, event);
+    venv.on_hmi_thread = false;
+}
+
+void voiceKeyPress(MockVoiceEnv& venv) {
+    wheelKeyEvent(venv, 0x3aU, true, false);
+}
+
+void checkVoiceCalls(MockVoiceEnv& venv, bool attach) {
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK_EQ(attach, venv.calls[0].attach);
+    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+    CHECK_EQ(attach, venv.calls[1].attach);
+    CHECK_EQ(venv.a4a_target_obj, venv.calls[1].target);
+    for (size_t i = 0U; i < 2U; ++i) {
+        CHECK(venv.calls[i].adj == 0);
+        CHECK_EQ(static_cast<unsigned>(0x1cffU), venv.calls[i].group);
+        CHECK_EQ(static_cast<unsigned>(0xFFFFU), venv.calls[i].subtype);
+    }
+    venv.calls.clear();
+}
+
 void mockSpeechOnMfl() {}
 void mockA4AOnMfl() {}
 
@@ -4873,6 +4915,9 @@ void* mockResolveVoiceSym(const char* name) {
     }
     if (strcmp(name, "_ZN22CHmiMFLControllerEvent10EVENTGROUPE") == 0) {
         return &g_mock_voice->event_group;
+    }
+    if (strcmp(name, "_ZTV22CHmiMFLControllerEvent") == 0) {
+        return g_mock_voice->missing_event_vtbl ? NULL : g_mock_voice->event_vtbl;
     }
     if (strcmp(name, "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent") == 0) {
         if (g_mock_voice->missing_speech_sym) {
@@ -4955,7 +5000,7 @@ void writeDaemonState(const std::string& state_file, const char* state, int over
 }
 #endif
 
-TEST_CASE(hmiVoiceListenerCachesProcUnitFromOnInitAndRestoresOnAllExitPaths) {
+TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
 #if !defined(_WIN32) && defined(__linux__)
     const std::string so_path = siblingBinaryPath("libEntryCarPlay.so");
     void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -5020,194 +5065,129 @@ TEST_CASE(hmiVoiceListenerCachesProcUnitFromOnInitAndRestoresOnAllExitPaths) {
     REQUIRE(vis != NULL);
     REQUIRE(cp_focus != NULL);
 
-    // 1. CarPlay comes on screen (overlay=1) in statusRun (off HMI thread -> getHmiProcUnit() would be NULL).
-    writeDaemonState(state_file, "connected", 1);
-    invokeRunnableObj(status_run);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
-    CHECK_EQ(static_cast<unsigned>(0x1cffU), venv.calls[0].group);
-    CHECK_EQ(static_cast<unsigned>(0xFFFFU), venv.calls[0].subtype);
-    CHECK(!venv.calls[1].attach);
-    CHECK_EQ(venv.a4a_target_obj, venv.calls[1].target);
-    CHECK_EQ(1, venv.get_proc_unit_calls);  // never called again off the HMI thread
-
-    // 2. CarPlay leaves screen via onCarPlayVisible(false) -> BOTH listeners given back.
+    CHECK(venv.app_target != NULL);
+    CHECK_EQ(1U, venv.app_changes);
     plat::BmwParcelStorage p_false;
     memset(&p_false, 0, sizeof(p_false));
     mockParcelCtorBool(&p_false, false);
     plat::BmwParcelStorage p_true;
     memset(&p_true, 0, sizeof(p_true));
+
+    // 1. CarPlay on screen: nothing changes until the voice key is pressed, then once.
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
     mockParcelCtorBool(&p_true, true);
-
-    venv.calls.clear();
-    vis->stub(vis->object, p_false);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(venv.calls[0].attach);
-    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
-    CHECK(venv.calls[1].attach);
-    CHECK_EQ(venv.a4a_target_obj, venv.calls[1].target);
-
-    // 3. onCarPlayVisible(true) + onCarPlayFocus(true) while connected & on screen -> detaches both again.
-    venv.calls.clear();
     vis->stub(vis->object, p_true);
     mockParcelCtorBool(&p_true, true);
     cp_focus->stub(cp_focus->object, p_true);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    CHECK(!venv.calls[1].attach);
+    CHECK(venv.calls.empty());
+    wheelKeyEvent(venv, 0x3bU, true, false);        // another key
+    wheelKeyEvent(venv, 0x3aU, true, true);         // held
+    wheelKeyEvent(venv, 0x3aU, false, false);       // released
+    wheelKeyEvent(venv, 0x3aU, true, false, true);  // another kind of event
+    CHECK(venv.calls.empty());
+    voiceKeyPress(venv);
+    checkVoiceCalls(venv, false);
+    wheelKeyEvent(venv, 0x3aU, false, false);
+    voiceKeyPress(venv);
+    CHECK(venv.calls.empty());
 
-    // 4. Reverse gear -> picture kept aside -> BOTH listeners given back immediately.
-    venv.calls.clear();
-    sendCds(mock_env, 0, "{\"gear\":2}");
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(venv.calls[0].attach);
-    CHECK(venv.calls[1].attach);
-
-    // Park assist on in reverse, then leave reverse + park assist ends -> picture back on top.
-    sendCds(mock_env, 1, "{\"PDCStatus\":1}");
-    sendCds(mock_env, 0, "{\"gear\":5}");
-    sendCds(mock_env, 1, "{\"PDCStatus\":2}");
-    venv.calls.clear();
-    invokeRunnableObj(status_run);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    CHECK(!venv.calls[1].attach);
-
-    // 5. PDC active -> BOTH listeners given back immediately.
-    venv.calls.clear();
-    sendCds(mock_env, 1, "{\"PDCStatus\":1}");
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(venv.calls[0].attach);
-    CHECK(venv.calls[1].attach);
-
-    // PDC ends -> detaches again.
-    sendCds(mock_env, 1, "{\"PDCStatus\":2}");
-    venv.calls.clear();
-    invokeRunnableObj(status_run);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    CHECK(!venv.calls[1].attach);
-
-    // 6. Driving mode change -> BOTH listeners given back immediately.
+    // 2. A driving mode change with its popup leaves iDrive's listeners alone (2026-12-23 restart).
     sendCds(mock_env, 6, "{\"mode\":3}");  // baseline
-    venv.calls.clear();
-    sendCds(mock_env, 6, "{\"mode\":4}");  // mode change -> announceDriveMode
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(venv.calls[0].attach);
-    CHECK(venv.calls[1].attach);
-
-    // Back on screen on next statusRun -> detaches again.
-    venv.calls.clear();
+    sendCds(mock_env, 6, "{\"mode\":4}");
+    sendCds(mock_env, 2, "{\"visibleContext\":1695}");
+    cp_focus->stub(cp_focus->object, p_false);
+    mockParcelCtorBool(&p_false, false);
     invokeRunnableObj(status_run);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    CHECK(!venv.calls[1].attach);
-
-    // 7. Overlay=0 (daemon stepped aside) -> BOTH listeners given back on statusRun.
-    writeDaemonState(state_file, "connected", 0);
-    venv.calls.clear();
-    invokeRunnableObj(status_run);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(venv.calls[0].attach);
-    CHECK(venv.calls[1].attach);
-
-    // Back on screen (overlay=1) -> detaches again.
-    writeDaemonState(state_file, "connected", 1);
-    venv.calls.clear();
-    invokeRunnableObj(status_run);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    CHECK(!venv.calls[1].attach);
-
-    // 8. Daemon disconnects (idle) -> BOTH listeners given back on statusRun.
-    writeDaemonState(state_file, "idle", 0);
-    venv.calls.clear();
-    invokeRunnableObj(status_run);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(venv.calls[0].attach);
-    CHECK(venv.calls[1].attach);
-
-    // Back on screen -> detaches again.
-    writeDaemonState(state_file, "connected", 1);
-    venv.calls.clear();
-    invokeRunnableObj(status_run);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    CHECK(!venv.calls[1].attach);
-
-    // A callback on another thread while the app is inside iDrive's unregister call does not wait.
-    vis->stub(vis->object, p_false);
-    mockParcelCtorBool(&p_true, true);
-    vis->stub(vis->object, p_true);
-    writeDaemonState(state_file, "connected", 0);
-    invokeRunnableObj(status_run);
-    writeDaemonState(state_file, "connected", 1);
-    static CallbackDuringCall during;
-    during.cb = vis;
-    memset(&during.value, 0, sizeof(during.value));
-    mockParcelCtorBool(&during.value, true);
-    during.returned = false;
-    g_callback_during_call = &during;
-    invokeRunnableObj(status_run);
-    CHECK(g_callback_during_call == NULL);  // the detach did happen
-    CHECK(during.returned);
-
-    // 9. appOnFinalize -> BOTH listeners given back, and late statusRun does NOT re-detach.
-    venv.calls.clear();
-    on_finalize_hook(app);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(venv.calls[0].attach);
-    CHECK(venv.calls[1].attach);
-
-    venv.calls.clear();
+    sendCds(mock_env, 6, "{\"mode\":3}");  // a second press of the switch
     invokeRunnableObj(status_run);
     CHECK(venv.calls.empty());
-    info->destroy(app);
+    CHECK(readAppLogText(dir).find("drive mode 3 -> 4") != std::string::npos);
+    sendCds(mock_env, 2, "{\"visibleContext\":50004}");
+    mockParcelCtorBool(&p_true, true);
+    cp_focus->stub(cp_focus->object, p_true);
+    invokeRunnableObj(status_run);
+    CHECK(venv.calls.empty());
 
-    // 8. destroyApp called WITHOUT appOnFinalize while detached -> STILL gives both back!
-    venv.calls.clear();
-    venv.get_proc_unit_calls = 0;
-    venv.a4a_req_calls = 0;
-    venv.a4a_tls_entry.inst = NULL;
-    mock_env.posted_runnables.clear();
-    set_api(&api, dir.c_str(), "test-voice-ctrl2", state_file.c_str(), &opts);
-    void* app2 = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
-    REQUIRE(app2 != NULL);
-    void** vtbl2 = *reinterpret_cast<void***>(app2);
-    memcpy(&on_init_hook, &vtbl2[22], sizeof(on_init_hook));
-    venv.on_hmi_thread = true;
-    REQUIRE(on_init_hook(app2));
-    venv.on_hmi_thread = false;
-    REQUIRE(mock_env.posted_runnables.size() >= 2U);
-    writeDaemonState(state_file, "connected", 1);
-    invokeRunnableObj(mock_env.posted_runnables[1]);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    CHECK(!venv.calls[1].attach);
+    // 3. Every way off the screen: given back at the next press, not before; then set aside again.
+    for (int way = 0; way < 5; ++way) {
+        if (way == 0) {
+            vis->stub(vis->object, p_false);
+        } else if (way == 1) {
+            sendCds(mock_env, 0, "{\"gear\":2}");
+        } else if (way == 2) {
+            sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+        } else {
+            writeDaemonState(state_file, way == 3 ? "connected" : "idle", 0);
+            invokeRunnableObj(status_run);
+        }
+        CHECK(venv.calls.empty());
+        voiceKeyPress(venv);
+        checkVoiceCalls(venv, true);
 
-    venv.calls.clear();
-    info->destroy(app2);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+        if (way == 0) {
+            mockParcelCtorBool(&p_true, true);
+            vis->stub(vis->object, p_true);
+        } else if (way == 1) {  // out of reverse through park assist, as on the road
+            sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+            sendCds(mock_env, 0, "{\"gear\":5}");
+            sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+        } else if (way == 2) {
+            sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+        } else {
+            writeDaemonState(state_file, "connected", 1);
+        }
+        invokeRunnableObj(status_run);
+        CHECK(venv.calls.empty());
+        voiceKeyPress(venv);
+        checkVoiceCalls(venv, false);
+    }
+
+    // 4. iDrive replaced its speech object: the old one is not registered again.
+    writeDaemonState(state_file, "connected", 0);
+    invokeRunnableObj(status_run);
+    venv.speech_inst = NULL;
+    voiceKeyPress(venv);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
     CHECK(venv.calls[0].attach);
-    CHECK(venv.calls[1].attach);
-
-    // iDrive makes the app again in the same process: looked up afresh, and it works again.
-    mock_env.posted_runnables.clear();
-    void* app3 = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
-    REQUIRE(app3 != NULL);
-    venv.get_proc_unit_calls = 0;
-    venv.on_hmi_thread = true;
-    REQUIRE(on_init_hook(app3));
-    venv.on_hmi_thread = false;
-    CHECK_EQ(1, venv.get_proc_unit_calls);
-    REQUIRE(mock_env.posted_runnables.size() >= 2U);
+    CHECK_EQ(venv.a4a_target_obj, venv.calls[0].target);
     venv.calls.clear();
-    invokeRunnableObj(mock_env.posted_runnables[1]);
-    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
-    CHECK(!venv.calls[0].attach);
-    info->destroy(app3);
-    CHECK_EQ(static_cast<size_t>(4U), venv.calls.size());
+    venv.speech_inst = &venv.speech_dummy;
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+    voiceKeyPress(venv);
+    checkVoiceCalls(venv, false);
+
+    // 5. appOnFinalize takes the app's own listener off and gives both back; a late poll does nothing.
+    on_finalize_hook(app);
+    checkVoiceCalls(venv, true);
+    CHECK(venv.app_target == NULL);
+    invokeRunnableObj(status_run);
+    info->destroy(app);
+    CHECK(venv.calls.empty());
+    CHECK_EQ(2U, venv.app_changes);
+
+    // 6. destroyApp without appOnFinalize does the same, and iDrive can make the app again.
+    for (int round = 0; round < 2; ++round) {
+        mock_env.posted_runnables.clear();
+        venv.get_proc_unit_calls = 0;
+        void* again = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(again != NULL);
+        void** again_vtbl = *reinterpret_cast<void***>(again);
+        memcpy(&on_init_hook, &again_vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(again));
+        venv.on_hmi_thread = false;
+        CHECK_EQ(1, venv.get_proc_unit_calls);
+        CHECK(venv.app_target != NULL);
+        REQUIRE(mock_env.posted_runnables.size() >= 2U);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        voiceKeyPress(venv);
+        checkVoiceCalls(venv, false);
+        info->destroy(again);
+        checkVoiceCalls(venv, true);
+        CHECK(venv.app_target == NULL);
+    }
 
     set_api(NULL, NULL, NULL, NULL, NULL);
     g_mock_voice = NULL;
@@ -5245,6 +5225,7 @@ TEST_CASE(hmiVoiceListenerLogsEachFailurePathOnce) {
         MockVoiceEnv venv;
         venv.missing_speech_sym = true;
         venv.missing_reg_sym = true;
+        venv.missing_event_vtbl = true;
         initMockVoiceEnv(venv);
         g_mock_voice = &venv;
 
@@ -5273,7 +5254,9 @@ TEST_CASE(hmiVoiceListenerLogsEachFailurePathOnce) {
         CHECK_EQ(static_cast<size_t>(1U), countText(log, "voice_key: unavailable; missing symbols:"));
         CHECK(log.find("Speech::CDevControllerInteraction::onMFLControllerEvent") != std::string::npos);
         CHECK(log.find("CHmiProcUnit::doRegisterEvent") != std::string::npos);
+        CHECK(log.find("CHmiMFLControllerEvent vtable") != std::string::npos);
         CHECK(venv.calls.empty());
+        CHECK_EQ(0U, venv.app_changes);
         info->destroy(app);
         removeTempDir(dir);
     }
@@ -5369,7 +5352,7 @@ TEST_CASE(hmiVoiceListenerLogsEachFailurePathOnce) {
         removeTempDir(dir);
     }
 
-    // Subcase D: speech singleton NULL initially -> logged once across polls, then works when non-NULL;
+    // Subcase D: speech singleton NULL initially -> logged once across presses, then works when non-NULL;
     // also a4a missing -> logged in ready line, does not block speech.
     {
         const std::string dir = makeTempDir("hmi_voice_null_inst");
@@ -5407,7 +5390,8 @@ TEST_CASE(hmiVoiceListenerLogsEachFailurePathOnce) {
 
         writeDaemonState(state_file, "connected", 1);
         invokeRunnableObj(mock_env.posted_runnables[1]);
-        invokeRunnableObj(mock_env.posted_runnables[1]);
+        voiceKeyPress(venv);
+        voiceKeyPress(venv);
         CHECK(venv.calls.empty());
         const std::string log = readAppLogText(dir);
         CHECK_EQ(static_cast<size_t>(1U),
@@ -5416,7 +5400,7 @@ TEST_CASE(hmiVoiceListenerLogsEachFailurePathOnce) {
 
         // Once singleton appears, speech detaches cleanly.
         venv.speech_inst = &venv.speech_dummy;
-        invokeRunnableObj(mock_env.posted_runnables[1]);
+        voiceKeyPress(venv);
         REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
         CHECK(!venv.calls[0].attach);
         CHECK_EQ(venv.speech_inst, venv.calls[0].target);

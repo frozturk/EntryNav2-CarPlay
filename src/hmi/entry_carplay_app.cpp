@@ -87,6 +87,8 @@ const char* g_settings_restart_file = contract::kSettingsRestartFile;
 const char* g_car_source_file = contract::kCarSourceFile;
 const char* g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
 const char* g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
+const char* g_voice_version_file = "/etc/version";
+void* (*g_voice_resolve_sym)(const char*) = NULL;
 const char* g_stop_file = contract::kServiceStop;
 const char* g_service_bin = contract::kService;
 const char* g_supervisor_bin = contract::kSupervisor;
@@ -328,6 +330,8 @@ void resetPluginConfigToDefaults() {
     g_car_source_file = contract::kCarSourceFile;
     g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
     g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
+    g_voice_version_file = "/etc/version";
+    g_voice_resolve_sym = NULL;
     g_stop_file = contract::kServiceStop;
     g_service_bin = contract::kService;
     g_supervisor_bin = contract::kSupervisor;
@@ -353,8 +357,11 @@ void clearPendingStop() {
     g_stop_child_gen = 0ULL;
 }
 
+void resetVoiceListenerStateForTest();
+
 void resetSessionRuntimeState() {
     clearPendingStop();
+    resetVoiceListenerStateForTest();
     g_restart_after_stop = false;
     g_settings_restart = false;
     g_menu_return_posted = false;
@@ -2474,23 +2481,78 @@ bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
     }
 }
 
+#ifndef _WIN32
+pthread_mutex_t g_voice_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+class VoiceLock {
+public:
+    VoiceLock() {
+#ifndef _WIN32
+        pthread_mutex_lock(&g_voice_mu);
+#endif
+    }
+    ~VoiceLock() {
+#ifndef _WIN32
+        pthread_mutex_unlock(&g_voice_mu);
+#endif
+    }
+
+private:
+    VoiceLock(const VoiceLock&);
+    VoiceLock& operator=(const VoiceLock&);
+};
+
+typedef void (*ProcUnitEventFn)(void* unit,
+                                void* target,
+                                uintptr_t fn_ptr,
+                                intptr_t adj,
+                                unsigned group,
+                                unsigned subtype);
+
 struct VoiceListenerState {
     bool probed;
     bool available;
+    bool finalized;
     bool speech_detached;
     bool a4a_detached;
-    void* (*get_proc_unit)();
+    bool logged_unprobed;
+    bool logged_speech_null;
+    bool logged_call_fail;
+    void* proc_unit;
+    ProcUnitEventFn reg_fn;
+    ProcUnitEventFn unreg_fn;
     const uint16_t* event_group;
     void* speech_fn;
     void** speech_inst_ptr;
+    void* speech_detached_inst;
     void* a4a_fn;
-    void* (*by_name)(const char*);
+    void* a4a_inst;
 };
 
-VoiceListenerState g_voice = {false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL};
+VoiceListenerState g_voice = {
+    false, false, false, false, false, false, false, false,
+    NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL
+};
+
+void resetVoiceListenerStateForTest() {
+    VoiceLock lock;
+    memset(&g_voice, 0, sizeof(g_voice));
+}
+
+void* voiceResolveSym(const char* name) {
+#ifdef _WIN32
+    (void)name;
+    return NULL;
+#else
+    if (g_voice_resolve_sym != NULL) {
+        return g_voice_resolve_sym(name);
+    }
+    return dlsym(RTLD_DEFAULT, name);
+#endif
+}
 
 bool isFirmwareAfter2018() {
-    FILE* f = fopen("/etc/version", "r");
+    FILE* f = fopen(g_voice_version_file, "r");
     if (f == NULL) {
         appLog("voice_key: /etc/version unreadable; keeping iDrive voice listener");
         return false;
@@ -2514,111 +2576,244 @@ bool isFirmwareAfter2018() {
     return true;
 }
 
-void initVoiceListenerApi() {
-    if (g_voice.probed) {
-        return;
-    }
-    g_voice.probed = true;
-#ifndef _WIN32
-    if (g_fw_injected) {
-        return;
-    }
-    if (!isFirmwareAfter2018()) {
-        return;
-    }
-    void* s_pu = dlsym(RTLD_DEFAULT, "_Z14getHmiProcUnitv");
-    void* s_eg = dlsym(RTLD_DEFAULT, "_ZN22CHmiMFLControllerEvent10EVENTGROUPE");
-    void* s_sp_fn = dlsym(RTLD_DEFAULT, "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent");
-    void* s_sp_in = dlsym(RTLD_DEFAULT, "_ZN16TDeviceSingletonIN6Speech25CDevControllerInteractionEE11s_pInstanceE");
-    void* s_a4_fn = dlsym(RTLD_DEFAULT, "_ZN19CDevA4AVoiceSession10onMFLEventEPK9CHmiEvent");
-    void* s_bn = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
-    if (!s_pu || !s_eg || !s_sp_fn || !s_sp_in) {
-        return;
-    }
-    memcpy(&g_voice.get_proc_unit, &s_pu, sizeof(g_voice.get_proc_unit));
-    g_voice.event_group = static_cast<const uint16_t*>(s_eg);
-    g_voice.speech_fn = s_sp_fn;
-    g_voice.speech_inst_ptr = static_cast<void**>(s_sp_in);
-    g_voice.a4a_fn = s_a4_fn;
-    if (s_bn != NULL) {
-        memcpy(&g_voice.by_name, &s_bn, sizeof(g_voice.by_name));
-    }
-    g_voice.available = true;
-#endif
-}
-
-bool callProcUnitEvent(bool attach, void* target, void* fn_ptr) {
+/// Resolves IDevA4AVoiceSession from HmiMain3D's per-thread instance cache.
+/// Must be called only on iDrive's CHmiAppProcUnit thread (appOnInit), never from a posted task.
+void* resolveA4AVoiceSessionOnce(void* s_a4_fn,
+                                 void* s_bn,
+                                 void* s_a4_req,
+                                 char* reason,
+                                 size_t reason_sz) {
 #ifdef _WIN32
-    (void)attach;
-    (void)target;
-    (void)fn_ptr;
-    return false;
-#else
-    if (!g_voice.available || !target || !fn_ptr || !g_voice.get_proc_unit || !g_voice.event_group) {
-        return false;
+    (void)s_a4_fn;
+    (void)s_bn;
+    (void)s_a4_req;
+    if (reason != NULL && reason_sz > 0U) {
+        reason[0] = '\0';
     }
-    void* const unit = g_voice.get_proc_unit();
-    void** const vtbl = unit ? *reinterpret_cast<void***>(unit) : NULL;
-    const size_t slot = attach ? 9U : 10U;
-    if (vtbl == NULL || vtbl[slot] == NULL) {
-        return false;
-    }
-    struct BmwMemberFn {
-        uintptr_t ptr;
-        ptrdiff_t adj;
-    };
-    typedef void (*ProcUnitEventFn)(void* unit, void* target, BmwMemberFn fn,
-                                    uint16_t group, uint16_t subtype);
-    ProcUnitEventFn call_fn = NULL;
-    memcpy(&call_fn, &vtbl[slot], sizeof(call_fn));
-    BmwMemberFn mfn;
-    mfn.ptr = reinterpret_cast<uintptr_t>(fn_ptr);
-    mfn.adj = 0;
-    call_fn(unit, target, mfn, *g_voice.event_group, 0xFFFFU);
-    return true;
-#endif
-}
-
-void* resolveA4AVoiceSession() {
-#ifdef _WIN32
     return NULL;
 #else
-    if (!g_voice.by_name) {
+    if (s_a4_fn == NULL) {
+        snprintf(reason, reason_sz, " (missing CDevA4AVoiceSession::onMFLEvent)");
         return NULL;
     }
+    if (s_bn == NULL) {
+        snprintf(reason, reason_sz, " (missing getInstanceCacheByIdentifier)");
+        return NULL;
+    }
+    typedef void* (*CacheByNameFn)(const char* name);
     typedef void* (*CacheEntryFn)(void* cache);
-    void* const cache = g_voice.by_name("IDevA4AVoiceSession");
+    typedef void (*RequestFn)(void* entry);
+    CacheByNameFn by_name = NULL;
+    memcpy(&by_name, &s_bn, sizeof(by_name));
+    void* const cache = by_name("IDevA4AVoiceSession");
     void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
     if (cache_vtbl == NULL || cache_vtbl[2] == NULL) {
+        snprintf(reason, reason_sz, " (IDevA4AVoiceSession cache=%p unavailable)", cache);
         return NULL;
     }
     CacheEntryFn get_entry = NULL;
     memcpy(&get_entry, &cache_vtbl[2], sizeof(get_entry));
     void* const entry = get_entry(cache);
     if (entry == NULL) {
+        snprintf(reason, reason_sz, " (IDevA4AVoiceSession TLS entry null)");
         return NULL;
     }
     void** const inst = reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
+    if (*inst == NULL && s_a4_req != NULL) {
+        RequestFn req = NULL;
+        memcpy(&req, &s_a4_req, sizeof(req));
+        req(entry);
+    }
+    if (*inst == NULL) {
+        snprintf(reason, reason_sz, " (IDevA4AVoiceSession instance null%s)",
+                 s_a4_req == NULL ? ", request symbol missing" : "");
+        return NULL;
+    }
+    reason[0] = '\0';
     return *inst;
 #endif
 }
 
-void syncVoiceListeners(bool want_speech_detached, bool want_a4a_detached) {
-    initVoiceListenerApi();
+/// Probes and caches iDrive's proc unit and voice-listener pointers.
+/// Must be called from appOnInit() on HmiMain3D's CHmiAppProcUnit thread: getHmiProcUnit()
+/// and CPluginInstanceCacheTLS are thread-local and return null in posted tasks / RHMI callbacks.
+void initVoiceListenerApi() {
+    VoiceLock lock;
+    if (g_voice.probed) {
+        return;
+    }
+    g_voice.probed = true;
+#ifndef _WIN32
+    if (g_fw_injected && g_voice_resolve_sym == NULL) {
+        return;
+    }
+    if (!isFirmwareAfter2018()) {
+        return;
+    }
+    void* s_pu = voiceResolveSym("_Z14getHmiProcUnitv");
+    void* s_eg = voiceResolveSym("_ZN22CHmiMFLControllerEvent10EVENTGROUPE");
+    void* s_sp_fn = voiceResolveSym(
+        "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent");
+    void* s_sp_in = voiceResolveSym(
+        "_ZN16TDeviceSingletonIN6Speech25CDevControllerInteractionEE11s_pInstanceE");
+    void* s_reg = voiceResolveSym(
+        "_ZN12CHmiProcUnit15doRegisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt");
+    void* s_unreg = voiceResolveSym(
+        "_ZN12CHmiProcUnit17doUnregisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt");
+    void* s_a4_fn = voiceResolveSym("_ZN19CDevA4AVoiceSession10onMFLEventEPK9CHmiEvent");
+    void* s_bn = voiceResolveSym("_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
+    void* s_a4_req = voiceResolveSym(
+        "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI19IDevA4AVoiceSessionEEvv");
+
+    if (!s_pu || !s_eg || !s_sp_fn || !s_sp_in || !s_reg || !s_unreg) {
+        char missing[256];
+        size_t pos = 0U;
+        missing[0] = '\0';
+        const struct {
+            void* sym;
+            const char* name;
+        } req_syms[] = {
+            {s_pu, "getHmiProcUnit"},
+            {s_eg, "CHmiMFLControllerEvent::EVENTGROUP"},
+            {s_sp_fn, "Speech::CDevControllerInteraction::onMFLControllerEvent"},
+            {s_sp_in, "TDeviceSingleton<Speech::CDevControllerInteraction>::s_pInstance"},
+            {s_reg, "CHmiProcUnit::doRegisterEvent"},
+            {s_unreg, "CHmiProcUnit::doUnregisterEvent"},
+        };
+        for (size_t i = 0U; i < sizeof(req_syms) / sizeof(req_syms[0]); ++i) {
+            if (req_syms[i].sym == NULL) {
+                const int n = snprintf(missing + pos, sizeof(missing) - pos, "%s%s",
+                                       pos > 0U ? ", " : "", req_syms[i].name);
+                if (n > 0 && static_cast<size_t>(n) < sizeof(missing) - pos) {
+                    pos += static_cast<size_t>(n);
+                }
+            }
+        }
+        appLog("voice_key: unavailable; missing symbols: %s", missing);
+        return;
+    }
+
+    typedef void* (*GetProcUnitFn)();
+    GetProcUnitFn get_proc_unit = NULL;
+    memcpy(&get_proc_unit, &s_pu, sizeof(get_proc_unit));
+    void* const unit = get_proc_unit();
+    if (unit == NULL) {
+        appLog("voice_key: unavailable; getHmiProcUnit() returned null");
+        return;
+    }
+    const uint16_t* const event_group = static_cast<const uint16_t*>(s_eg);
+    if (*event_group == 0U) {
+        appLog("voice_key: unavailable; CHmiMFLControllerEvent::EVENTGROUP is 0");
+        return;
+    }
+    void** const vtbl = *reinterpret_cast<void***>(unit);
+    if (vtbl == NULL) {
+        appLog("voice_key: unavailable; proc unit %p vtable is null", unit);
+        return;
+    }
+    if (vtbl[9] != s_reg || vtbl[10] != s_unreg) {
+        appLog("voice_key: unavailable; proc unit vtable layout mismatch "
+               "(slot9=%p exp=%p, slot10=%p exp=%p)",
+               vtbl[9], s_reg, vtbl[10], s_unreg);
+        return;
+    }
+
+    g_voice.proc_unit = unit;
+    memcpy(&g_voice.reg_fn, &vtbl[9], sizeof(g_voice.reg_fn));
+    memcpy(&g_voice.unreg_fn, &vtbl[10], sizeof(g_voice.unreg_fn));
+    g_voice.event_group = event_group;
+    g_voice.speech_fn = s_sp_fn;
+    g_voice.speech_inst_ptr = static_cast<void**>(s_sp_in);
+    g_voice.a4a_fn = s_a4_fn;
+
+    char a4a_reason[96];
+    a4a_reason[0] = '\0';
+    g_voice.a4a_inst =
+        resolveA4AVoiceSessionOnce(s_a4_fn, s_bn, s_a4_req, a4a_reason, sizeof(a4a_reason));
+    g_voice.available = true;
+    appLog("voice_key: ready (unit=%p group=0x%x speech_inst=%p a4a_inst=%p%s)",
+           g_voice.proc_unit,
+           static_cast<unsigned>(*g_voice.event_group),
+           *g_voice.speech_inst_ptr,
+           g_voice.a4a_inst,
+           a4a_reason);
+#endif
+}
+
+bool callProcUnitEventLocked(bool attach, void* target, void* fn_ptr) {
+#ifdef _WIN32
+    (void)attach;
+    (void)target;
+    (void)fn_ptr;
+    return false;
+#else
+    ProcUnitEventFn call_fn = attach ? g_voice.reg_fn : g_voice.unreg_fn;
+    if (!g_voice.available || !g_voice.proc_unit || !target || !fn_ptr || !call_fn ||
+        !g_voice.event_group) {
+        if (!g_voice.logged_call_fail) {
+            g_voice.logged_call_fail = true;
+            appLog("voice_key: proc unit call skipped (avail=%d unit=%p target=%p fn=%p call=%d "
+                   "group=%p)",
+                   g_voice.available ? 1 : 0, g_voice.proc_unit, target, fn_ptr,
+                   call_fn != NULL ? 1 : 0, static_cast<const void*>(g_voice.event_group));
+        }
+        return false;
+    }
+    call_fn(g_voice.proc_unit, target, reinterpret_cast<uintptr_t>(fn_ptr), 0,
+            static_cast<unsigned>(*g_voice.event_group), 0xFFFFU);
+    return true;
+#endif
+}
+
+void syncVoiceListenersLocked(bool want_speech_detached, bool want_a4a_detached) {
+    if (!g_voice.probed) {
+        if ((want_speech_detached || want_a4a_detached) && !g_voice.logged_unprobed) {
+            g_voice.logged_unprobed = true;
+            appLog("voice_key: sync called before onInit; keeping iDrive voice listener");
+        }
+        return;
+    }
     if (!g_voice.available) {
         return;
     }
-    if (want_speech_detached != g_voice.speech_detached &&
-        g_voice.speech_inst_ptr != NULL && *g_voice.speech_inst_ptr != NULL) {
-        if (callProcUnitEvent(!want_speech_detached, *g_voice.speech_inst_ptr, g_voice.speech_fn)) {
-            g_voice.speech_detached = want_speech_detached;
-            appLog("voice_key: speech listener %s", want_speech_detached ? "detached" : "attached");
+    if (g_voice.finalized && (want_speech_detached || want_a4a_detached)) {
+        return;
+    }
+    if (want_speech_detached != g_voice.speech_detached) {
+        void* const cur_inst = g_voice.speech_inst_ptr ? *g_voice.speech_inst_ptr : NULL;
+        if (want_speech_detached) {
+            if (cur_inst != NULL) {
+                if (callProcUnitEventLocked(false, cur_inst, g_voice.speech_fn)) {
+                    g_voice.speech_detached = true;
+                    g_voice.speech_detached_inst = cur_inst;
+                    appLog("voice_key: speech listener detached");
+                }
+            } else if (!g_voice.logged_speech_null) {
+                g_voice.logged_speech_null = true;
+                appLog("voice_key: Speech::CDevControllerInteraction singleton is null; "
+                       "keeping iDrive voice listener");
+            }
+        } else {
+            void* const target =
+                (cur_inst != NULL &&
+                 (g_voice.speech_detached_inst == NULL || cur_inst == g_voice.speech_detached_inst))
+                    ? cur_inst
+                    : NULL;
+            if (target != NULL) {
+                if (callProcUnitEventLocked(true, target, g_voice.speech_fn)) {
+                    g_voice.speech_detached = false;
+                    g_voice.speech_detached_inst = NULL;
+                    appLog("voice_key: speech listener attached");
+                }
+            } else {
+                g_voice.speech_detached = false;
+                g_voice.speech_detached_inst = NULL;
+            }
         }
     }
     if (want_a4a_detached != g_voice.a4a_detached && g_voice.a4a_fn != NULL) {
-        void* const a4a_inst = resolveA4AVoiceSession();
-        if (a4a_inst != NULL) {
-            if (callProcUnitEvent(!want_a4a_detached, a4a_inst, g_voice.a4a_fn)) {
+        if (g_voice.a4a_inst != NULL) {
+            if (callProcUnitEventLocked(!want_a4a_detached, g_voice.a4a_inst, g_voice.a4a_fn)) {
                 g_voice.a4a_detached = want_a4a_detached;
                 appLog("voice_key: a4a listener %s", want_a4a_detached ? "detached" : "attached");
             }
@@ -2626,6 +2821,17 @@ void syncVoiceListeners(bool want_speech_detached, bool want_a4a_detached) {
             g_voice.a4a_detached = false;
         }
     }
+}
+
+void syncVoiceListeners(bool want_speech_detached, bool want_a4a_detached) {
+    VoiceLock lock;
+    syncVoiceListenersLocked(want_speech_detached, want_a4a_detached);
+}
+
+void teardownVoiceListeners() {
+    VoiceLock lock;
+    g_voice.finalized = true;
+    syncVoiceListenersLocked(false, false);
 }
 
 bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
@@ -2637,7 +2843,8 @@ bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
             g_page_visible = visible;
             logTouchAction(g_touch.shown(visible, g_hold.pictureKeptAside(), &touchPortKeptOnce));
         }
-        syncVoiceListeners(visible && !g_hold.pictureKeptAside(), g_voice.a4a_detached);
+        const bool on_top = visible ? g_hold.pictureOnTop(readCurrentServiceState()) : false;
+        syncVoiceListeners(on_top, on_top);
         return true;
     } catch (...) {
         appLog("onCarPlayVisible: caught unexpected exception");
@@ -2741,6 +2948,9 @@ bool onGearChanged(void*, const BmwBasicStringU16& value) {
                 snprintf(msg, sizeof(msg), "gear %d", gear);
                 sendControl(g_control_name, msg);
             }
+            if (g_hold.pictureKeptAside()) {
+                syncVoiceListeners(false, false);
+            }
         }
         return true;
     } catch (...) {
@@ -2758,6 +2968,9 @@ bool onPdcChanged(void*, const BmwBasicStringU16& value) {
             appLog("CDS sensors.PDCStatus = '%s' -> park assist %d", text, pdc);
             g_last_pdc = pdc;
             g_hold.pdcChanged(pdc);
+            if (g_hold.pictureKeptAside()) {
+                syncVoiceListeners(false, false);
+            }
         }
         return true;
     } catch (...) {
@@ -2773,6 +2986,7 @@ void announceDriveMode(int mode) {
     snprintf(msg, sizeof(msg), "drivemode %d", mode);
     sendControl(g_control_name, msg);
     g_hold.driveModeChanged(monoSeconds());
+    syncVoiceListeners(false, false);
 }
 
 bool onScreenChanged(void*, const BmwBasicStringU16& value) {
@@ -3080,10 +3294,11 @@ void statusRun(void*) {
         }
 
         g_hold.poll(d, monoSeconds());
-        syncVoiceListeners(g_hold.pictureOnTop(d), connected);
+        const bool on_top = g_hold.pictureOnTop(d);
+        syncVoiceListeners(on_top, on_top);
         {
             TouchLock lock;
-            logTouchAction(g_touch.poll(g_page_visible, g_hold.pictureOnTop(d), &touchPortKeptOnce));
+            logTouchAction(g_touch.poll(g_page_visible, on_top, &touchPortKeptOnce));
         }
         if (g_fw.post_runnable != NULL) {
             g_fw.post_runnable(g_run_app, &g_status_runnable, kStatusPollMs);
@@ -3140,6 +3355,7 @@ bool appOnInit(void* self) {
         const bool ok = (g_fw.on_init != NULL) ? g_fw.on_init(self) : true;
         g_run_app = self;
         writeVehicleCodingFiles();
+        initVoiceListenerApi();
         syncSettingsModels(self);
         makeRunnable(g_spin_runnable, &spinRun);
         makeRunnable(g_menu_return_runnable, &menuReturnRun);
@@ -3170,7 +3386,7 @@ void appOnError(void*, unsigned code, const BmwBasicStringChar& text) {
 
 void appOnFinalize(void* self) {
     try {
-        syncVoiceListeners(false, false);
+        teardownVoiceListeners();
         setHomeCarPlayBarVisible(false);
         g_run_app = NULL;
         {
@@ -3248,6 +3464,7 @@ void destroyApp(void* app) {
         if (!app) {
             return;
         }
+        teardownVoiceListeners();
         void** vt = *reinterpret_cast<void***>(app);
         if (vt != NULL && vt[1] != NULL) {
             void (*deleting_dtor)(void*) = NULL;
@@ -3367,6 +3584,14 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
                              test_opts->settings_restart_file, g_settings_restart_file);
             copyPathOverride(g_ddp_needs_reboot_file_buf, sizeof(g_ddp_needs_reboot_file_buf),
                              test_opts->ddp_needs_reboot_file, g_ddp_needs_reboot_file);
+            g_voice_version_file = "/etc/version";
+            g_voice_resolve_sym = NULL;
+            if (test_opts->voice_api != NULL) {
+                if (test_opts->voice_api->version_file != NULL) {
+                    g_voice_version_file = test_opts->voice_api->version_file;
+                }
+                g_voice_resolve_sym = test_opts->voice_api->resolve_sym;
+            }
             if (test_opts->stop_term_ms > 0L) {
                 g_stop_term_ms = test_opts->stop_term_ms;
             }

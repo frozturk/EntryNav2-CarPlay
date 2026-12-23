@@ -4846,6 +4846,741 @@ TEST_CASE(pdcMapKeyDriveModePopupAndAaCoexistence) {
     removeTempDir(dir);
 }
 
+#if !defined(_WIN32) && defined(__linux__)
+struct VoiceCallRecord {
+    bool attach;
+    void* unit;
+    void* target;
+    uintptr_t fn_ptr;
+    intptr_t adj;
+    unsigned group;
+    unsigned subtype;
+};
+
+struct MockVoiceEnv {
+    bool on_hmi_thread;
+    bool return_null_unit;
+    bool bad_vtbl_layout;
+    bool missing_speech_sym;
+    bool missing_reg_sym;
+    bool a4a_missing;
+    bool a4a_null_initially;
+    int get_proc_unit_calls;
+    int a4a_req_calls;
+    uint16_t event_group;
+    void* speech_inst;
+    void* a4a_target_obj;
+    void* proc_unit_vtbl[16];
+    void* proc_unit_obj;
+    void* cache_vtbl[4];
+    void* cache_obj;
+    struct {
+        char pad[8];
+        void* inst;
+    } a4a_tls_entry;
+    int speech_dummy;
+    int a4a_dummy;
+    std::vector<VoiceCallRecord> calls;
+
+    MockVoiceEnv()
+        : on_hmi_thread(false),
+          return_null_unit(false),
+          bad_vtbl_layout(false),
+          missing_speech_sym(false),
+          missing_reg_sym(false),
+          a4a_missing(false),
+          a4a_null_initially(true),
+          get_proc_unit_calls(0),
+          a4a_req_calls(0),
+          event_group(0x1cffU),
+          speech_inst(&speech_dummy),
+          a4a_target_obj(&a4a_dummy),
+          proc_unit_obj(NULL),
+          cache_obj(NULL),
+          speech_dummy(1),
+          a4a_dummy(2) {
+        memset(proc_unit_vtbl, 0, sizeof(proc_unit_vtbl));
+        memset(cache_vtbl, 0, sizeof(cache_vtbl));
+        memset(a4a_tls_entry.pad, 0, sizeof(a4a_tls_entry.pad));
+        a4a_tls_entry.inst = NULL;
+    }
+};
+
+MockVoiceEnv* g_mock_voice = NULL;
+
+void mockProcUnitRegister(void* unit,
+                          void* target,
+                          uintptr_t fn_ptr,
+                          intptr_t adj,
+                          unsigned group,
+                          unsigned subtype) {
+    if (g_mock_voice != NULL) {
+        VoiceCallRecord rec;
+        rec.attach = true;
+        rec.unit = unit;
+        rec.target = target;
+        rec.fn_ptr = fn_ptr;
+        rec.adj = adj;
+        rec.group = group;
+        rec.subtype = subtype;
+        g_mock_voice->calls.push_back(rec);
+    }
+}
+
+void mockProcUnitUnregister(void* unit,
+                            void* target,
+                            uintptr_t fn_ptr,
+                            intptr_t adj,
+                            unsigned group,
+                            unsigned subtype) {
+    if (g_mock_voice != NULL) {
+        VoiceCallRecord rec;
+        rec.attach = false;
+        rec.unit = unit;
+        rec.target = target;
+        rec.fn_ptr = fn_ptr;
+        rec.adj = adj;
+        rec.group = group;
+        rec.subtype = subtype;
+        g_mock_voice->calls.push_back(rec);
+    }
+}
+
+void mockProcUnitWrongSlot(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) {
+    // Must never be called when vtable layout check rejects the slot.
+    if (g_mock_voice != NULL) {
+        VoiceCallRecord rec;
+        rec.attach = false;
+        rec.unit = NULL;
+        rec.target = NULL;
+        rec.fn_ptr = 0xdeadbeefU;
+        rec.adj = 0;
+        rec.group = 0U;
+        rec.subtype = 0U;
+        g_mock_voice->calls.push_back(rec);
+    }
+}
+
+void* mockGetHmiProcUnit() {
+    if (g_mock_voice == NULL) {
+        return NULL;
+    }
+    ++g_mock_voice->get_proc_unit_calls;
+    if (!g_mock_voice->on_hmi_thread || g_mock_voice->return_null_unit) {
+        return NULL;
+    }
+    return &g_mock_voice->proc_unit_obj;
+}
+
+void* mockGetCacheEntry(void* cache) {
+    if (g_mock_voice == NULL || cache != &g_mock_voice->cache_obj) {
+        return NULL;
+    }
+    if (!g_mock_voice->on_hmi_thread) {
+        return NULL;
+    }
+    return &g_mock_voice->a4a_tls_entry;
+}
+
+void* mockCacheByName(const char* name) {
+    if (g_mock_voice == NULL || name == NULL || strcmp(name, "IDevA4AVoiceSession") != 0) {
+        return NULL;
+    }
+    if (g_mock_voice->a4a_missing) {
+        return NULL;
+    }
+    return &g_mock_voice->cache_obj;
+}
+
+void mockRequestA4A(void* entry) {
+    if (g_mock_voice == NULL || entry != &g_mock_voice->a4a_tls_entry) {
+        return;
+    }
+    ++g_mock_voice->a4a_req_calls;
+    if (g_mock_voice->on_hmi_thread && !g_mock_voice->a4a_missing) {
+        g_mock_voice->a4a_tls_entry.inst = g_mock_voice->a4a_target_obj;
+    }
+}
+
+void mockSpeechOnMfl() {}
+void mockA4AOnMfl() {}
+
+void* mockResolveVoiceSym(const char* name) {
+    if (g_mock_voice == NULL || name == NULL) {
+        return NULL;
+    }
+    if (strcmp(name, "_Z14getHmiProcUnitv") == 0) {
+        void* p = NULL;
+        void* (*fn)() = &mockGetHmiProcUnit;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN22CHmiMFLControllerEvent10EVENTGROUPE") == 0) {
+        return &g_mock_voice->event_group;
+    }
+    if (strcmp(name, "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent") == 0) {
+        if (g_mock_voice->missing_speech_sym) {
+            return NULL;
+        }
+        void* p = NULL;
+        void (*fn)() = &mockSpeechOnMfl;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN16TDeviceSingletonIN6Speech25CDevControllerInteractionEE11s_pInstanceE") == 0) {
+        return &g_mock_voice->speech_inst;
+    }
+    if (strcmp(name, "_ZN12CHmiProcUnit15doRegisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt") == 0) {
+        if (g_mock_voice->missing_reg_sym) {
+            return NULL;
+        }
+        void* p = NULL;
+        void (*fn)(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) = &mockProcUnitRegister;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN12CHmiProcUnit17doUnregisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt") == 0) {
+        void* p = NULL;
+        void (*fn)(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) = &mockProcUnitUnregister;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN19CDevA4AVoiceSession10onMFLEventEPK9CHmiEvent") == 0) {
+        if (g_mock_voice->a4a_missing) {
+            return NULL;
+        }
+        void* p = NULL;
+        void (*fn)() = &mockA4AOnMfl;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc") == 0) {
+        void* p = NULL;
+        void* (*fn)(const char*) = &mockCacheByName;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI19IDevA4AVoiceSessionEEvv") == 0) {
+        void* p = NULL;
+        void (*fn)(void*) = &mockRequestA4A;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    return NULL;
+}
+
+void initMockVoiceEnv(MockVoiceEnv& venv) {
+    void (*reg_fn)(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) =
+        venv.bad_vtbl_layout ? &mockProcUnitWrongSlot : &mockProcUnitRegister;
+    void (*unreg_fn)(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) =
+        &mockProcUnitUnregister;
+    memcpy(&venv.proc_unit_vtbl[9], &reg_fn, sizeof(reg_fn));
+    memcpy(&venv.proc_unit_vtbl[10], &unreg_fn, sizeof(unreg_fn));
+    venv.proc_unit_obj = venv.proc_unit_vtbl;
+
+    void* (*get_entry)(void*) = &mockGetCacheEntry;
+    memcpy(&venv.cache_vtbl[2], &get_entry, sizeof(get_entry));
+    venv.cache_obj = venv.cache_vtbl;
+    venv.a4a_tls_entry.inst = venv.a4a_null_initially ? NULL : venv.a4a_target_obj;
+}
+
+std::string readAppLogText(const std::string& dir) {
+    std::vector<uint8_t> bytes;
+    if (plat::readFileBounded(dir + "/app.log", 65536U, bytes) != plat::kFileReadOk) {
+        return std::string();
+    }
+    return std::string(reinterpret_cast<const char*>(&bytes[0]), bytes.size());
+}
+
+void writeDaemonState(const std::string& state_file, const char* state, int overlay) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s %d %d\n", state, static_cast<int>(getpid()), overlay);
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(buf), strlen(buf)));
+}
+#endif
+
+TEST_CASE(hmiVoiceListenerCachesProcUnitFromOnInitAndRestoresOnAllExitPaths) {
+#if !defined(_WIN32) && defined(__linux__)
+    const std::string so_path = siblingBinaryPath("libEntryCarPlay.so");
+    void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    SetApiFn set_api = NULL;
+    void* sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(sym != NULL);
+    memcpy(&set_api, &sym, sizeof(set_api));
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+
+    const std::string dir = makeTempDir("hmi_voice_listener");
+    const std::string state_file = dir + "/state";
+    const std::string version_file = dir + "/version";
+    const char ver[] = "202207190806\n";
+    REQUIRE(plat::writeFileAtomic(version_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+    MockBmwEnv mock_env;
+    g_mock_bmw = &mock_env;
+    plat::BmwFrameworkApi api;
+    initMockFrameworkApi(api, mock_env);
+
+    MockVoiceEnv venv;
+    initMockVoiceEnv(venv);
+    g_mock_voice = &venv;
+
+    plat::VoiceListenerTestApi vapi;
+    vapi.version_file = version_file.c_str();
+    vapi.resolve_sym = &mockResolveVoiceSym;
+    plat::EntryCarPlayTestOptions opts;
+    opts.voice_api = &vapi;
+    set_api(&api, dir.c_str(), "test-voice-ctrl", state_file.c_str(), &opts);
+
+    int dummy = 0;
+    void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app != NULL);
+    void** vtbl = *reinterpret_cast<void***>(app);
+    bool (*on_init_hook)(void*) = NULL;
+    void (*on_finalize_hook)(void*) = NULL;
+    memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+    memcpy(&on_finalize_hook, &vtbl[23], sizeof(on_finalize_hook));
+
+    // Only onInit runs on iDrive's CHmiAppProcUnit thread; posted tasks and RHMI callbacks do not.
+    venv.on_hmi_thread = true;
+    REQUIRE(on_init_hook(app));
+    venv.on_hmi_thread = false;
+
+    CHECK_EQ(1, venv.get_proc_unit_calls);
+    CHECK_EQ(1, venv.a4a_req_calls);
+    CHECK(readAppLogText(dir).find("voice_key: ready") != std::string::npos);
+
+    REQUIRE(mock_env.posted_runnables.size() >= 2U);
+    void* sub_run = mock_env.posted_runnables[0];
+    void* status_run = mock_env.posted_runnables[1];
+    invokeRunnableObj(sub_run);
+    REQUIRE(mock_env.cds_count >= 7U);
+    const plat::BmwActionDelegate* vis =
+        mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerVisible);
+    const plat::BmwActionDelegate* cp_focus =
+        mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerFocus);
+    REQUIRE(vis != NULL);
+    REQUIRE(cp_focus != NULL);
+
+    // 1. CarPlay comes on screen (overlay=1) in statusRun (off HMI thread -> getHmiProcUnit() would be NULL).
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+    CHECK_EQ(static_cast<unsigned>(0x1cffU), venv.calls[0].group);
+    CHECK_EQ(static_cast<unsigned>(0xFFFFU), venv.calls[0].subtype);
+    CHECK(!venv.calls[1].attach);
+    CHECK_EQ(venv.a4a_target_obj, venv.calls[1].target);
+    CHECK_EQ(1, venv.get_proc_unit_calls);  // never called again off the HMI thread
+
+    // 2. CarPlay leaves screen via onCarPlayVisible(false) -> BOTH listeners given back.
+    plat::BmwParcelStorage p_false;
+    memset(&p_false, 0, sizeof(p_false));
+    mockParcelCtorBool(&p_false, false);
+    plat::BmwParcelStorage p_true;
+    memset(&p_true, 0, sizeof(p_true));
+    mockParcelCtorBool(&p_true, true);
+
+    venv.calls.clear();
+    vis->stub(vis->object, p_false);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(venv.calls[0].attach);
+    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+    CHECK(venv.calls[1].attach);
+    CHECK_EQ(venv.a4a_target_obj, venv.calls[1].target);
+
+    // 3. onCarPlayVisible(true) + onCarPlayFocus(true) while connected & on screen -> detaches both again.
+    venv.calls.clear();
+    vis->stub(vis->object, p_true);
+    mockParcelCtorBool(&p_true, true);
+    cp_focus->stub(cp_focus->object, p_true);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    CHECK(!venv.calls[1].attach);
+
+    // 4. Reverse gear -> picture kept aside -> BOTH listeners given back immediately.
+    venv.calls.clear();
+    sendCds(mock_env, 0, "{\"gear\":2}");
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(venv.calls[0].attach);
+    CHECK(venv.calls[1].attach);
+
+    // Park assist on in reverse, then leave reverse + park assist ends -> picture back on top.
+    sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+    sendCds(mock_env, 0, "{\"gear\":5}");
+    sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+    venv.calls.clear();
+    invokeRunnableObj(status_run);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    CHECK(!venv.calls[1].attach);
+
+    // 5. PDC active -> BOTH listeners given back immediately.
+    venv.calls.clear();
+    sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(venv.calls[0].attach);
+    CHECK(venv.calls[1].attach);
+
+    // PDC ends -> detaches again.
+    sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+    venv.calls.clear();
+    invokeRunnableObj(status_run);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    CHECK(!venv.calls[1].attach);
+
+    // 6. Driving mode change -> BOTH listeners given back immediately.
+    sendCds(mock_env, 6, "{\"mode\":3}");  // baseline
+    venv.calls.clear();
+    sendCds(mock_env, 6, "{\"mode\":4}");  // mode change -> announceDriveMode
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(venv.calls[0].attach);
+    CHECK(venv.calls[1].attach);
+
+    // Back on screen on next statusRun -> detaches again.
+    venv.calls.clear();
+    invokeRunnableObj(status_run);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    CHECK(!venv.calls[1].attach);
+
+    // 7. Overlay=0 (daemon stepped aside) -> BOTH listeners given back on statusRun.
+    writeDaemonState(state_file, "connected", 0);
+    venv.calls.clear();
+    invokeRunnableObj(status_run);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(venv.calls[0].attach);
+    CHECK(venv.calls[1].attach);
+
+    // Back on screen (overlay=1) -> detaches again.
+    writeDaemonState(state_file, "connected", 1);
+    venv.calls.clear();
+    invokeRunnableObj(status_run);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    CHECK(!venv.calls[1].attach);
+
+    // 8. Daemon disconnects (idle) -> BOTH listeners given back on statusRun.
+    writeDaemonState(state_file, "idle", 0);
+    venv.calls.clear();
+    invokeRunnableObj(status_run);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(venv.calls[0].attach);
+    CHECK(venv.calls[1].attach);
+
+    // Back on screen -> detaches again.
+    writeDaemonState(state_file, "connected", 1);
+    venv.calls.clear();
+    invokeRunnableObj(status_run);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    CHECK(!venv.calls[1].attach);
+
+    // 9. appOnFinalize -> BOTH listeners given back, and late statusRun does NOT re-detach.
+    venv.calls.clear();
+    on_finalize_hook(app);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(venv.calls[0].attach);
+    CHECK(venv.calls[1].attach);
+
+    venv.calls.clear();
+    invokeRunnableObj(status_run);
+    CHECK(venv.calls.empty());
+    info->destroy(app);
+
+    // 8. destroyApp called WITHOUT appOnFinalize while detached -> STILL gives both back!
+    venv.calls.clear();
+    venv.get_proc_unit_calls = 0;
+    venv.a4a_req_calls = 0;
+    venv.a4a_tls_entry.inst = NULL;
+    mock_env.posted_runnables.clear();
+    set_api(&api, dir.c_str(), "test-voice-ctrl2", state_file.c_str(), &opts);
+    void* app2 = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app2 != NULL);
+    void** vtbl2 = *reinterpret_cast<void***>(app2);
+    memcpy(&on_init_hook, &vtbl2[22], sizeof(on_init_hook));
+    venv.on_hmi_thread = true;
+    REQUIRE(on_init_hook(app2));
+    venv.on_hmi_thread = false;
+    REQUIRE(mock_env.posted_runnables.size() >= 2U);
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(mock_env.posted_runnables[1]);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(!venv.calls[0].attach);
+    CHECK(!venv.calls[1].attach);
+
+    venv.calls.clear();
+    info->destroy(app2);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK(venv.calls[0].attach);
+    CHECK(venv.calls[1].attach);
+
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_voice = NULL;
+    g_mock_bmw = NULL;
+    dlclose(handle);
+    removeTempDir(dir);
+#endif
+}
+
+TEST_CASE(hmiVoiceListenerLogsEachFailurePathOnce) {
+#if !defined(_WIN32) && defined(__linux__)
+    const std::string so_path = siblingBinaryPath("libEntryCarPlay.so");
+    void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    SetApiFn set_api = NULL;
+    void* sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(sym != NULL);
+    memcpy(&set_api, &sym, sizeof(set_api));
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+
+    // Subcase A: missing required symbols -> logged once with names, not repeated.
+    {
+        const std::string dir = makeTempDir("hmi_voice_fail_sym");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "202207190806\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        venv.missing_speech_sym = true;
+        venv.missing_reg_sym = true;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-fsym", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        writeDaemonState(state_file, "connected", 0);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U), countText(log, "voice_key: unavailable; missing symbols:"));
+        CHECK(log.find("Speech::CDevControllerInteraction::onMFLControllerEvent") != std::string::npos);
+        CHECK(log.find("CHmiProcUnit::doRegisterEvent") != std::string::npos);
+        CHECK(venv.calls.empty());
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    // Subcase B: getHmiProcUnit() returns NULL -> logged once, not repeated.
+    {
+        const std::string dir = makeTempDir("hmi_voice_fail_null");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "202207190806\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        venv.return_null_unit = true;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-fnull", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        writeDaemonState(state_file, "connected", 0);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U),
+                 countText(log, "voice_key: unavailable; getHmiProcUnit() returned null"));
+        CHECK(venv.calls.empty());
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    // Subcase C: vtable mismatch -> refuses safely, never calls slot, logged once.
+    {
+        const std::string dir = makeTempDir("hmi_voice_fail_vtbl");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "202207190806\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        venv.bad_vtbl_layout = true;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-fvtbl", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        writeDaemonState(state_file, "connected", 0);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U),
+                 countText(log, "voice_key: unavailable; proc unit vtable layout mismatch"));
+        CHECK(venv.calls.empty());
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    // Subcase D: speech singleton NULL initially -> logged once across polls, then works when non-NULL;
+    // also a4a missing -> logged in ready line, does not block speech.
+    {
+        const std::string dir = makeTempDir("hmi_voice_null_inst");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "202207190806\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        venv.speech_inst = NULL;
+        venv.a4a_missing = true;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-ninst", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        writeDaemonState(state_file, "connected", 1);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        CHECK(venv.calls.empty());
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U),
+                 countText(log, "voice_key: Speech::CDevControllerInteraction singleton is null"));
+        CHECK(log.find("missing CDevA4AVoiceSession::onMFLEvent") != std::string::npos);
+
+        // Once singleton appears, speech detaches cleanly.
+        venv.speech_inst = &venv.speech_dummy;
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+        CHECK(!venv.calls[0].attach);
+        CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    // Subcase E: pre-2019 firmware -> logs once, never calls getHmiProcUnit.
+    {
+        const std::string dir = makeTempDir("hmi_voice_pre2019");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "201811150004\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-pre19", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        CHECK_EQ(0, venv.get_proc_unit_calls);
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U), countText(log, "voice_key: pre-2019 firmware (20181115)"));
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_voice = NULL;
+    g_mock_bmw = NULL;
+    dlclose(handle);
+#endif
+}
+
 }  // namespace
 
 TEST_CASE(schedPolicyNeverRealtime) {

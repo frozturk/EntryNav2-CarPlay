@@ -343,7 +343,7 @@ TEST_CASE(speechWithout8And16KhzOnlyAffectsSpeechStreams) {
     info::AirPlayConfig c = baseConfig();
     Value base;
     REQUIRE(roundTrip(c, base));
-    c.speech_without_8_and_16khz = true;
+    c.speech_min_hz = 24000;
     Value on;
     REQUIRE(roundTrip(c, on));
     const int64_t types[] = {100, 100, 101};
@@ -358,27 +358,61 @@ TEST_CASE(speechWithout8And16KhzOnlyAffectsSpeechStreams) {
     CHECK_EQ(outFmt(base, 100, "media"), outFmt(on, 100, "media"));
 }
 
+TEST_CASE(minimumSpeechRatePreservesOtherStreams) {
+    info::AirPlayConfig c = baseConfig();
+    c.entertainment_sample_rate = 44100;
+    c.lpcm_only = true;
+    c.microphone = true;
+    const unsigned floor[] = {0, 16000, 24000, 32000, 44100};
+    const int64_t allowed[] = {0xffc, 0xff0, 0xfc0, 0xf00, 0xc00};
+    for (unsigned i = 0; i < 5; ++i) {
+        c.speech_min_hz = floor[i];
+        Value out;
+        REQUIRE(roundTrip(c, out));
+        CHECK_EQ(allowed[i], outFmt(out,100,"default"));
+        CHECK_EQ(allowed[i], outFmt(out,101,"default"));
+        CHECK_EQ(allowed[i], outFmt(out,100,"alert"));
+        CHECK_EQ(0xffc, outFmt(out,100,"media"));
+        CHECK_EQ(0x554, outFmt(out,100,"telephony"));
+        CHECK_EQ(0x554, outFmt(out,100,"speechRecognition"));
+        CHECK_EQ(0x554, inFmt(out,100,"default"));
+    }
+}
+
 TEST_CASE(menuRatesAreIndependentAndPreserveMediaAndMicPolicy) {
     info::AirPlayConfig c = baseConfig();
     c.entertainment_sample_rate = 44100;
+    c.lpcm_only = true;
     c.microphone = true;
     Value base;
     REQUIRE(roundTrip(c, base));
-    for (int mask = 0; mask < 4; ++mask) {
-        c.nav_44100 = (mask & 1) != 0;
-        c.call_44100 = (mask & 2) != 0;
+    const unsigned hz[] = {8000,16000,24000,32000,44100};
+    const int64_t mono[] = {4,16,64,256,1024};
+    for (unsigned i = 0; i < 5; ++i) {
+        c.speech_min_hz = 24000;
+        c.music_hz = hz[i];
+        c.nav_hz = hz[(i+1)%5];
+        c.call_hz = hz[(i+2)%5];
+        c.siri_hz = hz[(i+3)%5];
         Value out;
         REQUIRE(roundTrip(c, out));
-        CHECK_EQ(c.nav_44100 ? 0xc00 : outFmt(base,101,"default"),outFmt(out,101,"default"));
-        CHECK_EQ(c.call_44100 ? 0x400 : outFmt(base,100,"telephony"),outFmt(out,100,"telephony"));
-        CHECK_EQ(c.call_44100 ? 0x400 : inFmt(base,100,"telephony"),inFmt(out,100,"telephony"));
-        CHECK_EQ(outFmt(base,100,"media"),outFmt(out,100,"media"));
-        CHECK_EQ(outFmt(base,100,"speechRecognition"),outFmt(out,100,"speechRecognition"));
+        CHECK_EQ(3*mono[i],outFmt(out,100,"media"));
+        CHECK_EQ(3*mono[(i+1)%5],outFmt(out,101,"default"));
+        CHECK_EQ(mono[(i+2)%5],outFmt(out,100,"telephony"));
+        CHECK_EQ(mono[(i+2)%5],inFmt(out,100,"telephony"));
+        CHECK_EQ(mono[(i+3)%5],outFmt(out,100,"speechRecognition"));
+        CHECK_EQ(mono[(i+3)%5],inFmt(out,100,"speechRecognition"));
+        CHECK_EQ(0, outFmt(out,100,"default") & 0x3c);
+        CHECK_EQ(0, outFmt(out,100,"alert") & 0x3c);
+        CHECK_EQ(outFmt(base,100,"compatibility"),outFmt(out,100,"compatibility"));
     }
+    c.nav_hz = 0;
     c.microphone = false;
     Value noMic;
     REQUIRE(roundTrip(c, noMic));
     CHECK_EQ(-1, inFmt(noMic,100,"telephony"));
+    CHECK_EQ(-1, inFmt(noMic,100,"speechRecognition"));
+    CHECK_EQ(0xfc0, outFmt(noMic,101,"default"));
 }
 
 TEST_CASE(callAtCallRateRestrictsTelephonyOnly) {
@@ -946,8 +980,8 @@ TEST_CASE(lpcmOnlyAdvertisesExactlyThePcmParts) {
             if (key == "audioFormats") continue;
             CHECK(root.asDict()[k].second == ref_root.asDict()[k].second);
         }
-        // speech_without_8_and_16khz and call_at_call_rate still apply on top.
-        c.speech_without_8_and_16khz = true;
+        // speech_min_hz and call_at_call_rate still apply on top.
+        c.speech_min_hz = 24000;
         c.call_at_call_rate = true;
         Value tuned;
         REQUIRE(roundTrip(c, tuned));

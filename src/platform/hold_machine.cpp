@@ -9,6 +9,8 @@ namespace platform {
 
 HoldMachine::HoldMachine(HoldIo& io)
     : io_(io),
+      media_deadline_ms_(0),
+      media_next_ms_(0),
       popup_since_(0),
       popup_lapsed_(false),
       menu_focused_(false),
@@ -160,6 +162,7 @@ void HoldMachine::driveModeChanged(long now) {
 }
 
 void HoldMachine::screenChanged(int screen) {
+    if (screen != kMediaPopupScreen) media_deadline_ms_ = 0;
     if (screen == kIncomingCallScreen && screen_ != screen && call_step_ == kCallIdle) {
         ring_tries_ = 0;  // another call
         ring_refused_ = false;
@@ -298,6 +301,7 @@ bool HoldMachine::keepForAppKey(const char* why, long now) {
 
 void HoldMachine::carPlayFocus(bool focused) {
     cp_focused_ = focused;
+    if (focused) media_deadline_ms_ = 0;
     if (focused) {
         closeOwnPopup();
         screen_ = kScreenUnknown;
@@ -327,6 +331,7 @@ void HoldMachine::carPlayFocus(bool focused) {
 
 void HoldMachine::carPlayVisible(bool visible, long now) {
     cp_visible_ = visible;
+    if (!visible) media_deadline_ms_ = 0;
     if (visible) {
         if (popup_open_) {
             closeOwnPopup();
@@ -638,7 +643,31 @@ void HoldMachine::askWithoutHold(long now) {
     io_.triggerEvent(rhmi::kEvOpenMenu);
 }
 
-void HoldMachine::poll(const ServiceState& service, long now) {
+bool HoldMachine::mediaEligible(const ServiceState& service) const {
+    return screen_ == kMediaPopupScreen && !callUp() && !popup_.active() &&
+           service.is("connected") && steppingAside(service.onScreen()) && io_.keepMediaFocus();
+}
+
+// The HMI timer only retries focus. Never rerun button actions or the 1 Hz poll.
+void HoldMachine::retryMediaFocus(const ServiceState& service, int64_t now_ms) {
+    if (!mediaRetryPending()) return;
+    if (!mediaEligible(service)) {
+        media_deadline_ms_ = 0;
+        return;
+    }
+    if (now_ms >= media_deadline_ms_) {
+        media_deadline_ms_ = 0;
+        updatePopupPeek(true, true, static_cast<long>(now_ms / 1000));
+        return;
+    }
+    if (now_ms >= media_next_ms_) {
+        media_next_ms_ = now_ms + kMediaRetryMs;
+        io_.triggerEvent(rhmi::kEvHoldCarPlay);
+        say("hold: MEDIA popup focus retry");
+    }
+}
+
+void HoldMachine::poll(const ServiceState& service, long now, int64_t now_ms) {
     now_ = now;
     if (gear_pending_ && now - gear_pending_since_ >= kCameraWaitS) {
         flushGear("camera focus wait timed out");
@@ -658,6 +687,20 @@ void HoldMachine::poll(const ServiceState& service, long now) {
     // During a call the picture only stays while our blank state has the controller: otherwise a
     // press meant for CarPlay would end the call.
     const bool covered = !rose && !fell && steppingAside(overlay);
+    if (now_ms < 0) now_ms = static_cast<int64_t>(now) * 1000;
+    if (mediaRetryPending()) {
+        // Repeated presses must not push the deadline forward.
+        retryMediaFocus(service, now_ms);
+        if (mediaRetryPending()) return;
+    } else if (covered && mediaEligible(service) && io_.appKeyIsMedia() && appKeyRecent()) {
+        media_deadline_ms_ = now_ms + 3000;
+        media_next_ms_ = now_ms + kMediaRetryMs;
+        if (keepForAppKey("MEDIA shortcut over CarPlay", now)) {
+            unfocused_polls_ = 0;
+            return;
+        }
+        media_deadline_ms_ = 0;
+    }
     stepCall(covered, now);
     updatePopupPeek(covered && !ringStaysInCarPlay(), overlay, now);
     if (rose) {

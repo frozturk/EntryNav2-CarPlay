@@ -1,3 +1,4 @@
+#include "carplay/platform/autostart_delay.hpp"
 #include "carplay/platform/log.hpp"
 #include "test_support.hpp"
 
@@ -10,6 +11,7 @@
 
 #include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/file_util.hpp"
+#include "carplay/platform/audio_rates.hpp"
 #include "carplay/platform/safe_mode.hpp"
 
 namespace {
@@ -90,6 +92,77 @@ TEST_CASE(safeModeConfigMissingUsesDisabledDefaults) {
     CHECK(dcfg.connectivity_config.wired_firewall_config.ipv6);
     CHECK(!dcfg.connectivity_config.wired_firewall_config.ipv4);
     CHECK(dcfg.connectivity_config.wired_firewall_config.ip6tables_path.empty());
+    removeTempDir(dir);
+}
+
+TEST_CASE(menuRatesPersistIndependentlyAndReadOldFlags) {
+    typedef plat::AudioRates Rates;
+    const std::string dir = makeTempDir("menu_rates");
+    Rates r;
+    REQUIRE(r.load(dir));
+    CHECK_EQ(44100U, r.hz[Rates::Music]);
+    CHECK_EQ(0U, r.hz[Rates::Siri]);
+    REQUIRE(plat::writeFileAtomic(plat::joinPath(dir, "nav-44100"), NULL, 0));
+    REQUIRE(r.load(dir));
+    CHECK_EQ(44100U, r.hz[Rates::Navigation]);
+    CHECK_EQ(0U, r.hz[Rates::Call]);
+    r.advance(Rates::Navigation);
+    const unsigned floors[] = {16000,24000,32000,44100,0};
+    for (unsigned i=0; i<5; ++i) {
+        r.advance(Rates::SpeechMin);
+        CHECK_EQ(floors[i], r.hz[Rates::SpeechMin]);
+    }
+    r.hz[Rates::SpeechMin] = 24000;
+    const unsigned expected[] = {8000,16000,24000,32000,44100,0};
+    for (unsigned i=0; i<6; ++i) {
+        r.advance(Rates::Call);
+        REQUIRE(r.save(dir));
+        Rates saved;
+        REQUIRE(saved.load(dir));
+        CHECK_EQ(expected[i], saved.hz[Rates::Call]);
+        CHECK_EQ(0U, saved.hz[Rates::Navigation]);
+        CHECK_EQ(44100U, saved.hz[Rates::Music]);
+        CHECK_EQ(24000U, saved.hz[Rates::SpeechMin]);
+    }
+    const std::string bad = "music=16000\nnavigation=48000\n";
+    REQUIRE(plat::writeFileAtomic(plat::joinPath(dir, "audio-rates.conf"),
+                                  reinterpret_cast<const uint8_t*>(bad.data()),bad.size()));
+    CHECK(!r.load(dir));
+    CHECK_EQ(44100U, r.hz[Rates::Music]);
+    CHECK_EQ(44100U, r.hz[Rates::Navigation]);
+    CHECK_EQ(0U, r.hz[Rates::SpeechMin]);
+    removeTempDir(dir);
+}
+
+TEST_CASE(autostartDelayCyclesAndPreservesConfig) {
+    const std::string dir = makeTempDir("start_delay");
+    const std::string path = plat::joinPath(dir, "carplay.conf");
+    plat::autostart::Setting delay;
+    REQUIRE(delay.load(path));
+    CHECK_EQ(3L, plat::autostart::kPresets[delay.index].seconds);
+    const long expected[] = {5, 10, 15, 3};
+    for (size_t i = 0; i < 4; ++i) {
+        REQUIRE(delay.advance(path));
+        REQUIRE(delay.load(path));
+        CHECK_EQ(expected[i], plat::autostart::kPresets[delay.index].seconds);
+    }
+    const std::string prefix = "# autostart_delay_sec=3\r\nwired=1\r\nautostart_delay_sec=5\r\n"
+                               "  autostart_delay_sec = ";
+    const std::string original = prefix + "10  # saved\r\n";
+    REQUIRE(plat::writeFileAtomic(path, reinterpret_cast<const uint8_t*>(original.data()), original.size()));
+    REQUIRE(delay.advance(path));
+    REQUIRE(delay.load(path));
+    CHECK_EQ(prefix + "15  # saved\r\n", delay.content);
+    plat::DaemonFileConfig cfg;
+    std::string error;
+    REQUIRE(plat::loadDaemonConfigFile(path, cfg, error));
+    const std::string invalid = prefix + "-1";
+    REQUIRE(plat::writeFileAtomic(path, reinterpret_cast<const uint8_t*>(invalid.data()), invalid.size()));
+    REQUIRE(delay.load(path));
+    CHECK_EQ(3L, plat::autostart::kPresets[delay.index].seconds);
+    const std::string large(65537, 'x');
+    REQUIRE(plat::writeFileAtomic(path, reinterpret_cast<const uint8_t*>(large.data()), large.size()));
+    CHECK(!delay.advance(path));
     removeTempDir(dir);
 }
 

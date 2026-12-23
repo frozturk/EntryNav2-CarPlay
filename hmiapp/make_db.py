@@ -111,6 +111,11 @@ TEXTS = {
     68: "BMW call microphone",
     69: "Navigation voice 44.1 kHz",
     70: "Call audio 44.1 kHz",
+    71: "Startup delay 3 s",
+    72: "Startup delay 5 s",
+    73: "Startup delay 10 s",
+    74: "Startup delay 15 s",
+    75: "Keep CarPlay visible on MEDIA",
 }
 
 # Per-language overrides for iDrive OSD menus (falls back to English TEXTS for any omitted ID).
@@ -168,6 +173,11 @@ LANG_TEXTS = {
         68: "BMW-Anrufmikrofon",
         69: "Navi-Ansagen 44,1 kHz",
         70: "Telefonate 44,1 kHz",
+        71: "Startverzögerung 3 s",
+        72: "Startverzögerung 5 s",
+        73: "Startverzögerung 10 s",
+        74: "Startverzögerung 15 s",
+        75: "CarPlay bei MEDIA sichtbar lassen",
     },
     "tr": {
         2: "Apple CarPlay: Bağlanıyor...",
@@ -222,8 +232,26 @@ LANG_TEXTS = {
         68: "BMW arama mikrofonu",
         69: "Navigasyon sesi 44,1 kHz",
         70: "Arama sesi 44,1 kHz",
+        71: "Başlatma gecikmesi 3 s",
+        72: "Başlatma gecikmesi 5 s",
+        73: "Başlatma gecikmesi 10 s",
+        74: "Başlatma gecikmesi 15 s",
+        75: "MEDIA ile CarPlay açık kalsın",
     },
 }
+
+# Text IDs 80..109 follow AudioRates::Stream and its six menu choices.
+for table, labels, auto, decimal, minimum in (
+    (TEXTS, ("Music audio", "Navigation voice", "Call audio", "Siri audio"),
+     "Auto", ".", "Minimum speech rate"),
+    (LANG_TEXTS["de"], ("Musik", "Navigationsstimme", "Telefonate", "Siri"),
+     "Auto", ",", "Sprache mindestens"),
+    (LANG_TEXTS["tr"], ("Müzik", "Navigasyon sesi", "Arama sesi", "Siri sesi"),
+     "Otomatik", ",", "En düşük konuşma hızı"),
+):
+    for stream, label in enumerate(labels + (minimum,)):
+        for index, value in enumerate((auto, "8", "16", "24", "32", "44" + decimal + "1")):
+            table[80 + stream * 6 + index] = label + "  " + value + (" kHz" if index else "")
 
 # Spinner animation IDs referenced by rhmi::kImgSpinFirst / kSpinFrames in hold_machine.hpp.
 SPIN_FIRST_ID = 55010

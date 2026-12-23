@@ -33,6 +33,7 @@
 #include <new>
 #include <string>
 
+#include "carplay/platform/autostart_delay.hpp"
 #include "carplay/platform/evo_control.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
@@ -43,6 +44,7 @@
 #include "carplay/platform/peek_timing.hpp"
 #include "carplay/platform/role_swap.hpp"
 #include "carplay/platform/service_contract.hpp"
+#include "carplay/platform/audio_rates.hpp"
 #include "carplay/platform/update_flow.hpp"
 #include "carplay/platform/vehicle_coding.hpp"
 
@@ -141,8 +143,8 @@ typedef void* (*HmiStrCopyCtorFn)(void* dst, const void* src);
 HmiStrCopyCtorFn g_hmi_str_copy_ctor = NULL;
 bool g_home_svc_registered = false;
 volatile sig_atomic_t g_home_bar_clicked = 0;
-// 10 s after iDrive app onInit (reduced from 30 s per EntryNav2-AA 0.13.0-rc.18 #302).
-static const long kAutostartDelaySec = 10L;
+// Snapshot the delay once per init. Menu edits apply on the next startup.
+long g_autostart_delay_sec = autostart::kPresets[0].seconds;
 
 long g_init_time = 0;
 long g_autostart_at = 0;
@@ -205,6 +207,7 @@ bool g_call_line[2] = {false, false};
 int g_last_gear = kGearUnknown;
 int g_last_pdc = kPdcUnknown;
 int g_last_screen = -1000;
+const char kMediaFocusOff[] = "media-focus-off";
 const int kMediaScreen = 20;     // visibleContext of Media/Radio
 bool g_from_media = false;  // the Media/Radio screen was the last one before our menu
 int g_last_day_night = -1000;
@@ -215,6 +218,8 @@ AppRunnable g_status_runnable;
 AppRunnable g_sub_runnable;
 AppRunnable g_spin_runnable;
 AppRunnable g_menu_return_runnable;
+AppRunnable g_media_retry_runnable;
+bool g_media_retry_posted = false;
 bool g_menu_return_posted = false;
 AppRunnable g_home_bar_runnable;
 
@@ -235,6 +240,7 @@ long g_launch_debounce_ms = kDefaultLaunchDebounceMs;
 
 bool g_stop_pending = false;
 bool g_restart_after_stop = false;
+int64_t g_rate_restart_ms = 0;
 bool g_settings_restart = false;  // a setting changed: start CarPlay again when possible
 int64_t g_stop_start_ms = 0;
 int g_stop_stage = 0;
@@ -381,6 +387,8 @@ void resetSessionRuntimeState() {
     g_call_line[1] = false;
     g_last_gear = kGearUnknown;
     g_last_pdc = kPdcUnknown;
+    g_rate_restart_ms = 0;
+    g_media_retry_posted = false;
     g_last_screen = -1000;
     g_from_media = false;
     g_last_day_night = -1000;
@@ -1065,6 +1073,17 @@ public:
     virtual bool appKeyAge(long* seconds) {
         return fileAgeSec(g_app_key_file, seconds);
     }
+    virtual bool keepMediaFocus() {
+        return !pathExists(std::string(g_data_dir) + "/" + kMediaFocusOff);
+    }
+    virtual bool appKeyIsMedia() {
+        static const char expected[] = "appkey MEDIA\n";
+        std::vector<uint8_t> bytes;
+        return g_app_key_file != NULL &&
+               readFileBounded(g_app_key_file, 63U, bytes) == kFileReadOk &&
+               bytes.size() == sizeof(expected) - 1 &&
+               memcmp(bytes.data(), expected, bytes.size()) == 0;
+    }
     virtual void removeAppKey() {
         removeFile(g_app_key_file);
     }
@@ -1120,8 +1139,13 @@ void syncSettingsModels(void* app) {
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
                            pathExists(dataPath(contract::kSpeakersFlagName)));
     g_fw.update_model_bool(app, rhmi::kBmwMicModel, !pathExists(dataPath(contract::kBmwMicFlag)));
-    g_fw.update_model_bool(app, rhmi::kNavRateModel, pathExists(dataPath(contract::kNavRateFlag)));
-    g_fw.update_model_bool(app, rhmi::kCallRateModel, pathExists(dataPath(contract::kCallRateFlag)));
+    AudioRates rates;
+    rates.load(g_data_dir);
+    const unsigned models[] = {rhmi::kMusicRateModel, rhmi::kNavRateModel,
+                               rhmi::kCallRateModel, rhmi::kSiriRateModel, rhmi::kSpeechMinModel};
+    for (unsigned i = 0; i < AudioRates::Count; ++i)
+        updateTextModel(app, models[i], rhmi::kAudioRateText + 6 * i + rates.index(i));
+    g_fw.update_model_bool(app, rhmi::kMediaFocusModel, !pathExists(dataPath(kMediaFocusOff)));
     g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
 }
 
@@ -1996,6 +2020,21 @@ void menuOpenedFromMedia() {
     }
 }
 
+bool onStartupDelay(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) return true;
+        autostart::Setting delay;
+        if (delay.advance(dataPath("carplay.conf"))) {
+            updateTextModel(g_run_app, rhmi::kStartupDelayModel, autostart::kPresets[delay.index].text_id);
+        } else {
+            appLog("Could not save startup delay");
+        }
+    } catch (...) {
+        appLog("onStartupDelay: caught unexpected exception");
+    }
+    return true;
+}
+
 bool onAutostartToggle(void*, const BmwParcelStorage&) {
     try {
         if (guardedByOverlay()) {
@@ -2095,12 +2134,36 @@ bool onBmwMicToggle(void*, const BmwParcelStorage&) {
     return toggleAudioOption(contract::kBmwMicFlag);
 }
 
-bool onNavRateToggle(void*, const BmwParcelStorage&) {
-    return toggleAudioOption(contract::kNavRateFlag);
+template <AudioRates::Stream stream>
+bool onAudioRate(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) return true;
+        AudioRates rates;
+        rates.load(g_data_dir);
+        rates.advance(stream);
+        if (rates.save(g_data_dir)) {
+            // Let the driver cycle through multiple rows before renegotiating.
+            if (readCurrentServiceState().pid > 0) g_rate_restart_ms = monotonicMillis() + 3000;
+        } else {
+            appLog("unable to save audio rates");
+        }
+        syncSettingsModels(g_run_app);
+    } catch (...) {
+        appLog("unable to change audio rates");
+    }
+    return true;
 }
 
-bool onCallRateToggle(void*, const BmwParcelStorage&) {
-    return toggleAudioOption(contract::kCallRateFlag);
+bool onMediaFocusToggle(void*, const BmwParcelStorage&) {
+    try {
+        if (!guardedByOverlay()) {
+            toggleFlag(kMediaFocusOff);
+            syncSettingsModels(g_run_app);
+        }
+    } catch (...) {
+        appLog("unable to toggle MEDIA focus");
+    }
+    return true;
 }
 
 bool onSpeakersToggle(void*, const BmwParcelStorage&) {
@@ -2144,6 +2207,14 @@ void stepSettingsRestart(const ServiceState& d) {
         removeFile(g_settings_restart_file);
         syncSettingsModels(g_run_app);
         g_settings_restart = true;
+    }
+    if (g_rate_restart_ms != 0) {
+        if (!d.pid) g_rate_restart_ms = 0;
+        else if (monotonicMillis() < g_rate_restart_ms) return;
+        else {
+            g_rate_restart_ms = 0;
+            g_settings_restart = true;
+        }
     }
     if (!g_settings_restart || g_stop_pending || g_restart_after_stop || callActive() ||
         g_last_gear == kReverseGear || g_update_flow.blocksCarPlayStart()) {
@@ -2286,6 +2357,24 @@ long carSourceMs() {
     }
     text.push_back('\0');
     return strtol(reinterpret_cast<const char*>(&text[0]), NULL, 10);
+}
+
+void postMediaRetry() {
+    if (g_hold.mediaRetryPending() && !g_media_retry_posted && g_run_app && g_fw.post_runnable) {
+        g_media_retry_posted = true;
+        g_fw.post_runnable(g_run_app, &g_media_retry_runnable, HoldMachine::kMediaRetryMs);
+    }
+}
+
+void mediaRetryRun(void*) {
+    g_media_retry_posted = false;
+    try {
+        if (!g_run_app || !g_hold.mediaRetryPending()) return;
+        g_hold.retryMediaFocus(readCurrentServiceState(), monotonicMillis());
+        postMediaRetry();
+    } catch (...) {
+        appLog("mediaRetryRun: unexpected exception");
+    }
 }
 
 void postMenuReturn() {
@@ -2839,7 +2928,7 @@ void statusRun(void*) {
             }
         }
 
-        if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= kAutostartDelaySec &&
+        if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= g_autostart_delay_sec &&
             !g_update_flow.blocksCarPlayStart()) {
             g_autostart_done = true;
             if (pathExists(std::string(g_data_dir) + "/autostart")) {
@@ -2919,7 +3008,8 @@ void statusRun(void*) {
             g_shown_row = row;
         }
 
-        g_hold.poll(d, monoSeconds());
+        g_hold.poll(d, monoSeconds(), monotonicMillis());
+        postMediaRetry();
         syncVoiceListeners(g_hold.pictureOnTop(d), connected);
         {
             TouchLock lock;
@@ -2944,6 +3034,10 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActStart, d);
             d.stub = &onStopRow;
             g_fw.add_action_handler(self, rhmi::kActStop, d);
+            d.stub = &onMediaFocusToggle;
+            g_fw.add_action_handler(self, rhmi::kActMediaFocus, d);
+            d.stub = &onStartupDelay;
+            g_fw.add_action_handler(self, rhmi::kActStartupDelay, d);
             d.stub = &onAutostartToggle;
             g_fw.add_action_handler(self, rhmi::kActAutostart, d);
             d.stub = &onUsbCableToggle;
@@ -2960,9 +3054,15 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActSpeakers, d);
             d.stub = &onBmwMicToggle;
             g_fw.add_action_handler(self, rhmi::kActBmwMic, d);
-            d.stub = &onNavRateToggle;
+            d.stub = &onAudioRate<AudioRates::Music>;
+            g_fw.add_action_handler(self, rhmi::kActMusicRate, d);
+            d.stub = &onAudioRate<AudioRates::Siri>;
+            g_fw.add_action_handler(self, rhmi::kActSiriRate, d);
+            d.stub = &onAudioRate<AudioRates::SpeechMin>;
+            g_fw.add_action_handler(self, rhmi::kActSpeechMin, d);
+            d.stub = &onAudioRate<AudioRates::Navigation>;
             g_fw.add_action_handler(self, rhmi::kActNavRate, d);
-            d.stub = &onCallRateToggle;
+            d.stub = &onAudioRate<AudioRates::Call>;
             g_fw.add_action_handler(self, rhmi::kActCallRate, d);
             d.stub = &onKombiToggle;
             g_fw.add_action_handler(self, rhmi::kActKombi, d);
@@ -2979,6 +3079,9 @@ bool appOnInit(void* self) {
             d.stub = &onCarPlayVisible;
             g_fw.add_state_handler(self, rhmi::kCarPlayState, rhmi::kHandlerVisible, d);
         }
+        autostart::Setting delay;
+        delay.load(dataPath("carplay.conf"));
+        g_autostart_delay_sec = autostart::kPresets[delay.index].seconds;
         g_init_time = monoSeconds();
         if (g_init_time <= 0) {
             g_init_time = 1;  // 0 means "not initialised" to the guard reset
@@ -2987,7 +3090,9 @@ bool appOnInit(void* self) {
         g_run_app = self;
         writeVehicleCodingFiles();
         syncSettingsModels(self);
+        updateTextModel(self, rhmi::kStartupDelayModel, autostart::kPresets[delay.index].text_id);
         makeRunnable(g_spin_runnable, &spinRun);
+        makeRunnable(g_media_retry_runnable, &mediaRetryRun);
         makeRunnable(g_menu_return_runnable, &menuReturnRun);
         makeRunnable(g_sub_runnable, &subscribeRun);
 #ifndef _WIN32

@@ -13,6 +13,7 @@
 #endif
 
 #include "carplay/platform/service_contract.hpp"
+#include "carplay/platform/audio_rates.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log.hpp"
@@ -320,8 +321,17 @@ bool CarPlayDaemon::start() {
     // receiver offers no CarPlay audio (DiPlay disableAudioOutput: audio feature bits cleared, no
     // audioFormats/audioLatencies), so the iPhone keeps media and calls on its Bluetooth link and
     // BMW's own Bluetooth source plays them.
-    airplay_config_.nav_44100 = pathExists(joinPath(config_.data_dir, contract::kNavRateFlag));
-    airplay_config_.call_44100 = pathExists(joinPath(config_.data_dir, contract::kCallRateFlag));
+    AudioRates rates;
+    if (!rates.load(config_.data_dir))
+        CARPLAY_LOG_WARN("audio", "invalid audio-rates.conf, using legacy defaults");
+    airplay_config_.music_hz = rates.hz[AudioRates::Music];
+    airplay_config_.nav_hz = rates.hz[AudioRates::Navigation];
+    airplay_config_.call_hz = rates.hz[AudioRates::Call];
+    airplay_config_.siri_hz = rates.hz[AudioRates::Siri];
+    airplay_config_.speech_min_hz = rates.hz[AudioRates::SpeechMin];
+    CARPLAY_LOG_INFO("audio", "preferences Hz (0=auto) music=%u nav=%u call=%u Siri=%u speech_min=%u",
+                     airplay_config_.music_hz, airplay_config_.nav_hz, airplay_config_.call_hz,
+                     airplay_config_.siri_hz, airplay_config_.speech_min_hz);
     airplay_config_.disable_audio_output = config_.audio_over_bluetooth;
     if (config_.audio_over_bluetooth) {
         CARPLAY_LOG_INFO("audio", "audio route: audio_output=bluetooth: CarPlay audio not offered; "

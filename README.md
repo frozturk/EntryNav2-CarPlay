@@ -46,6 +46,42 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 | Steering wheel voice button, short press | Siri |
 | Steering wheel voice button, long press | The car's own voice control |
 
+**Keep CarPlay visible on MEDIA** is enabled by default. When BMW opens its short
+MEDIA popup, CarPlay requests focus every 250 ms for up to three seconds, stopping
+when focus returns or the popup changes. Uncheck this to show the native popup.
+This takes effect on the next press and leaves the shortcut in `buttons.conf` unchanged.
+
+## Startup delay
+
+Enable **Start automatically** in the iDrive CarPlay menu. Press **Startup delay** to cycle
+through 3, 5, 10 and 15 seconds. The selection applies at the next iDrive plugin startup.
+Manual start and the crash guard are unchanged.
+
+The menu saves `autostart_delay_sec` in `/var/local/data/CarPlay/carplay.conf`. Missing or
+unsupported values default to 3 seconds. Remove this key before reverting to an older
+receiver that rejects unknown configuration keys.
+
+## CarPlay audio rates
+
+Press **Music audio**, **Navigation voice**, **Call audio** or **Siri audio** to cycle
+through Auto, 8, 16, 24, 32 and 44.1 kHz. Auto allows the phone to negotiate.
+An explicit choice limits the offered PCM formats for that stream. Calls and Siri
+speech recognition use the selected rate in both directions. The BMW microphone
+still captures at 16 kHz for a 44.1 kHz factory call and resamples for the phone.
+
+**Minimum speech rate** cycles through Auto, 16, 24, 32 and 44.1 kHz. Auto permits
+8 kHz. A 24 kHz minimum excludes 8 and 16 kHz for default speech, alerts and
+navigation on Auto. An explicit navigation choice takes priority. Music, calls
+and the dedicated Siri speech-recognition stream use their own settings.
+
+The receiver starts with music at 44.1 kHz, Siri and minimum speech on Auto,
+and navigation and calls following the previous 44.1 kHz checkboxes. The first
+edit saves all five values to `/var/local/data/CarPlay/audio-rates.conf` in Hz
+(0 means Auto). Changes restart a running receiver after about three seconds
+without another edit, waiting for calls and reverse gear to end. These options
+apply to CarPlay audio through the car speakers. If a stream goes silent or
+CarPlay fails to reconnect, return that stream and the minimum to Auto.
+
 ## Experimental settings
 
 Both are in the CarPlay menu and off by default. If CarPlay is running, it restarts by itself when you change one. During a call or in reverse it waits until that is over.

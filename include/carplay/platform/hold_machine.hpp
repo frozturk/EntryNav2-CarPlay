@@ -46,6 +46,8 @@ static const unsigned kEvOwnPopup = 53U;     // -> popupState 14
 static const unsigned kActStart = 21U;
 static const unsigned kActStop = 22U;
 static const unsigned kActAutostart = 24U;
+static const unsigned kActStartupDelay = 122U;
+static const unsigned kActMediaFocus = 125U;
 static const unsigned kActUsbCable = 26U;
 static const unsigned kActKeepLogs = 27U;
 static const unsigned kActCopyLogs = 28U;
@@ -55,6 +57,9 @@ static const unsigned kActSpeakers = 49U;
 static const unsigned kActBmwMic = 110U;
 static const unsigned kActNavRate = 111U;
 static const unsigned kActCallRate = 112U;
+static const unsigned kActMusicRate = 129U;
+static const unsigned kActSiriRate = 130U;
+static const unsigned kActSpeechMin = 131U;
 static const unsigned kActKombi = 54U;
 
 static const unsigned kEntryTextModel = 3U;
@@ -76,6 +81,8 @@ static const unsigned kTextRowRebootForBt = 18U;
 static const unsigned kTextRowUsbError = 19U;
 static const unsigned kTextRowTrustPrompt = 28U;
 static const unsigned kAutostartModel = 34U;
+static const unsigned kStartupDelayModel = 123U;
+static const unsigned kMediaFocusModel = 126U;
 static const unsigned kUsbCableModel = 38U;
 static const unsigned kKeepLogsModel = 41U;
 static const unsigned kCopyLogsModel = 43U;
@@ -83,8 +90,12 @@ static const unsigned kUpdateModel = 44U;
 static const unsigned kDongleModel = 45U;
 static const unsigned kSpeakersModel = 47U;
 static const unsigned kBmwMicModel = 113U;
-static const unsigned kNavRateModel = 114U;
-static const unsigned kCallRateModel = 115U;
+static const unsigned kNavRateModel = 117U;
+static const unsigned kCallRateModel = 118U;
+static const unsigned kMusicRateModel = 132U;
+static const unsigned kSiriRateModel = 133U;
+static const unsigned kSpeechMinModel = 134U;
+static const unsigned kAudioRateText = 80U;
 static const unsigned kKombiModel = 55U;
 static const unsigned kStartButton = 61U;
 static const unsigned kStopButton = 62U;
@@ -265,6 +276,8 @@ static const int kOurScreensFrom = 50000;
 static const int kRadioStationScreen = 523;
 // hmi.graphicalContext visibleContext of iDrive's Media/Radio menu (auto-raised when audio leaves FM).
 static const int kMediaMenuScreen = 20;
+// EntryEvo ID5: short MEDIA popup over the still-visible CarPlay state.
+static const int kMediaPopupScreen = 2026;
 // iDrive's incoming call popup (answer / decline), drawn over our blank state (issue #12).
 static const int kIncomingCallScreen = 510;
 // iDrive's "Active calls" page. While it has the focus a controller press ends the call (issue #24).
@@ -278,6 +291,8 @@ public:
     virtual void log(const char* line) = 0;
     virtual ServiceState readService() = 0;
     virtual bool appKeyAge(long* seconds) = 0;
+    virtual bool keepMediaFocus() { return true; }
+    virtual bool appKeyIsMedia() { return false; }
     virtual void removeAppKey() = 0;
     virtual bool hardKeyAge(long* seconds) {
         (void)seconds;
@@ -346,7 +361,10 @@ public:
 
     // 1 Hz status poll
     void tellService(const ServiceState& service);
-    void poll(const ServiceState& service, long now);
+    void poll(const ServiceState& service, long now, int64_t now_ms = -1);
+    static const unsigned kMediaRetryMs = 250U;
+    bool mediaRetryPending() const { return media_deadline_ms_ != 0; }
+    void retryMediaFocus(const ServiceState& service, int64_t now_ms);
 
     bool holding() const { return holding_; }
     bool blankShown() const { return cp_visible_ && !menu_focused_; }
@@ -391,7 +409,10 @@ private:
     void bringIdrive(const ServiceState& service, long now);
     void say(const char* fmt, ...);
 
+    bool mediaEligible(const ServiceState& service) const;
     HoldIo& io_;
+    int64_t media_deadline_ms_;
+    int64_t media_next_ms_;
     PopupPeek popup_;
     long popup_since_;
     bool popup_lapsed_;

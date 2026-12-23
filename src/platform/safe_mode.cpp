@@ -1,5 +1,6 @@
 #include "carplay/platform/safe_mode.hpp"
 
+#include "carplay/platform/autostart_delay.hpp"
 #include "carplay/platform/usb_config_hold.hpp"
 
 #include <errno.h>
@@ -17,7 +18,7 @@ namespace platform {
 
 namespace {
 
-static const size_t kMaxConfigFileBytes = 65536U;
+static const size_t kMaxConfigFileBytes = autostart::kMaxBytes;
 static const size_t kMaxGuardFileBytes = 16384U;
 
 std::string trimAscii(const std::string& s) {
@@ -146,6 +147,8 @@ bool loadDaemonConfigFile(const std::string& path,
 
         bool b = false;
         unsigned long u = 0UL;
+        // The HMI owns this setting and falls back to 3 s for unsupported values.
+        if (key == autostart::kKey) continue;
         if (key == "enabled") {
             if (!parseBoolValue(val, b)) {
                 error_out = path + ": invalid boolean for enabled";

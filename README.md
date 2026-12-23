@@ -70,6 +70,14 @@ The menu saves `autostart_delay_sec` in `/var/local/data/CarPlay/carplay.conf`. 
 unsupported values default to 3 seconds. Remove this key before reverting to an older
 receiver that rejects unknown configuration keys.
 
+## CarPlay startup picture
+
+The receiver loads `/var/local/data/CarPlay/splash.bmp` once at startup. Use an
+uncompressed 24-bit BMP with a 40-byte BITMAPINFOHEADER, up to 2048 × 1200
+and 4 MiB. A 1280 × 720 image fits the 6.5-inch F20 display. Wider displays
+use black margins. Restart CarPlay after replacing the file. If it is absent
+or invalid, the built-in splash returns. The factory iDrive startup is unchanged.
+
 ## CarPlay audio rates
 
 Press **Music audio**, **Navigation voice**, **Call audio** or **Siri audio** to cycle

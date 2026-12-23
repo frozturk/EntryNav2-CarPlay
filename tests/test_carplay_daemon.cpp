@@ -1148,6 +1148,41 @@ TEST_CASE(emptyPageWithoutCarPlayIsLeft) {
     }
 }
 
+TEST_CASE(customSplashBitmapFitAndFade) {
+    const std::string dir = makeTempDir("bitmap");
+    const std::string path = dir + "/splash.bmp";
+    plat::SplashBitmap logo;
+    std::vector<uint32_t> out(8);
+    CHECK(!logo.load(path, 4, 2));
+    std::vector<uint8_t> bmp(70, 0); // 2x2 BGR, two padding bytes per row
+    bmp[0]='B'; bmp[1]='M'; bmp[2]=70; bmp[10]=54; bmp[14]=40;
+    bmp[18]=2; bmp[22]=2; bmp[26]=1; bmp[28]=24;
+    bmp[54]=255; bmp[58]=255; bmp[64]=255;
+    REQUIRE(plat::writeFileAtomic(path, bmp.data(), bmp.size()));
+    REQUIRE(logo.load(path, 4, 2));
+    REQUIRE(logo.draw(out.data(), 256, 256));
+    CHECK_EQ(0xff000000U, out[0]);
+    CHECK_EQ(0xffff0000U, out[1]);
+    CHECK_EQ(0xff0000ffU, out[5]);
+    CHECK_EQ(0xff00ff00U, out[6]);
+    CHECK_EQ(0xff000000U, out[7]);
+    REQUIRE(logo.draw(out.data(), 256, 128));
+    CHECK_EQ(0x7f7f0000U, out[1]);
+    CHECK_EQ(0x7f00007fU, out[5]);
+    bmp[22]=254; bmp[23]=bmp[24]=bmp[25]=255;
+    REQUIRE(plat::writeFileAtomic(path, bmp.data(), bmp.size()));
+    REQUIRE(logo.load(path, 4, 2));
+    REQUIRE(logo.draw(out.data(), 256, 256));
+    CHECK_EQ(0xff0000ffU, out[1]);
+    REQUIRE(plat::writeFileAtomic(path, bmp.data(), bmp.size()-1));
+    CHECK(!logo.load(path, 4, 2));
+    CHECK(!logo.draw(out.data(), 256, 256));
+    bmp[10]=250;
+    REQUIRE(plat::writeFileAtomic(path, bmp.data(), bmp.size()));
+    CHECK(!logo.load(path, 4, 2));
+    removeTempDir(dir);
+}
+
 TEST_CASE(evoSplashIntegrityAndRender) {
     CHECK(plat::EvoSplash::verifyIntegrity());
 

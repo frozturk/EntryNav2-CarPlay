@@ -4,9 +4,8 @@
 // Embedded startup splash screen over Wayland wl_shm + ivi_application
 // (surface 0x7ec00003 on LayerManager layer 0x80000000).
 //
-// All graphics, bitmap glyphs, and attribution watermark are compiled
-// directly into the binary (no external image or archive files) and verified at
-// startup with a keyed BLAKE2b-256 digest.
+// The built-in screen is verified on startup. A local 24-bit BMP may
+// supply the startup picture on displays with a matching configuration.
 
 #ifndef CARPLAY_PLATFORM_EVO_SPLASH_HPP
 #define CARPLAY_PLATFORM_EVO_SPLASH_HPP
@@ -15,6 +14,7 @@
 #include <stdint.h>
 
 #include <string>
+#include <vector>
 
 #include "carplay/platform/evo_ilm.hpp"
 #include "carplay/platform/thread.hpp"
@@ -31,6 +31,7 @@ struct EvoSplashConfig {
     uint32_t screen_h;
     std::string ilm_ctl_path;
     std::string compositor_conf_path;
+    std::string bitmap_path;
 
     EvoSplashConfig()
         : surface_id(kDefaultSplashSurfaceId),
@@ -39,6 +40,15 @@ struct EvoSplashConfig {
           screen_h(480U),
           ilm_ctl_path(),
           compositor_conf_path() {}
+};
+
+// Decoded once by the splash worker. Failed loads leave the built-in screen selected.
+class SplashBitmap {
+public:
+    bool load(const std::string& path, unsigned width, unsigned height);
+    bool draw(uint32_t* dst, uint32_t level, uint32_t alpha) const;
+private:
+    std::vector<uint32_t> pixels_;
 };
 
 class EvoSplash {

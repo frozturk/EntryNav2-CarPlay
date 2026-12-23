@@ -509,6 +509,8 @@ bool CarPlayDaemon::start() {
         splash_cfg.screen_h = panel_h;
         splash_cfg.ilm_ctl_path = config_.video_config.ilm_ctl_path;
         splash_cfg.compositor_conf_path = config_.video_config.compositor_conf_path;
+        if (!config_.data_dir.empty())
+            splash_cfg.bitmap_path = joinPath(config_.data_dir, "splash.bmp");
         splash_.start(splash_cfg);
     }
 

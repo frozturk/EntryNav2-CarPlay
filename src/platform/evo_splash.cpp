@@ -23,6 +23,7 @@ extern "C" {
 }
 
 #include "carplay/platform/log.hpp"
+#include "carplay/platform/file_util.hpp"
 
 namespace carplay {
 namespace platform {
@@ -160,6 +161,83 @@ void EvoSplash::computeAssetDigest(const char* title,
         crypto_blake2b_update(&ctx, glyph_bytes, glyph_len);
     }
     crypto_blake2b_final(&ctx, out_digest);
+}
+
+namespace {
+uint32_t bmp32(const uint8_t* b) {
+    return b[0] | (uint32_t(b[1]) << 8) | (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24);
+}
+
+// Sample at pixel centres with eight fractional bits for bilinear filtering.
+unsigned sampleAt(unsigned pos, unsigned src, unsigned dst) {
+    const unsigned v = (2 * pos + 1) * src * 128 / dst;
+    return v < 128 ? 0 : (v - 128 > (src - 1) * 256 ? (src - 1) * 256 : v - 128);
+}
+}  // namespace
+
+bool SplashBitmap::load(const std::string& path, unsigned width, unsigned height) {
+    pixels_.clear();
+    if (!width || !height || width > 2048 || height > 1200) return false;
+    try {
+        std::vector<uint8_t> file;
+        if (readFileBounded(path, 4U * 1024 * 1024, file) != kFileReadOk || file.size() < 54)
+            return false;
+        const uint8_t* b = file.data();
+        if (b[0] != 'B' || b[1] != 'M' || bmp32(b+14) != 40 ||
+            bmp32(b+26) != 0x00180001U || bmp32(b+30) != 0) return false;
+        const unsigned offset = bmp32(b+10), sw = bmp32(b+18), raw_h = bmp32(b+22);
+        const bool top = (raw_h & 0x80000000U) != 0;
+        const unsigned sh = top ? 0U - raw_h : raw_h;
+        if (offset < 54 || offset > file.size() || !sw || !sh || sw > 2048 || sh > 1200)
+            return false;
+        const unsigned stride = (sw * 3 + 3) & ~3U;
+        if (sh * stride > file.size() - offset) return false;
+
+        // The F20 800x480 panel is physically 16:9. Fit in physical space.
+        const unsigned physical_w = width == 800 && height == 480 ? 853 : width;
+        unsigned dw = width, dh = height;
+        if (sw * height > sh * physical_w)
+            dh = (sh * physical_w + sw / 2) / sw;
+        else
+            dw = static_cast<unsigned>((uint64_t(sw) * height * width + sh * physical_w / 2) /
+                                       (sh * physical_w));
+        if (!dw || !dh) return false;
+        pixels_.assign(width * height, 0U);
+        for (unsigned y = 0; y < dh; ++y) {
+            const unsigned v = sampleAt(y, sh, dh), sy = v >> 8, fy = v & 255;
+            const unsigned sy2 = sy + (sy + 1 < sh);
+            const uint8_t* row = b + offset + stride * (top ? sy : sh - 1 - sy);
+            const uint8_t* next = b + offset + stride * (top ? sy2 : sh - 1 - sy2);
+            for (unsigned x = 0; x < dw; ++x) {
+                const unsigned u = sampleAt(x, sw, dw), sx = u >> 8, fx = u & 255;
+                const unsigned sx2 = sx + (sx + 1 < sw);
+                uint32_t rgb = 0;
+                for (unsigned c = 0; c < 3; ++c) {
+                    const unsigned i = sx * 3 + c, j = sx2 * 3 + c;
+                    const unsigned a = row[i] * (256 - fx) + row[j] * fx;
+                    const unsigned d = next[i] * (256 - fx) + next[j] * fx;
+                    rgb |= ((a * (256 - fy) + d * fy + 32768) >> 16) << (8 * c);
+                }
+                pixels_[(y + (height - dh) / 2) * width + x + (width - dw) / 2] = rgb;
+            }
+        }
+        return true;
+    } catch (...) {
+        pixels_.clear();
+        return false;
+    }
+}
+
+bool SplashBitmap::draw(uint32_t* dst, uint32_t level, uint32_t alpha) const {
+    if (!dst || pixels_.empty()) return false;
+    const unsigned gain = (level * alpha) >> 8;
+    const uint32_t a = ((255U * alpha) >> 8) << 24;
+    for (size_t i = 0; i < pixels_.size(); ++i) {
+        const uint32_t p = pixels_[i];
+        dst[i] = a | ((((p & 0xff00ffU) * gain) >> 8) & 0xff00ffU) |
+                     ((((p & 0x00ff00U) * gain) >> 8) & 0x00ff00U);
+    }
+    return true;
 }
 
 bool EvoSplash::verifyIntegrity() {
@@ -350,6 +428,7 @@ struct EvoSplash::Wayland {
     int shm_fd;
     uint32_t w;
     uint32_t h;
+    SplashBitmap bitmap;
     int next_buf;
     WlRegistryListener reg_listener;
     WlBufferListener buf_listener;
@@ -556,7 +635,7 @@ struct EvoSplash::Wayland {
         uint32_t* dst = map + static_cast<size_t>(idx) * count;
         if (alpha == 0U) {
             memset(dst, 0, count * sizeof(uint32_t));
-        } else {
+        } else if (!bitmap.draw(dst, title_level, alpha)) {
             EvoSplash::renderFrame(dst, w, h, title_level, alpha);
         }
         busy[idx] = true;
@@ -775,6 +854,10 @@ void EvoSplash::threadEntry(void* self) {
 
 void EvoSplash::run() {
     Wayland w;
+    if (!cfg_.bitmap_path.empty() && pathExists(cfg_.bitmap_path)) {
+        const bool ok = w.bitmap.load(cfg_.bitmap_path, cfg_.screen_w, cfg_.screen_h);
+        CARPLAY_LOG_INFO("splash", "%s", ok ? "loaded splash.bmp" : "using built-in screen");
+    }
     EvoIlm ilm(cfg_.ilm_ctl_path, cfg_.compositor_conf_path);
     bool placed = false;
 

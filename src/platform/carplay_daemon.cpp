@@ -881,7 +881,6 @@ void CarPlayDaemon::stop() {
     }
     delete audio_source_;
     audio_source_ = NULL;
-    // Give Bluetooth music back only after ALSA entertainment and vMOST 0x315 are released.
     bt_music_.stop();
     video_.stop();
     video_running_ = false;
@@ -1154,7 +1153,6 @@ void CarPlayDaemon::stepAudioSource() {
         // This car does not give us its speakers: untick the setting and start again with
         // Bluetooth audio. The iDrive plugin does the restart (not during a call or in reverse).
         speakers_off_ = true;
-        bt_music_.giveBack();
         CARPLAY_LOG_WARN("audio", "audio route: the car refused its speakers (%s); turning \"Car "
                          "speakers\" off and going back to Bluetooth audio",
                          audioRouteStateName(st));
@@ -1572,7 +1570,9 @@ void CarPlayDaemon::onCommand(session::Session& /*session*/,
         }
     } else if (type == "disableBluetooth") {
         CARPLAY_LOG_INFO("airplay", "disableBluetooth %s", commandText(params).c_str());
-        if (config_.own_audio_source && config_.release_bt_music && !speakers_off_) {
+        // Our own wireless session has its iAP2 link on the same Bluetooth stack: not dropped there.
+        if (config_.own_audio_source && config_.release_bt_music && !speakers_off_ &&
+            connectivity_.activeTransport() != kActiveWireless) {
             bt_music_.release();
         }
     }
@@ -1591,7 +1591,6 @@ void CarPlayDaemon::onDebugLog(const std::string& message) {
 
 void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     connectivity_.onAirPlaySessionEnded();
-    bt_music_.giveBack();
     route_guidance_.reset();
     kombi_hud_.onSessionEnded();
     session_focus_initialized_ = false;

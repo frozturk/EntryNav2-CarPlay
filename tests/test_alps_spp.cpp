@@ -767,7 +767,7 @@ struct FakeDbusWorld {
     std::vector<std::vector<uint8_t> > sent_uuid_reqs;
     uint8_t stored_cfg[kAlpsMaxInstances];
     int data_req_count;
-    std::vector<FakeDbusMsg> sent_link_reqs;  // BtApplDevice(Dis)connectReq
+    std::vector<FakeDbusMsg> sent_link_reqs;  // BtApplDevice(Dis)connectReq, ...DisconnectAllReq
     bool fail_dispatch;
     int fail_bus_get_count;
     int bus_get_count;
@@ -1026,7 +1026,7 @@ dbus_bool_raw fakeConnSend(DbusConnection*, DbusMessage* dm, uint32_t*) {
 
 DbusMessage* fakeSendWithReply(DbusConnection*, DbusMessage* q, int, DbusErrorRaw*) {
     FakeDbusMsg* req = asMsg(q);
-    if (req->iface == kAlpsDbusDmInterface && req->member.compare(0, 12, "BtApplDevice") == 0) {
+    if (req->iface == kAlpsDbusDmInterface && req->member.compare(0, 9, "BtApplDev") == 0) {
         FakeDbusWorld& w = FakeDbusWorld::instance();
         LockGuard g(w.mu);
         w.sent_link_reqs.push_back(*req);
@@ -1833,74 +1833,7 @@ TEST_CASE(dbusAlpsSppLinkWithFakeDbusTable) {
 #endif
 }
 
-TEST_CASE(btMusicPolicyDropsOnlyMusicAndGivesItBack) {
-    typedef carplay::platform::BtMusicPolicy P;
-    const uint8_t phone[6] = {1U, 2U, 3U, 4U, 5U, 6U};
-    P p;
-    CHECK_EQ(P::kNone, p.next(0, false));
-    p.setWanted(true, 1000);
-    CHECK_EQ(P::kDisconnect, p.next(1000, false));
-    CHECK_EQ(P::kNone, p.next(1050, false));
-    CHECK(!p.onDisconnected(2U, 0U, 0U, phone, 1100));  // calls
-    CHECK(!p.onDisconnected(4U, 1U, 0U, phone, 1100));  // another instance
-    CHECK(!p.onDisconnected(4U, 0U, 3U, phone, 1100));  // failed
-    CHECK(p.onDisconnected(4U, 0U, 0U, phone, 1100));
-    // A session that comes right back: nothing is connected in between.
-    p.setWanted(false, 2000);
-    CHECK_EQ(P::kNone, p.next(4999, false));
-    p.setWanted(true, 4999);
-    CHECK_EQ(P::kNone, p.next(9000, false));
-    p.setWanted(false, 10000);
-    CHECK_EQ(P::kConnect, p.next(13000, false));
-    CHECK_BYTES_EQ(std::vector<uint8_t>(phone, phone + 6),
-                   std::vector<uint8_t>(p.address(), p.address() + 6));
-    CHECK_EQ(P::kNone, p.next(20000, true));
-
-    // The phone connects its music again during a session: dropped again, three times at most.
-    P q;
-    q.setWanted(true, 0);
-    CHECK_EQ(P::kDisconnect, q.next(0, false));
-    for (int i = 1; i <= 4; ++i) {
-        q.onConnected(2U, 0U, 0U);
-        CHECK_EQ(P::kNone, q.next(i * 1000, false));
-        q.onConnected(4U, 0U, 1U);  // an attempt that failed
-        CHECK_EQ(P::kNone, q.next(i * 1000, false));
-        q.onConnected(4U, 0U, 0U);
-        CHECK_EQ(i < 3 ? P::kDisconnect : P::kNone, q.next(i * 1000, false));
-    }
-    // The phone left on its own much later: not ours to give back.
-    CHECK(!q.onDisconnected(4U, 0U, 0U, phone, 60000));
-    q.setWanted(false, 61000);
-    CHECK_EQ(P::kNone, q.next(90000, true));
-
-    // Nothing was connected: nothing to give back.
-    P r;
-    r.setWanted(true, 0);
-    CHECK_EQ(P::kDisconnect, r.next(0, false));
-    r.setWanted(false, 100);
-    CHECK_EQ(P::kNone, r.next(200, true));
-}
-
 #ifndef _WIN32
-void pushMusicLink(bool up) {
-    FakeDbusMsg* s = makeFakeSignal(kAlpsDbusDmInterface,
-                                    up ? "BtApplDeviceConnectInd" : "BtApplDeviceDisconnectInd",
-                                    up ? "yayty" : "yayyty");
-    FakeDbusArg status; status.type = 'y';
-    FakeDbusArg addr; addr.type = 'a'; addr.bytes.assign(6U, 0x11U);
-    FakeDbusArg reason; reason.type = 'y'; reason.u8 = 1U;
-    FakeDbusArg function; function.type = 't'; function.u64 = 4ULL;
-    FakeDbusArg instance; instance.type = 'y';
-    s->args.push_back(status);
-    s->args.push_back(addr);
-    if (!up) {
-        s->args.push_back(reason);
-    }
-    s->args.push_back(function);
-    s->args.push_back(instance);
-    FakeDbusWorld::instance().pushSignal(s);
-}
-
 size_t waitLinkReqs(size_t n) {
     for (int i = 0; i < 200; ++i) {
         {
@@ -1915,75 +1848,29 @@ size_t waitLinkReqs(size_t n) {
     return FakeDbusWorld::instance().sent_link_reqs.size();
 }
 
-TEST_CASE(btMusicReleaseAsksTheCarsBluetoothStack) {
+TEST_CASE(btMusicReleaseDropsBluetoothOncePerSession) {
+    // The car refuses BtApplDeviceDisconnectReq for music (function 4), so all links are dropped.
     FakeDbusWorld& w = FakeDbusWorld::instance();
     w.reset();
     const DbusApi api = buildFakeDbusApi();
-    {
-        carplay::platform::BtMusicRelease music(&api);
-        music.giveBack();  // no session yet: no thread, no request
-        music.stop();
+    carplay::platform::BtMusicRelease music(&api);
+    music.stop();  // no session yet: no thread, no request
+    CHECK_EQ(0U, w.sent_link_reqs.size());
+    for (size_t session = 1U; session <= 2U; ++session) {
         music.release();
-        REQUIRE(waitLinkReqs(1U) == 1U);
-        pushMusicLink(false);
-        ::usleep(100000);
-        music.stop();  // leaving gives the link back at once
-        REQUIRE(waitLinkReqs(2U) == 2U);
+        music.stop();
+        REQUIRE(w.sent_link_reqs.size() == session);  // once, and nothing to give back
+        CHECK_EQ(std::string("BtApplDevDisconnectAllReq"), w.sent_link_reqs[session - 1U].member);
+        CHECK(w.sent_link_reqs[session - 1U].args.empty());
+        CHECK_EQ(session, w.flushed_before_close);
+        CHECK(w.closed);
+        w.closed = false;
     }
-    LockGuard g(w.mu);
-    const FakeDbusMsg& off = w.sent_link_reqs[0];
-    CHECK_EQ(std::string("BtApplDeviceDisconnectReq"), off.member);
-    REQUIRE(off.args.size() == 2U);
-    CHECK_EQ(4U, static_cast<unsigned>(off.args[0].u64));
-    CHECK_EQ(0U, static_cast<unsigned>(off.args[1].u8));
-    const FakeDbusMsg& on = w.sent_link_reqs[1];
-    CHECK_EQ(std::string("BtApplDeviceConnectReq"), on.member);
-    REQUIRE(on.args.size() == 3U);
-    CHECK_BYTES_EQ(std::vector<uint8_t>(6U, 0x11U), on.args[0].bytes);
-    CHECK_EQ(4U, static_cast<unsigned>(on.args[1].u64));
-    CHECK_EQ(0U, static_cast<unsigned>(on.args[2].u8));
-    CHECK_EQ(2U, w.flushed_before_close);
-    CHECK(w.closed);
 }
 
-TEST_CASE(btMusicReleaseRecoversAfterBusCloseAndExitRace) {
+TEST_CASE(btMusicReleaseKeepsARequestMadeWhileAnotherFails) {
     FakeDbusWorld& w = FakeDbusWorld::instance();
-    w.reset();
     const DbusApi api = buildFakeDbusApi();
-
-    // 1. After the system bus closes mid-session, a later release() must still disconnect again
-    //    instead of keeping stale policy_.wanted_ == true.
-    {
-        carplay::platform::BtMusicRelease music(&api);
-        music.release();
-        REQUIRE(waitLinkReqs(1U) == 1U);
-        {
-            LockGuard g(w.mu);
-            w.fail_dispatch = true;
-        }
-        for (int i = 0; i < 200; ++i) {
-            {
-                LockGuard g(w.mu);
-                if (w.closed) {
-                    break;
-                }
-            }
-            ::usleep(10000);
-        }
-        {
-            LockGuard g(w.mu);
-            REQUIRE(w.closed);
-            w.closed = false;
-            w.fail_dispatch = false;
-        }
-        ::usleep(50000);  // let threadMain finish
-        music.release();
-        CHECK_EQ(2U, waitLinkReqs(2U));
-        music.stop();
-    }
-
-    // 2. If release() arrives while a failing worker is still unwinding (before finished_ = true),
-    //    the request must not be lost.
     w.reset();
     {
         LockGuard g(w.mu);
@@ -2006,7 +1893,6 @@ TEST_CASE(btMusicReleaseRecoversAfterBusCloseAndExitRace) {
             LockGuard g(w.mu);
             REQUIRE(w.in_err_free);
         }
-        // Worker has not set finished_ = true yet; call release() now, then let it unwind.
         music.release();
         {
             LockGuard g(w.mu);

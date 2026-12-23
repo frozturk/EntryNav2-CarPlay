@@ -10,6 +10,8 @@
 #include "carplay/pairing.hpp"
 #include "carplay/platform/evo_audio.hpp"
 #include "carplay/platform/evo_mic.hpp"
+#include "carplay/platform/call_mic_rate.hpp"
+#include "carplay/platform/factory_voice.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/media_engine.hpp"
 #include "carplay/platform/net_compat.hpp"
@@ -38,6 +40,16 @@ namespace plat = carplay::platform;
 namespace rtsp = carplay::rtsp;
 namespace session = carplay::session;
 namespace tlv8 = carplay::tlv8;
+
+// Link this test binary with a stand-in for the BMW helper. The production
+// implementation lives in a separate archive member and needs actual BMW IPC.
+namespace carplay { namespace platform {
+static bool test_factory_enabled = false;
+bool factoryVoiceEnabled() { return test_factory_enabled; }
+void factoryVoicePause() {}
+bool FactoryVoice::begin() { return test_factory_enabled; }
+void FactoryVoice::end() {}
+} }
 
 namespace {
 
@@ -1339,6 +1351,111 @@ TEST_CASE(evoMicCancelsEchoOnlyInCalls) {
     CHECK(mockState().findByName("mic1", 1) != NULL);
     mic.stop();
     CHECK_EQ(0, g_speex_live);
+}
+
+TEST_CASE(factoryMicKeepsItsCaptureRateForHighRateCalls) {
+    CHECK_EQ(16000U, plat::callCaptureRate(44100U, true));
+    CHECK_EQ(16000U, plat::callCaptureRate(16000U, true));
+    CHECK_EQ(24000U, plat::callCaptureRate(24000U, true));
+    CHECK_EQ(44100U, plat::callCaptureRate(44100U, false));
+    plat::CallMicUpsampler converter;
+    std::vector<int16_t> pcm(320, 1000), out;
+    converter.convert(&pcm[0], pcm.size(), out);
+    REQUIRE(out.size() == 882U);
+    for (size_t i = 80; i < out.size(); ++i) CHECK_EQ(1000, out[i]);
+}
+
+TEST_CASE(factoryMicShortReadsKeepTimingAndPitch) {
+    const double two_pi = 6.283185307179586;
+    std::vector<int16_t> pcm(16000), reference, block, streamed;
+    for (size_t i = 0; i < pcm.size(); ++i)
+        pcm[i] = static_cast<int16_t>(12000*sin(two_pi*1000*i/16000));
+    plat::CallMicUpsampler whole, partial;
+    whole.convert(&pcm[0], pcm.size(), reference);
+    for (size_t pos = 0; pos < pcm.size();) {
+        const size_t count = std::min(pcm.size()-pos, 1 + (pos*17)%320);
+        partial.convert(&pcm[pos], count, block);
+        streamed.insert(streamed.end(), block.begin(), block.end());
+        pos += count;
+    }
+    REQUIRE(streamed.size() == 44100U);
+    CHECK(streamed == reference);
+    double worst_error = 0;
+    for (size_t i = 80; i < streamed.size(); ++i) {
+        const double expected = 12000*sin(two_pi*1000*(i/44100.0-12.0/16000));
+        worst_error = std::max(worst_error, fabs(expected-streamed[i]));
+    }
+    CHECK(worst_error < 25.0);
+}
+
+namespace {
+struct TestFactoryMode {
+    TestFactoryMode() { plat::test_factory_enabled = true; }
+    ~TestFactoryMode() { plat::test_factory_enabled = false; }
+};
+
+long stallFirstCapture(void* pcm, void* buffer, unsigned long frames) {
+    if (pcm == mockState().findByName("bmw_call", 0)) return -EAGAIN;
+    return mockReadi(pcm, buffer, frames);
+}
+
+long stallEveryCapture(void*, void*, unsigned long) { return -EAGAIN; }
+bool micReadFailed(void* user) {
+    return static_cast<plat::EvoMic*>(user)->stats().read_errors != 0;
+}
+}
+
+TEST_CASE(factoryMicRecoversOnceAndDeliversHighRatePackets) {
+    TestFactoryMode mode;
+    mockState().reset();
+    mockState().capture_pattern.push_back(1200);
+    plat::AlsaApi api = makeMockApi();
+    api.snd_pcm_readi = &stallFirstCapture;
+    MicCaptureRecorder rec;
+    plat::EvoMic mic(api);
+    REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+    audio::MicStreamParams p;
+    p.supported = true;
+    p.format.codec = audio::kCodecLpcm;
+    p.format.channels = 1U;
+    p.format.sample_rate = 44100U;
+    REQUIRE(mic.startCapture(p, true));
+    MicTargetCtx target = {&rec, 1764U};
+    REQUIRE(waitForCondition(&hasCapturedSamples, &target));
+    mic.stop();
+    REQUIRE(mockState().countByName("bmw_call") == 2U);
+    for (size_t i = 0; i < 2; ++i) {
+        MockHandle* h = mockState().findByName("bmw_call", i);
+        REQUIRE(h != NULL);
+        CHECK_EQ(16000U, h->rate);
+        CHECK(h->closed);
+    }
+    REQUIRE(rec.chunk_sizes.size() >= 2U);
+    CHECK_EQ(882U, rec.chunk_sizes[0]);
+    CHECK_EQ(882U, rec.chunk_sizes[1]);
+    CHECK_EQ(1200, rec.samples[1000]);
+    CHECK_EQ(0ULL, mic.stats().read_errors);
+}
+
+TEST_CASE(factoryMicPersistentStallStopsAfterOneRetry) {
+    TestFactoryMode mode;
+    mockState().reset();
+    plat::AlsaApi api = makeMockApi();
+    api.snd_pcm_readi = &stallEveryCapture;
+    MicCaptureRecorder rec;
+    plat::EvoMic mic(api);
+    REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+    audio::MicStreamParams p;
+    p.supported = true;
+    p.format.codec = audio::kCodecLpcm;
+    p.format.channels = 1U;
+    p.format.sample_rate = 44100U;
+    REQUIRE(mic.startCapture(p, true));
+    REQUIRE(waitForCondition(&micReadFailed, &mic));
+    mic.stop();
+    CHECK_EQ(2U, mockState().countByName("bmw_call"));
+    CHECK_EQ(0U, rec.samples.size());
+    CHECK_EQ(1ULL, mic.stats().read_errors);
 }
 
 TEST_CASE(evoMicCaptureRatesRecoveryAndRapidRestarts) {

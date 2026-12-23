@@ -1399,9 +1399,10 @@ long stallFirstCapture(void* pcm, void* buffer, unsigned long frames) {
     return mockReadi(pcm, buffer, frames);
 }
 
-long stallEveryCapture(void*, void*, unsigned long) { return -EAGAIN; }
-bool micReadFailed(void* user) {
-    return static_cast<plat::EvoMic*>(user)->stats().read_errors != 0;
+long stallFactoryCapture(void* pcm, void* buffer, unsigned long frames) {
+    for (size_t i = 0; i < mockState().countByName("bmw_call"); ++i)
+        if (pcm == mockState().findByName("bmw_call", i)) return -EAGAIN;
+    return mockReadi(pcm, buffer, frames);
 }
 }
 
@@ -1437,11 +1438,12 @@ TEST_CASE(factoryMicRecoversOnceAndDeliversHighRatePackets) {
     CHECK_EQ(0ULL, mic.stats().read_errors);
 }
 
-TEST_CASE(factoryMicPersistentStallStopsAfterOneRetry) {
+TEST_CASE(factoryMicPersistentStallFallsBackToTheNormalMicrophone) {
     TestFactoryMode mode;
     mockState().reset();
     plat::AlsaApi api = makeMockApi();
-    api.snd_pcm_readi = &stallEveryCapture;
+    mockState().capture_pattern.push_back(1200);
+    api.snd_pcm_readi = &stallFactoryCapture;
     MicCaptureRecorder rec;
     plat::EvoMic mic(api);
     REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
@@ -1451,11 +1453,18 @@ TEST_CASE(factoryMicPersistentStallStopsAfterOneRetry) {
     p.format.channels = 1U;
     p.format.sample_rate = 44100U;
     REQUIRE(mic.startCapture(p, true));
-    REQUIRE(waitForCondition(&micReadFailed, &mic));
+    MicTargetCtx target = {&rec, 1764U};
+    REQUIRE(waitForCondition(&hasCapturedSamples, &target));
+    // The next call tries the BMW microphone again.
+    mic.stopCapture();
+    REQUIRE(mic.startCapture(p, true));
+    MicTargetCtx next = {&rec, rec.samples.size() + 1764U};
+    REQUIRE(waitForCondition(&hasCapturedSamples, &next));
     mic.stop();
-    CHECK_EQ(2U, mockState().countByName("bmw_call"));
-    CHECK_EQ(0U, rec.samples.size());
-    CHECK_EQ(1ULL, mic.stats().read_errors);
+    CHECK_EQ(4U, mockState().countByName("bmw_call"));
+    CHECK_EQ(2U, mockState().countByName("mic1"));
+    CHECK_EQ(1200, rec.samples[100]);
+    CHECK_EQ(2ULL, mic.stats().read_errors);
 }
 
 TEST_CASE(evoMicCaptureRatesRecoveryAndRapidRestarts) {

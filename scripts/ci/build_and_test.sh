@@ -183,7 +183,7 @@ if [ "$PROFILE" = "armv7-gcc47" ]; then
         name=$(basename "$src" .cpp)
         ELF_TARGETS="$ELF_TARGETS $BUILD_DIR/$name$BIN_EXT"
     done
-    ELF_TARGETS="$ELF_TARGETS $BUILD_DIR/carplayd$BIN_EXT $BUILD_DIR/libEntryCarPlay.so"
+    ELF_TARGETS="$ELF_TARGETS $BUILD_DIR/carplayd$BIN_EXT $BUILD_DIR/bmw_voice $BUILD_DIR/libEntryCarPlay.so"
     for bin in $ELF_TARGETS; do
         [ -f "$bin" ] || continue
         echo "--- $bin"

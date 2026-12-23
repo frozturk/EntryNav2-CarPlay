@@ -1138,7 +1138,7 @@ void syncSettingsModels(void* app) {
     g_fw.update_model_bool(app, rhmi::kDongleModel, pathExists(dataPath(contract::kDongleFlagName)));
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
                            pathExists(dataPath(contract::kSpeakersFlagName)));
-    g_fw.update_model_bool(app, rhmi::kBmwMicModel, !pathExists(dataPath(contract::kBmwMicFlag)));
+    g_fw.update_model_bool(app, rhmi::kBmwMicModel, pathExists(dataPath(contract::kBmwMicFlag)));
     AudioRates rates;
     rates.load(g_data_dir);
     const unsigned models[] = {rhmi::kMusicRateModel, rhmi::kNavRateModel,

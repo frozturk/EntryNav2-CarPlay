@@ -3222,6 +3222,14 @@ TEST_CASE(experimentalSettingsRestartCarPlay) {
     CHECK(plat::pathExists(dir + "/usb"));
     invokeRunnableObj(status_run);
 
+    // The BMW call microphone is off until its setting is turned on.
+    const std::string bmw_mic = dir + "/bmw_mic";
+    CHECK(!plat::pathExists(bmw_mic));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActBmwMic));
+    CHECK(plat::pathExists(bmw_mic));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActBmwMic));
+    CHECK(!plat::pathExists(bmw_mic));
+
     // Cluster navigation is on without a file; the setting needs no restart.
     const std::string kombi_off = dir + "/kombi-off";
     CHECK(mock_env.invokeAction(plat::rhmi::kActKombi));

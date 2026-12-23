@@ -3,6 +3,7 @@
 #
 # Installs:
 #   * /opt/carplay/carplayd
+#   * /opt/carplay/bmw_voice + bmw-call.conf (BMW call microphone; only if both are staged)
 #   * /opt/hmi/data/ro/Plugins/EntryCarPlay/ (HMI plugin, manifest, XML, resource zips)
 #   * /var/local/data/CarPlay/carplay.conf (safe defaults: wireless=0, wired=0)
 #   * Optional systemd unit if --with-systemd is passed or <root>/etc/systemd/system exists
@@ -294,6 +295,12 @@ for _optf in THIRD_PARTY_NOTICES.md; do
         backup_and_install_file "$STAGE_DIR/$_optf" "opt/carplay/$_optf" "0644"
     fi
 done
+
+# 1b. BMW call microphone: carplayd needs the helper and its ALSA overlay together.
+if [ -f "$STAGE_DIR/opt/carplay/bmw_voice" ] && [ -f "$STAGE_DIR/opt/carplay/bmw-call.conf" ]; then
+    backup_and_install_file "$STAGE_DIR/opt/carplay/bmw_voice" "opt/carplay/bmw_voice" "0755"
+    backup_and_install_file "$STAGE_DIR/opt/carplay/bmw-call.conf" "opt/carplay/bmw-call.conf" "0644"
+fi
 
 # 2. HMI Plugin directory (all staged files under opt/hmi/data/ro/Plugins/EntryCarPlay)
 PLUGIN_REL="opt/hmi/data/ro/Plugins/EntryCarPlay"

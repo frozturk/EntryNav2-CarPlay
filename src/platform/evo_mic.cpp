@@ -245,6 +245,9 @@ struct EvoMic::Impl {
     void workerLoop() {
         std::vector<int16_t> buf;
         std::vector<int16_t> clean;
+        // The call whose BMW microphone failed: the rest of it uses the configured microphone.
+        bool factory_failed = false;
+        uint64_t factory_failed_gen = 0;
         for (;;) {
             uint64_t my_gen = 0;
             uint32_t rate = 0;
@@ -270,7 +273,8 @@ struct EvoMic::Impl {
             int err = 0;
             EchoCanceller* echo = NULL;
             FactoryVoice lease;
-            bool factory = call && ch == 1U && factoryVoiceEnabled();
+            bool factory = call && ch == 1U && factoryVoiceEnabled() &&
+                           !(factory_failed && factory_failed_gen == my_gen);
             if (factory) {
                 err = lease.begin() ? openCapture("bmw_call", ch, callCaptureRate(rate, true),
                                                   pcm, true) : -ENODEV;
@@ -312,6 +316,7 @@ struct EvoMic::Impl {
                     sync.unlock();
                     api.snd_pcm_close(pcm);
                     delete echo;
+                    lease.end();  // can take seconds: never while stop() waits for the lock
                     sync.lock();
                     continue;
                 }
@@ -441,6 +446,12 @@ struct EvoMic::Impl {
 
             if (pcm) api.snd_pcm_close(pcm);
             lease.end();
+            if (factory && fatal_read_error) {
+                CARPLAY_LOG_WARN(kTag, "BMW microphone failed, using configured microphone for this call");
+                factory_failed = true;
+                factory_failed_gen = my_gen;
+                fatal_read_error = false;
+            }
             if (echo != NULL) {
                 logEcho(*echo);
                 delete echo;

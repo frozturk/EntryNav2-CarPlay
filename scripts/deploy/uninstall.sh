@@ -87,6 +87,12 @@ last_run.txt
 keep_logs
 wireless_dongle
 car_speakers
+bmw_mic
+bmw-mic-off
+nav-44100
+call-44100
+audio-rates.conf
+media-focus-off
 role_swap.disabled
 role_swap.reset
 role_swap.trial
@@ -177,6 +183,14 @@ if [ ! -f "$MANIFEST" ]; then
         [ "$DRY_RUN" -eq 1 ] || rm -rf "$R/var/local/data/CarPlay"
     fi
 else
+    # A USB update can add these after the install manifest was written. Removed first, so a
+    # RESTORE entry below still brings back a file that was there before the install.
+    for p in "$R/opt/carplay/bmw_voice" "$R/opt/carplay/bmw-call.conf"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            log_act "rm -f $p"
+            [ "$DRY_RUN" -eq 1 ] || rm -f "$p"
+        fi
+    done
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         action=${line%% *}

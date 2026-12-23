@@ -84,8 +84,10 @@ STAGE_DIR  ?= $(BUILD_DIR)/install-root
 
 ifeq ($(TARGET_OS),linux)
 HMI_PLUGIN_SO := $(BUILD_DIR)/libEntryCarPlay.so
+BMW_VOICE_BIN := $(BUILD_DIR)/bmw_voice
 else
 HMI_PLUGIN_SO :=
+BMW_VOICE_BIN :=
 endif
 
 HMI_TEXTS_ZIP  := $(BUILD_DIR)/EntryCarPlay_ALL_Texts.zip
@@ -98,7 +100,7 @@ TEST_SRCS := $(sort $(wildcard tests/test_*.cpp))
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%$(BIN_EXT),$(TEST_SRCS))
 TEST_OBJS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%.o,$(TEST_SRCS))
 
-.PHONY: all core platform daemon speaker-test hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp
+.PHONY: all core platform daemon bmw-voice speaker-test hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp
 
 all: test-host
 
@@ -108,11 +110,13 @@ platform: $(PLATFORM_LIB) $(CORE_LIB)
 
 daemon: $(DAEMON_BIN)
 
+bmw-voice: $(BMW_VOICE_BIN)
+
 hmiapp: $(HMI_PLUGIN_SO)
 
 hmiapp-res: $(HMI_TEXTS_ZIP) $(HMI_IMAGES_ZIP)
 
-tests: $(TEST_BINS) $(DAEMON_BIN) $(HMI_PLUGIN_SO)
+tests: $(TEST_BINS) $(DAEMON_BIN) $(HMI_PLUGIN_SO) $(BMW_VOICE_BIN)
 
 $(CORE_LIB): $(CORE_OBJS)
 	$(AR) rcs $@ $^
@@ -136,6 +140,11 @@ $(BUILD_DIR)/mono_%.o: third_party/monocypher/%.c | $(BUILD_DIR)
 $(DAEMON_BIN): src/daemon/main.cpp $(PLATFORM_LIB) $(CORE_LIB) $(PUBLIC_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
 
+# Helper that holds BMW's hands-free profile during a call. carplayd runs it from its own folder and
+# uses it only when bmw-call.conf is there too. Linux only; the car's library is dlopen()ed.
+$(BUILD_DIR)/bmw_voice: src/tools/bmw_voice.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -ldl -o $@
+
 # Stand-alone bench tool for the car (issue #13); not part of any package.
 SPEAKER_TEST_VERSION ?= 1
 speaker-test: $(BUILD_DIR)/speaker-test
@@ -157,12 +166,17 @@ $(HMI_TEXTS_ZIP): hmiapp/make_db.py hmiapp/EntryCarPlay.xml hmiapp/EntryCarPlay.
 $(HMI_IMAGES_ZIP): hmiapp/make_db.py hmiapp/EntryCarPlay.xml hmiapp/EntryCarPlay.manifest | $(BUILD_DIR)
 	$(PYTHON3) hmiapp/make_db.py --xml hmiapp/EntryCarPlay.xml --images $@
 
-install-layout: $(DAEMON_BIN) $(HMI_PLUGIN_SO) hmiapp/EntryCarPlay.manifest hmiapp/EntryCarPlay.xml $(HMI_TEXTS_ZIP) $(HMI_IMAGES_ZIP)
+install-layout: $(DAEMON_BIN) $(HMI_PLUGIN_SO) $(BMW_VOICE_BIN) scripts/bmw-call.conf hmiapp/EntryCarPlay.manifest hmiapp/EntryCarPlay.xml $(HMI_TEXTS_ZIP) $(HMI_IMAGES_ZIP)
 	mkdir -p $(STAGE_DIR)/opt/carplay
 	mkdir -p $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay
 	mkdir -p $(STAGE_DIR)/var/local/data/CarPlay
 	cp $(DAEMON_BIN) $(STAGE_DIR)/opt/carplay/carplayd
 	chmod 0755 $(STAGE_DIR)/opt/carplay/carplayd
+	if [ -n "$(BMW_VOICE_BIN)" ]; then \
+		cp $(BMW_VOICE_BIN) $(STAGE_DIR)/opt/carplay/bmw_voice && \
+		chmod 0755 $(STAGE_DIR)/opt/carplay/bmw_voice && \
+		cp scripts/bmw-call.conf $(STAGE_DIR)/opt/carplay/bmw-call.conf; \
+	fi
 	if [ -n "$(HMI_PLUGIN_SO)" ] && [ -f "$(HMI_PLUGIN_SO)" ]; then \
 		cp $(HMI_PLUGIN_SO) $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay; \
 		cp $(HMI_PLUGIN_SO) $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay/libEntryCarPlay.so; \

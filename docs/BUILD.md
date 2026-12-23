@@ -93,10 +93,13 @@ Thanks to the dlopen policy, the sysroot is **not needed to build**. It is only 
 4. Deployable targets and vehicle install layout (`F3-P7`):
    ```sh
    make daemon                                 # builds <BUILD_DIR>/carplayd
+   make bmw-voice                              # builds <BUILD_DIR>/bmw_voice (BMW call microphone helper)
    make hmiapp                                 # builds <BUILD_DIR>/libEntryCarPlay.so
    make hmiapp-res                             # builds EntryCarPlay_ALL_{Texts,Images}.zip (requires python3)
    make install-layout                         # stages the full head-unit rootfs tree under <BUILD_DIR>/install-root:
    #   /opt/carplay/carplayd
+   #   /opt/carplay/bmw_voice
+   #   /opt/carplay/bmw-call.conf
    #   /opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay
    #   /opt/hmi/data/ro/Plugins/EntryCarPlay/libEntryCarPlay.so
    #   /opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.manifest

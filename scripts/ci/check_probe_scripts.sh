@@ -544,6 +544,8 @@ mkdir -p \
 printf 'FAKE_CARPLAYD_ELF_V2' > "$STAGE_DIR/opt/carplay/carplayd"
 chmod +x "$STAGE_DIR/opt/carplay/carplayd"
 printf 'FAKE_THIRD_PARTY_NOTICES\n' > "$STAGE_DIR/opt/carplay/THIRD_PARTY_NOTICES.md"
+printf 'FAKE_BMW_VOICE_ELF' > "$STAGE_DIR/opt/carplay/bmw_voice"
+cp scripts/bmw-call.conf "$STAGE_DIR/opt/carplay/bmw-call.conf"
 printf 'FAKE_PLUGIN_SO' > "$STAGE_DIR/opt/hmi/data/ro/Plugins/EntryCarPlay/libEntryCarPlay.so"
 printf 'FAKE_MANIFEST' > "$STAGE_DIR/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.manifest"
 printf 'FAKE_XML' > "$STAGE_DIR/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.xml"
@@ -587,6 +589,10 @@ fi
 sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" --with-systemd >/dev/null
 [ -x "$FAKE_ROOT/opt/carplay/carplayd" ]
 [ -f "$FAKE_ROOT/opt/carplay/THIRD_PARTY_NOTICES.md" ]
+# BMW call microphone: carplayd needs an executable helper and a readable overlay beside it.
+[ -x "$FAKE_ROOT/opt/carplay/bmw_voice" ]
+cmp -s scripts/bmw-call.conf "$FAKE_ROOT/opt/carplay/bmw-call.conf"
+[ ! -x "$FAKE_ROOT/opt/carplay/bmw-call.conf" ]
 [ -f "$FAKE_ROOT/opt/carplay/.installed-by-entrycarplay" ]
 [ -f "$FAKE_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.manifest" ]
 [ -f "$FAKE_ROOT/etc/systemd/system/entry-carplay.service" ]
@@ -619,6 +625,9 @@ esac
 : > "$FAKE_ROOT/var/local/data/CarPlay/app-guard"
 : > "$FAKE_ROOT/var/local/data/CarPlay/bootguard"
 : > "$FAKE_ROOT/var/local/data/CarPlay/usb"
+for f in bmw_mic bmw-mic-off nav-44100 call-44100 audio-rates.conf media-focus-off buttons.conf splash.bmp; do
+    printf "x\n" > "$FAKE_ROOT/var/local/data/CarPlay/$f"
+done
 printf 'runtime log\n' > "$FAKE_ROOT/var/local/data/CarPlay/app.log"
 printf 'id\n' > "$FAKE_ROOT/var/local/data/CarPlay/identity.bin"
 printf 'ctrl\n' > "$FAKE_ROOT/var/local/data/CarPlay/controllers.bin"
@@ -660,6 +669,7 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/accessory_ltpk.key" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/controller_pairings.tsv" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/lockdown_pairings.bin" ]
+[ -e "$FAKE_ROOT/var/local/data/CarPlay/audio-rates.conf" ]
 
 # Reinstall cleanly then full uninstall (without --keep-data) removes app-created runtime files
 rm -f "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
@@ -675,6 +685,12 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/bootguard" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/usb" ]
+for f in bmw_mic bmw-mic-off nav-44100 call-44100 audio-rates.conf media-focus-off; do
+    if [ -e "$FAKE_ROOT/var/local/data/CarPlay/$f" ]; then echo "FAIL: uninstall left $f" >&2; exit 1; fi
+done
+# Files the owner made by hand stay.
+[ -e "$FAKE_ROOT/var/local/data/CarPlay/buttons.conf" ]
+[ -e "$FAKE_ROOT/var/local/data/CarPlay/splash.bmp" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/app.log" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/identity.bin" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/controllers.bin" ]
@@ -701,6 +717,20 @@ sh scripts/deploy/uninstall.sh --root "$BARE_ROOT" >/dev/null
 [ ! -e "$BARE_ROOT/etc/systemd/system/entry-carplay.service" ]
 [ ! -L "$BARE_ROOT/etc/systemd/system/multi-user.target.wants/entry-carplay.service" ]
 [ -e "$BARE_ROOT/etc/systemd/system/other.service" ]
+
+# 4e3. Half a BMW microphone set is not installed. If a USB update adds the files later, they are
+#      missing from the install manifest and the uninstaller must still remove them.
+VOICE_ROOT="$TMP_BASE/voice_root"
+mkdir -p "$VOICE_ROOT"
+mv "$STAGE_DIR/opt/carplay/bmw-call.conf" "$TMP_BASE/bmw-call.conf"
+sh scripts/deploy/install.sh --root "$VOICE_ROOT" --stage "$STAGE_DIR" >/dev/null
+mv "$TMP_BASE/bmw-call.conf" "$STAGE_DIR/opt/carplay/bmw-call.conf"
+[ ! -e "$VOICE_ROOT/opt/carplay/bmw_voice" ]
+cp "$STAGE_DIR/opt/carplay/bmw_voice" "$STAGE_DIR/opt/carplay/bmw-call.conf" "$VOICE_ROOT/opt/carplay/"
+sh scripts/deploy/uninstall.sh --root "$VOICE_ROOT" --dry-run >/dev/null
+[ -e "$VOICE_ROOT/opt/carplay/bmw_voice" ]
+sh scripts/deploy/uninstall.sh --root "$VOICE_ROOT" >/dev/null
+[ ! -e "$VOICE_ROOT/opt/carplay" ]
 
 # 4f. --no-udev-rule skips the rule (and records nothing for it); a pre-existing file with the
 #     rule's name is backed up and restored byte-for-byte.

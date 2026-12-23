@@ -228,8 +228,10 @@ int main(int argc, char** argv) {
         return carplay::platform::audioSourceHelperMain(argv[2]);
     }
 #ifdef __linux__
-    // Opt in with an adjacent helper and ALSA overlay. Do this before creating
-    // threads or opening ALSA. Respect an existing explicit audio configuration.
+    // Prepare the BMW call microphone when its helper and ALSA overlay are installed. Do this
+    // before creating threads or opening ALSA. Respect an existing explicit audio configuration.
+    // Undone below unless the menu setting is on.
+    bool bmw_overlay_set = false;
     if (!getenv("ALSA_CONFIG_PATH") && !getenv("ENTRYNAV2_FACTORY_CALL")) {
         char exe[1024];
         const ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe));
@@ -240,6 +242,7 @@ int main(int argc, char** argv) {
             if (!access((dir + "bmw_voice").c_str(), X_OK) && !access(overlay.c_str(), R_OK)
                 && !setenv("ALSA_CONFIG_PATH", overlay.c_str(), 0)) {
                 setenv("ENTRYNAV2_FACTORY_CALL", "mic", 0);
+                bmw_overlay_set = true;
             }
         }
     }
@@ -614,9 +617,16 @@ int main(int argc, char** argv) {
         }
     }
 #ifdef __linux__
-    if (carplay::platform::pathExists(carplay::platform::joinPath(
+    // iDrive menu "BMW call microphone", off by default: the car's own ALSA setup stays in use.
+    if (!carplay::platform::pathExists(carplay::platform::joinPath(
             cfg.data_dir, carplay::platform::contract::kBmwMicFlag))) {
         unsetenv("ENTRYNAV2_FACTORY_CALL");
+        if (bmw_overlay_set) {
+            unsetenv("ALSA_CONFIG_PATH");
+        }
+    } else {
+        CARPLAY_LOG_INFO("daemon", "BMW call microphone is on: %s",
+                         getenv("ENTRYNAV2_FACTORY_CALL") != NULL ? "ready" : "files not installed");
     }
 #endif
     // iDrive menu "Car speakers": CarPlay's own sound, played by the car itself.

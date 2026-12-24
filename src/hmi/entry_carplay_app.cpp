@@ -2517,12 +2517,13 @@ struct VoiceListenerState {
     void** speech_inst_ptr;
     void* speech_detached_inst;
     void* a4a_fn;
-    void* a4a_inst;
+    void* a4a_cache_fn;  // hmiplugin::getInstanceCacheByIdentifier
+    void* a4a_detached_inst;
 };
 
 VoiceListenerState g_voice = {
     false, false, false, false, false, false, false,
-    NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL
+    NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL
 };
 char g_voice_listener_target;  // only its address is used, as our listener's object
 
@@ -2570,62 +2571,47 @@ bool isFirmwareAfter2018() {
     return true;
 }
 
-/// Resolves IDevA4AVoiceSession from HmiMain3D's per-thread instance cache.
-/// Must be called only on iDrive's CHmiAppProcUnit thread (appOnInit), never from a posted task.
-void* resolveA4AVoiceSessionOnce(void* s_a4_fn,
-                                 void* s_bn,
-                                 void* s_a4_req,
-                                 char* reason,
-                                 size_t reason_sz) {
-#ifdef _WIN32
-    (void)s_a4_fn;
-    (void)s_bn;
-    (void)s_a4_req;
-    if (reason != NULL && reason_sz > 0U) {
-        reason[0] = '\0';
+/// The IDevA4AVoiceSession that the calling thread's instance cache holds now, or NULL.
+/// Only looks: CPluginInstanceCacheTLS::request<T>() can wait on a semaphore and can reach abort(),
+/// so it is never called, and an instance that iDrive has not made yet stays absent. The cache entry
+/// belongs to the calling thread, so neither it nor the instance is kept: each use looks again, on
+/// the thread it runs on. `reason`, if given, says why there is none.
+void* currentA4AVoiceSession(const char** reason) {
+    const char* why = "";
+    void* found = NULL;
+#ifndef _WIN32
+    if (g_voice.a4a_fn == NULL) {
+        why = " (missing CDevA4AVoiceSession::onMFLEvent)";
+    } else if (g_voice.a4a_cache_fn == NULL) {
+        why = " (missing getInstanceCacheByIdentifier)";
+    } else {
+        typedef void* (*CacheByNameFn)(const char* name);
+        typedef void* (*CacheEntryFn)(void* cache);
+        CacheByNameFn by_name = NULL;
+        memcpy(&by_name, &g_voice.a4a_cache_fn, sizeof(by_name));
+        void* const cache = by_name("IDevA4AVoiceSession");
+        void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
+        if (cache_vtbl == NULL || cache_vtbl[2] == NULL) {
+            why = " (IDevA4AVoiceSession cache unavailable)";
+        } else {
+            CacheEntryFn get_entry = NULL;
+            memcpy(&get_entry, &cache_vtbl[2], sizeof(get_entry));
+            void* const entry = get_entry(cache);
+            if (entry == NULL) {
+                why = " (IDevA4AVoiceSession TLS entry null)";
+            } else {
+                found = *reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
+                if (found == NULL) {
+                    why = " (IDevA4AVoiceSession not made yet; looked for at each voice key press)";
+                }
+            }
+        }
     }
-    return NULL;
-#else
-    if (s_a4_fn == NULL) {
-        snprintf(reason, reason_sz, " (missing CDevA4AVoiceSession::onMFLEvent)");
-        return NULL;
-    }
-    if (s_bn == NULL) {
-        snprintf(reason, reason_sz, " (missing getInstanceCacheByIdentifier)");
-        return NULL;
-    }
-    typedef void* (*CacheByNameFn)(const char* name);
-    typedef void* (*CacheEntryFn)(void* cache);
-    typedef void (*RequestFn)(void* entry);
-    CacheByNameFn by_name = NULL;
-    memcpy(&by_name, &s_bn, sizeof(by_name));
-    void* const cache = by_name("IDevA4AVoiceSession");
-    void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
-    if (cache_vtbl == NULL || cache_vtbl[2] == NULL) {
-        snprintf(reason, reason_sz, " (IDevA4AVoiceSession cache=%p unavailable)", cache);
-        return NULL;
-    }
-    CacheEntryFn get_entry = NULL;
-    memcpy(&get_entry, &cache_vtbl[2], sizeof(get_entry));
-    void* const entry = get_entry(cache);
-    if (entry == NULL) {
-        snprintf(reason, reason_sz, " (IDevA4AVoiceSession TLS entry null)");
-        return NULL;
-    }
-    void** const inst = reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
-    if (*inst == NULL && s_a4_req != NULL) {
-        RequestFn req = NULL;
-        memcpy(&req, &s_a4_req, sizeof(req));
-        req(entry);
-    }
-    if (*inst == NULL) {
-        snprintf(reason, reason_sz, " (IDevA4AVoiceSession instance null%s)",
-                 s_a4_req == NULL ? ", request symbol missing" : "");
-        return NULL;
-    }
-    reason[0] = '\0';
-    return *inst;
 #endif
+    if (reason != NULL) {
+        *reason = why;
+    }
+    return found;
 }
 
 bool callProcUnitEvent(bool attach, void* target, void* fn_ptr) {
@@ -2681,8 +2667,6 @@ void initVoiceListenerApi() {
         "_ZN12CHmiProcUnit17doUnregisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt");
     void* s_a4_fn = voiceResolveSym("_ZN19CDevA4AVoiceSession10onMFLEventEPK9CHmiEvent");
     void* s_bn = voiceResolveSym("_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
-    void* s_a4_req = voiceResolveSym(
-        "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI19IDevA4AVoiceSessionEEvv");
 
     if (!s_pu || !s_eg || !s_ev_vt || !s_sp_fn || !s_sp_in || !s_reg || !s_unreg) {
         char missing[256];
@@ -2746,20 +2730,21 @@ void initVoiceListenerApi() {
     g_voice.speech_fn = s_sp_fn;
     g_voice.speech_inst_ptr = static_cast<void**>(s_sp_in);
     g_voice.a4a_fn = s_a4_fn;
+    g_voice.a4a_cache_fn = s_bn;
 
-    char a4a_reason[96];
-    a4a_reason[0] = '\0';
-    g_voice.a4a_inst =
-        resolveA4AVoiceSessionOnce(s_a4_fn, s_bn, s_a4_req, a4a_reason, sizeof(a4a_reason));
     g_voice.available = true;
     g_voice.listening =
         callProcUnitEvent(true, &g_voice_listener_target, reinterpret_cast<void*>(&onWheelKeyEvent));
-    appLog("voice_key: ready (unit=%p group=0x%x speech_inst=%p a4a_inst=%p%s)",
+    // Both instances are only what this thread sees now; a press reads them again.
+    const char* a4a_reason = "";
+    void* const a4a_now = currentA4AVoiceSession(&a4a_reason);
+    appLog("voice_key: ready (unit=%p group=0x%x speech_inst=%p a4a_inst=%p%s listening=%d)",
            g_voice.proc_unit,
            static_cast<unsigned>(*g_voice.event_group),
            *g_voice.speech_inst_ptr,
-           g_voice.a4a_inst,
-           a4a_reason);
+           a4a_now,
+           a4a_reason,
+           g_voice.listening ? 1 : 0);
 #endif
 }
 
@@ -2790,10 +2775,26 @@ void setIdriveVoiceAside(bool aside) {
             g_voice.speech_detached_inst = NULL;
         }
     }
-    if (aside != g_voice.a4a_detached && g_voice.a4a_fn != NULL && g_voice.a4a_inst != NULL &&
-        callProcUnitEvent(!aside, g_voice.a4a_inst, g_voice.a4a_fn)) {
-        g_voice.a4a_detached = aside;
-        appLog("voice_key: a4a listener %s", aside ? "detached" : "attached");
+    if (aside != g_voice.a4a_detached && g_voice.a4a_fn != NULL) {
+        void* const cur_a4a = currentA4AVoiceSession(NULL);
+        if (aside) {
+            if (cur_a4a != NULL && callProcUnitEvent(false, cur_a4a, g_voice.a4a_fn)) {
+                g_voice.a4a_detached = true;
+                g_voice.a4a_detached_inst = cur_a4a;
+                appLog("voice_key: a4a listener detached");
+            }
+        } else {
+            // Gone, replaced, or not to be seen from this thread: the old one must not come back.
+            if (cur_a4a != NULL && cur_a4a == g_voice.a4a_detached_inst &&
+                callProcUnitEvent(true, cur_a4a, g_voice.a4a_fn)) {
+                appLog("voice_key: a4a listener attached");
+            } else {
+                appLog("voice_key: a4a listener not given back (session %p, set aside %p)", cur_a4a,
+                       g_voice.a4a_detached_inst);
+            }
+            g_voice.a4a_detached = false;
+            g_voice.a4a_detached_inst = NULL;
+        }
     }
 }
 

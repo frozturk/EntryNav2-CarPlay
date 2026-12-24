@@ -4729,6 +4729,7 @@ struct MockVoiceEnv {
     } a4a_tls_entry;
     int speech_dummy;
     int a4a_dummy;
+    int a4a_dummy2;  // the session iDrive makes in place of the first
     std::vector<VoiceCallRecord> calls;
 
     MockVoiceEnv()
@@ -4751,7 +4752,8 @@ struct MockVoiceEnv {
           proc_unit_obj(NULL),
           cache_obj(NULL),
           speech_dummy(1),
-          a4a_dummy(2) {
+          a4a_dummy(2),
+          a4a_dummy2(3) {
         memset(event_vtbl, 0, sizeof(event_vtbl));
         memset(proc_unit_vtbl, 0, sizeof(proc_unit_vtbl));
         memset(cache_vtbl, 0, sizeof(cache_vtbl));
@@ -4763,7 +4765,8 @@ struct MockVoiceEnv {
 MockVoiceEnv* g_mock_voice = NULL;
 
 bool isIdriveVoiceTarget(const void* target) {
-    return target == &g_mock_voice->speech_dummy || target == &g_mock_voice->a4a_dummy;
+    return target == &g_mock_voice->speech_dummy || target == &g_mock_voice->a4a_dummy ||
+           target == &g_mock_voice->a4a_dummy2;
 }
 
 void mockProcUnitRegister(void* unit,
@@ -4872,10 +4875,8 @@ void mockRequestA4A(void* entry) {
     if (g_mock_voice == NULL || entry != &g_mock_voice->a4a_tls_entry) {
         return;
     }
+    // iDrive's request<T>() can wait on a semaphore and reach abort(): the app must never call it.
     ++g_mock_voice->a4a_req_calls;
-    if (g_mock_voice->on_hmi_thread && !g_mock_voice->a4a_missing) {
-        g_mock_voice->a4a_tls_entry.inst = g_mock_voice->a4a_target_obj;
-    }
 }
 
 /// One wheel key as iDrive's dispatcher hands it to the app, on iDrive's own thread.
@@ -5066,8 +5067,11 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
     venv.on_hmi_thread = false;
 
     CHECK_EQ(1, venv.get_proc_unit_calls);
-    CHECK_EQ(1, venv.a4a_req_calls);
+    CHECK_EQ(0, venv.a4a_req_calls);
     CHECK(readAppLogText(dir).find("voice_key: ready") != std::string::npos);
+    CHECK(readAppLogText(dir).find("listening=1") != std::string::npos);
+    // iDrive makes its A4A session only after onInit: it is still found at the first press.
+    venv.a4a_tls_entry.inst = venv.a4a_target_obj;
 
     REQUIRE(mock_env.posted_runnables.size() >= 2U);
     void* sub_run = mock_env.posted_runnables[0];
@@ -5174,8 +5178,45 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
     voiceKeyPress(venv);
     checkVoiceCalls(venv, false);
 
+    // 4b. iDrive replaced its A4A session while it was set aside: the old one is not registered again,
+    // and the new one is set aside at the next press on CarPlay.
+    writeDaemonState(state_file, "connected", 0);
+    invokeRunnableObj(status_run);
+    venv.a4a_target_obj = &venv.a4a_dummy2;
+    venv.a4a_tls_entry.inst = venv.a4a_target_obj;
+    voiceKeyPress(venv);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+    CHECK(venv.calls[0].attach);
+    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+    venv.calls.clear();
+    voiceKeyPress(venv);
+    CHECK(venv.calls.empty());
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+    voiceKeyPress(venv);
+    checkVoiceCalls(venv, false);
+
+    // 4c. The A4A session is gone when the listeners are given back: nothing is registered for it.
+    writeDaemonState(state_file, "connected", 0);
+    invokeRunnableObj(status_run);
+    venv.a4a_tls_entry.inst = NULL;
+    voiceKeyPress(venv);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+    CHECK(venv.calls[0].attach);
+    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+    venv.calls.clear();
+    venv.a4a_tls_entry.inst = venv.a4a_target_obj;
+    voiceKeyPress(venv);
+    CHECK(venv.calls.empty());
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+    voiceKeyPress(venv);
+    checkVoiceCalls(venv, false);
+
     // 5. appOnFinalize takes the app's own listener off and gives both back; a late poll does nothing.
+    venv.on_hmi_thread = true;
     on_finalize_hook(app);
+    venv.on_hmi_thread = false;
     checkVoiceCalls(venv, true);
     CHECK(venv.app_target == NULL);
     invokeRunnableObj(status_run);
@@ -5183,7 +5224,10 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
     CHECK(venv.calls.empty());
     CHECK_EQ(2U, venv.app_changes);
 
-    // 6. destroyApp without appOnFinalize does the same, and iDrive can make the app again.
+    // 6. destroyApp without appOnFinalize does the same, and iDrive can make the app again. The
+    // second time it is torn down on a thread whose instance cache has no A4A entry: the session
+    // cannot be checked there, so it is not registered again. The speech listener, a plain
+    // singleton, is.
     for (int round = 0; round < 2; ++round) {
         mock_env.posted_runnables.clear();
         venv.get_proc_unit_calls = 0;
@@ -5200,10 +5244,20 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
         invokeRunnableObj(mock_env.posted_runnables[1]);
         voiceKeyPress(venv);
         checkVoiceCalls(venv, false);
+        venv.on_hmi_thread = round == 0;
         info->destroy(again);
-        checkVoiceCalls(venv, true);
+        venv.on_hmi_thread = false;
+        if (round == 0) {
+            checkVoiceCalls(venv, true);
+        } else {
+            REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+            CHECK(venv.calls[0].attach);
+            CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+            venv.calls.clear();
+        }
         CHECK(venv.app_target == NULL);
     }
+    CHECK_EQ(0, venv.a4a_req_calls);
 
     set_api(NULL, NULL, NULL, NULL, NULL);
     g_mock_voice = NULL;

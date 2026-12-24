@@ -712,6 +712,13 @@ int main(int argc, char** argv) {
         return 78;
     }
 
+    if (!resolved_config.empty() && !carplay::platform::pathExists(resolved_config)) {
+        CARPLAY_LOG_WARN("safe_mode",
+                         "carplayd: no config file at %s: defaults apply (USB cable and wireless "
+                         "are off unless the iDrive menu turned one on)",
+                         resolved_config.c_str());
+    }
+
     // 2. Kill switch check (refuse immediately before touching hardware or crash-loop guard).
     if (!file_cfg.enabled) {
         CARPLAY_LOG_ERROR("safe_mode", "carplayd: disabled via enabled=0 in %s; exiting immediately",

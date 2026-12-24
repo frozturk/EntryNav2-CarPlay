@@ -4731,6 +4731,19 @@ struct MockVoiceEnv {
     int a4a_dummy;
     int a4a_dummy2;  // the session iDrive makes in place of the first
     std::vector<VoiceCallRecord> calls;
+    // IDevCarFES, which holds the driving mode popup setting.
+    bool fes_present;
+    bool fes_popup_on;
+    int fes_req_calls;
+    int fes_avail_calls;
+    void* fes_cache_vtbl[4];
+    void* fes_cache_obj;
+    struct {
+        char pad[8];
+        void* inst;
+    } fes_tls_entry;
+    void* fes_dev_vtbl[24];
+    void* fes_dev_obj;
 
     MockVoiceEnv()
         : on_hmi_thread(false),
@@ -4753,7 +4766,17 @@ struct MockVoiceEnv {
           cache_obj(NULL),
           speech_dummy(1),
           a4a_dummy(2),
-          a4a_dummy2(3) {
+          a4a_dummy2(3),
+          fes_present(false),
+          fes_popup_on(false),
+          fes_req_calls(0),
+          fes_avail_calls(0),
+          fes_cache_obj(NULL),
+          fes_dev_obj(NULL) {
+        memset(fes_cache_vtbl, 0, sizeof(fes_cache_vtbl));
+        memset(fes_tls_entry.pad, 0, sizeof(fes_tls_entry.pad));
+        fes_tls_entry.inst = NULL;
+        memset(fes_dev_vtbl, 0, sizeof(fes_dev_vtbl));
         memset(event_vtbl, 0, sizeof(event_vtbl));
         memset(proc_unit_vtbl, 0, sizeof(proc_unit_vtbl));
         memset(cache_vtbl, 0, sizeof(cache_vtbl));
@@ -4852,6 +4875,10 @@ void* mockGetHmiProcUnit() {
 }
 
 void* mockGetCacheEntry(void* cache) {
+    // The thread that brings the driving mode has an entry here, so that a request is within reach.
+    if (g_mock_voice != NULL && cache == &g_mock_voice->fes_cache_obj) {
+        return &g_mock_voice->fes_tls_entry;
+    }
     if (g_mock_voice == NULL || cache != &g_mock_voice->cache_obj) {
         return NULL;
     }
@@ -4862,6 +4889,9 @@ void* mockGetCacheEntry(void* cache) {
 }
 
 void* mockCacheByName(const char* name) {
+    if (g_mock_voice != NULL && name != NULL && strcmp(name, "IDevCarFES") == 0) {
+        return g_mock_voice->fes_present ? &g_mock_voice->fes_cache_obj : NULL;
+    }
     if (g_mock_voice == NULL || name == NULL || strcmp(name, "IDevA4AVoiceSession") != 0) {
         return NULL;
     }
@@ -4877,6 +4907,23 @@ void mockRequestA4A(void* entry) {
     }
     // iDrive's request<T>() can wait on a semaphore and reach abort(): the app must never call it.
     ++g_mock_voice->a4a_req_calls;
+}
+
+/// As iDrive's request<IDevCarFES>() does when all goes well: it makes the device. Must never run.
+void mockRequestFes(void* entry) {
+    if (g_mock_voice == NULL || entry != &g_mock_voice->fes_tls_entry) {
+        return;
+    }
+    ++g_mock_voice->fes_req_calls;
+    g_mock_voice->fes_tls_entry.inst = &g_mock_voice->fes_dev_obj;
+}
+
+bool mockFesIsPopupAvailable(const void* dev) {
+    if (g_mock_voice == NULL || dev != &g_mock_voice->fes_dev_obj) {
+        return false;
+    }
+    ++g_mock_voice->fes_avail_calls;
+    return g_mock_voice->fes_popup_on;
 }
 
 /// One wheel key as iDrive's dispatcher hands it to the app, on iDrive's own thread.
@@ -4984,6 +5031,21 @@ void* mockResolveVoiceSym(const char* name) {
         memcpy(&p, &fn, sizeof(p));
         return p;
     }
+    if (strcmp(name, "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI10IDevCarFESEEvv") == 0) {
+        void* p = NULL;
+        void (*fn)(void*) = &mockRequestFes;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZThn28_NK10CDevCarFES16isPopupAvailableEv") == 0) {
+        if (!g_mock_voice->fes_present) {
+            return NULL;
+        }
+        void* p = NULL;
+        bool (*fn)(const void*) = &mockFesIsPopupAvailable;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
     return NULL;
 }
 
@@ -5000,6 +5062,12 @@ void initMockVoiceEnv(MockVoiceEnv& venv) {
     memcpy(&venv.cache_vtbl[2], &get_entry, sizeof(get_entry));
     venv.cache_obj = venv.cache_vtbl;
     venv.a4a_tls_entry.inst = venv.a4a_null_initially ? NULL : venv.a4a_target_obj;
+
+    memcpy(&venv.fes_cache_vtbl[2], &get_entry, sizeof(get_entry));
+    venv.fes_cache_obj = venv.fes_cache_vtbl;
+    bool (*avail_fn)(const void*) = &mockFesIsPopupAvailable;
+    memcpy(&venv.fes_dev_vtbl[23], &avail_fn, sizeof(avail_fn));
+    venv.fes_dev_obj = venv.fes_dev_vtbl;
 }
 
 std::string readAppLogText(const std::string& dir) {
@@ -5259,6 +5327,101 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
     }
     CHECK_EQ(0, venv.a4a_req_calls);
 
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_voice = NULL;
+    g_mock_bmw = NULL;
+    dlclose(handle);
+    removeTempDir(dir);
+#endif
+}
+
+TEST_CASE(driveModePopupReadNeverAsksIdriveForTheDevice) {
+#if !defined(_WIN32) && defined(__linux__)
+    const std::string so_path = siblingBinaryPath("libEntryCarPlay.so");
+    void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    SetApiFn set_api = NULL;
+    void* sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(sym != NULL);
+    memcpy(&set_api, &sym, sizeof(set_api));
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+
+    const std::string dir = makeTempDir("hmi_drive_mode_popup");
+    const std::string state_file = dir + "/state";
+    const std::string version_file = dir + "/version";
+    const char ver[] = "202207190806\n";
+    REQUIRE(plat::writeFileAtomic(version_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+    MockBmwEnv mock_env;
+    g_mock_bmw = &mock_env;
+    plat::BmwFrameworkApi api;
+    initMockFrameworkApi(api, mock_env);
+
+    MockVoiceEnv venv;
+    venv.fes_present = true;
+    initMockVoiceEnv(venv);
+    g_mock_voice = &venv;
+
+    plat::VoiceListenerTestApi vapi;
+    vapi.version_file = version_file.c_str();
+    vapi.resolve_sym = &mockResolveVoiceSym;
+    plat::EntryCarPlayTestOptions opts;
+    opts.voice_api = &vapi;
+    set_api(&api, dir.c_str(), "test-drive-popup", state_file.c_str(), &opts);
+
+    int dummy = 0;
+    void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app != NULL);
+    void** vtbl = *reinterpret_cast<void***>(app);
+    bool (*on_init_hook)(void*) = NULL;
+    memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+    venv.on_hmi_thread = true;
+    REQUIRE(on_init_hook(app));
+    venv.on_hmi_thread = false;
+    REQUIRE(mock_env.posted_runnables.size() >= 2U);
+    invokeRunnableObj(mock_env.posted_runnables[0]);
+    REQUIRE(mock_env.cds_count >= 7U);
+
+    // 1. iDrive has not made the device: the app does not ask for it and reads nothing.
+    sendCds(mock_env, 6, "{\"mode\":3}");  // baseline
+    sendCds(mock_env, 6, "{\"mode\":4}");
+    CHECK_EQ(0, venv.fes_req_calls);
+    CHECK_EQ(0, venv.fes_avail_calls);
+    CHECK(venv.fes_tls_entry.inst == NULL);
+    std::string log = readAppLogText(dir);
+    CHECK_EQ(static_cast<size_t>(1U), countText(log, "drive mode popup: setting=-1 forced=-1"));
+    // What a crash is read by: the change is logged before the read, its result after.
+    const size_t change_at = log.find("drive mode 3 -> 4");
+    const size_t read_at = log.find("drive mode popup: setting=-1 forced=-1");
+    const size_t room_at = log.find("drive mode 4: CarPlay makes room for iDrive's popup");
+    REQUIRE(change_at != std::string::npos);
+    REQUIRE(read_at != std::string::npos);
+    REQUIRE(room_at != std::string::npos);
+    CHECK(change_at < read_at);
+    CHECK(read_at < room_at);
+
+    // 2. iDrive made the device itself: the setting is read from it.
+    venv.fes_tls_entry.inst = &venv.fes_dev_obj;
+    sendCds(mock_env, 6, "{\"mode\":5}");
+    CHECK_EQ(1, venv.fes_avail_calls);
+    venv.fes_popup_on = true;
+    sendCds(mock_env, 6, "{\"mode\":4}");
+    CHECK_EQ(2, venv.fes_avail_calls);
+    log = readAppLogText(dir);
+    CHECK_EQ(static_cast<size_t>(1U), countText(log, "drive mode popup: setting=0 forced=-1"));
+    CHECK_EQ(static_cast<size_t>(1U), countText(log, "drive mode popup: setting=1 forced=-1"));
+
+    // 3. Another firmware's device, with something else in that slot: left alone.
+    venv.fes_dev_vtbl[23] = NULL;
+    sendCds(mock_env, 6, "{\"mode\":5}");
+    CHECK_EQ(2, venv.fes_avail_calls);
+    CHECK_EQ(static_cast<size_t>(2U),
+             countText(readAppLogText(dir), "drive mode popup: setting=-1 forced=-1"));
+    CHECK_EQ(0, venv.fes_req_calls);
+
+    info->destroy(app);
     set_api(NULL, NULL, NULL, NULL, NULL);
     g_mock_voice = NULL;
     g_mock_bmw = NULL;

@@ -2870,7 +2870,7 @@ DriveModePopupSetting readDriveModePopup() {
     out.setting = -1;
     out.forced = -1;
 #ifndef _WIN32
-    if (g_fw_injected) {
+    if (g_fw_injected && g_voice_resolve_sym == NULL) {
         return out;
     }
     typedef uintptr_t (*GetUsageFn)();
@@ -2878,20 +2878,19 @@ DriveModePopupSetting readDriveModePopup() {
     typedef bool (*IsVariantSetFn)(void* server, unsigned id);
     typedef void* (*CacheByNameFn)(const char* name);
     typedef void* (*CacheEntryFn)(void* cache);
-    typedef void (*RequestFn)(void* entry);
     typedef bool (*IsPopupAvailableFn)(const void* device);
 
     // 1. Driving mode popup user setting: IDevCarFES::isPopupAvailable() (vtable slot 23).
-    // Only invoked if the live device's vtable slot holds this exact thunk symbol.
+    // Only invoked if the live device's vtable slot holds this exact thunk symbol, and only on a
+    // device that this thread's instance cache already holds: CPluginInstanceCacheTLS::request<T>()
+    // can wait on a semaphore and can reach abort(), so it is never called. Without the device the
+    // setting stays unread and the popup is expected.
     {
         CacheByNameFn by_name = NULL;
-        RequestFn req_fes = NULL;
-        void* sym_by_name = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
-        void* sym_req = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI10IDevCarFESEEvv");
-        void* sym_avail = dlsym(RTLD_DEFAULT, "_ZThn28_NK10CDevCarFES16isPopupAvailableEv");
-        if (sym_by_name != NULL && sym_req != NULL && sym_avail != NULL) {
+        void* sym_by_name = voiceResolveSym("_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
+        void* sym_avail = voiceResolveSym("_ZThn28_NK10CDevCarFES16isPopupAvailableEv");
+        if (sym_by_name != NULL && sym_avail != NULL) {
             memcpy(&by_name, &sym_by_name, sizeof(by_name));
-            memcpy(&req_fes, &sym_req, sizeof(req_fes));
             void* const cache = by_name("IDevCarFES");
             void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
             if (cache_vtbl != NULL && cache_vtbl[2] != NULL) {
@@ -2901,9 +2900,6 @@ DriveModePopupSetting readDriveModePopup() {
                 if (entry != NULL) {
                     void** const inst =
                         reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
-                    if (*inst == NULL) {
-                        req_fes(entry);
-                    }
                     void* const dev = *inst;
                     void** const vtbl = dev ? *static_cast<void***>(dev) : NULL;
                     if (vtbl != NULL && vtbl[23] == sym_avail) {
@@ -2918,10 +2914,10 @@ DriveModePopupSetting readDriveModePopup() {
 
     // 2. Forced-popup coding variant 0x519d via IHmiVariantServer::isVariantSet (vtable slot 3).
     {
-        void* sym_get = dlsym(
-            RTLD_DEFAULT, "_ZN9hmiplugin3getI17IHmiVariantServerEENS_25CPluginInstanceCacheUsageIT_EEv");
-        void* sym_use = dlsym(
-            RTLD_DEFAULT, "_ZNK9hmiplugin25CPluginInstanceCacheUsageI17IHmiVariantServerE3getEv");
+        void* sym_get = voiceResolveSym(
+            "_ZN9hmiplugin3getI17IHmiVariantServerEENS_25CPluginInstanceCacheUsageIT_EEv");
+        void* sym_use = voiceResolveSym(
+            "_ZNK9hmiplugin25CPluginInstanceCacheUsageI17IHmiVariantServerE3getEv");
         if (sym_get != NULL && sym_use != NULL) {
             GetUsageFn get_usage = NULL;
             UsageGetFn usage_get = NULL;
@@ -3101,6 +3097,7 @@ bool onDriveModeProp(int prop, const BmwBasicStringU16& value) {
     }
     appLog("drive mode %d -> %d", was, v);
     const DriveModePopupSetting popup = readDriveModePopup();
+    appLog("drive mode popup: setting=%d forced=%d", popup.setting, popup.forced);
     if (!driveModePopupExpected(popup.setting, popup.forced)) {
         appLog("drive mode change: iDrive driving mode popup is off; CarPlay stays on screen");
         return true;

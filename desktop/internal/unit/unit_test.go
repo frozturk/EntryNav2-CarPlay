@@ -70,8 +70,10 @@ func TestConnectErrors(t *testing.T) {
 	_, err = c.Info(t.Context())
 	wantCode(t, err, api.ErrNotConnected)
 
-	u.StopListening()
-	_, err = c.Connect(t.Context(), request(u))
+	// Port 1 on loopback is closed, avoiding races with parallel tests reusing ephemeral ports.
+	closedReq := request(u)
+	closedReq.Port = 1
+	_, err = c.Connect(t.Context(), closedReq)
 	wantCode(t, err, api.ErrSSHClosed)
 
 	// Something that accepts the connection and says nothing: cancel works.

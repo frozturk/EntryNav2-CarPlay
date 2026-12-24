@@ -427,11 +427,12 @@ func TestLocks(t *testing.T) {
 	u, c := connect(t)
 	file := pack(t, "1.0.0", nil)
 
-	// Another computer's job.
-	other := exec.Command("sleep", "60")
+	// Another computer's job (cmdline must contain "carplay-installer" for Linux /proc check).
+	other := exec.Command("sh", "-c", "sleep 60", "carplay-installer/job.sh")
 	if err := other.Start(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = other.Process.Kill(); _ = other.Wait() })
 	put(t, u, "tmp/carplay-installer.lock/pid", strconv.Itoa(other.Process.Pid))
 	i, err := c.Info(t.Context())
 	if err != nil {

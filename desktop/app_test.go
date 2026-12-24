@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -59,6 +60,9 @@ func testApp(t *testing.T) (*App, *fakeunit.Unit) {
 
 // The way of a normal user: connect, check, install, update, uninstall.
 func TestInstallUpdateUninstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fakeunit runs POSIX shell scripts")
+	}
 	a, u := testApp(t)
 	req := api.ConnectRequest{Host: "127.0.0.1", Port: u.Port, Password: "wrong"}
 	var e *api.Error

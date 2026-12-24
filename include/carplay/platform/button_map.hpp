@@ -7,14 +7,16 @@
 namespace carplay { namespace platform {
 class ButtonMap {
 public:
+    // Other: no shortcut, the key keeps its built-in behaviour.
     enum Action { Other, Home, Idrive, Navigation, NowPlaying, Phone, PlayPause };
     ButtonMap() {
-        values_[0]=Home;
+        values_[0]=Idrive;
         values_[1]=Idrive;
-        values_[2]=Navigation;
-        values_[3]=Navigation;
-        values_[4]=NowPlaying;
-        values_[5]=Phone;
+        for (unsigned i=2; i<6; ++i) values_[i]=Other;
+    }
+    bool shortcut(CcsKey key) const {
+        const Action a=action(key);
+        return a!=Other && a!=Idrive;
     }
     Action action(CcsKey key) const {
         switch (key) {

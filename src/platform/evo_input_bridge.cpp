@@ -441,11 +441,11 @@ void EvoInputBridge::handleZbe3(const hid::Zbe3Event& hw) {
         effective.button_mask = static_cast<uint8_t>(effective.button_mask & ~hid::zbe3::kBtnMenu);
     }
 
-    // Console shortcuts are sent on key-down in handleHardKey. Do not also
-    // toggle playback or send a hook switch. Steering-wheel reports are separate.
-    if (config_.app_shortcuts) {
-        effective.button_mask &= ~(hid::zbe3::kBtnMenu | hid::zbe3::kBtnMedia | hid::zbe3::kBtnCom);
-    }
+    // Shortcuts from buttons.conf are sent on key-down in handleHardKey. Do not also send the key
+    // itself (home, playback, hook switch). Steering-wheel reports are separate.
+    if (config_.buttons.shortcut(kCcsKeyMenu)) effective.button_mask &= ~hid::zbe3::kBtnMenu;
+    if (config_.buttons.action(kCcsKeyMedia) != ButtonMap::Other) effective.button_mask &= ~hid::zbe3::kBtnMedia;
+    if (config_.buttons.action(kCcsKeyCom) != ButtonMap::Other) effective.button_mask &= ~hid::zbe3::kBtnCom;
     hid::KnobState mapped;
     int32_t media_idx = hid::MEDIA_NONE;
     int32_t tel_idx = hid::TELEPHONY_NONE;
@@ -632,7 +632,7 @@ void EvoInputBridge::handleHardKey(CcsKey key, bool pressed, const char* name) {
     if (listener_ != NULL) {
         listener_->onUiKey(key, pressed, name);
     }
-    if (!pressed || !owned_ || !picture_started_ || !config_.app_shortcuts) return;
+    if (!pressed || !owned_ || !picture_started_) return;
     if (key == kCcsKeyCom && config_.phone_to_idrive) return;
     const char* url = NULL;
     switch (config_.buttons.action(key)) {

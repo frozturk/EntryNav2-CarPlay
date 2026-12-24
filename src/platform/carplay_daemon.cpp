@@ -323,7 +323,7 @@ bool CarPlayDaemon::start() {
     // BMW's own Bluetooth source plays them.
     AudioRates rates;
     if (!rates.load(config_.data_dir))
-        CARPLAY_LOG_WARN("audio", "invalid audio-rates.conf, using legacy defaults");
+        CARPLAY_LOG_WARN("audio", "invalid audio-rates.conf, using Auto");
     airplay_config_.music_hz = rates.hz[AudioRates::Music];
     airplay_config_.nav_hz = rates.hz[AudioRates::Navigation];
     airplay_config_.call_hz = rates.hz[AudioRates::Call];
@@ -451,8 +451,7 @@ bool CarPlayDaemon::start() {
         EvoInputBridgeConfig br_cfg;
         br_cfg.display_width = static_cast<int32_t>(display_width_);
         br_cfg.display_height = static_cast<int32_t>(display_height_);
-        br_cfg.menu_to_carplay = true;
-        br_cfg.app_shortcuts = true;
+        br_cfg.menu_to_carplay = !config_.menu_exits_to_idrive;
         std::vector<uint8_t> bytes;
         const FileReadResult result = readFileBounded(
             joinPath(config_.data_dir, "buttons.conf"), 4096U, bytes);
@@ -1590,7 +1589,8 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
         return;
     }
 
-    // Keys that leave CarPlay and return the screen to iDrive (OPTION or COM during a native call).
+    // Keys that leave CarPlay and return the screen to iDrive (MENU and OPTION unless buttons.conf
+    // says otherwise, or COM during a native call).
     // MAP stays in CarPlay alongside NAV (matching OEM BMW CarPlay and EntryNav2-AA 0.13.0-rc.1 #1).
     const bool is_leave_key =
         config_.menu_exits_to_idrive &&
@@ -1615,7 +1615,9 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
 
     // Keys that stay in CarPlay and notify the HMI plugin to keep iDrive on blank state 13 underneath.
     const bool is_app_key =
-        key == kCcsKeyBack || key == kCcsKeyLeft || config_.buttons.action(key) != ButtonMap::Other;
+        key == kCcsKeyBack || key == kCcsKeyLeft || key == kCcsKeyMedia ||
+        key == kCcsKeyNav || key == kCcsKeyMap || (key == kCcsKeyCom && !in_call_) ||
+        config_.buttons.shortcut(key);
     if (is_app_key && !config_.app_key_file.empty()) {
         writeAppKeyFile(config_.app_key_file.c_str(), name ? name : "KEY");
     }

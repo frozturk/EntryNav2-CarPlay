@@ -41,73 +41,60 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 | Button | What it does |
 |---|---|
 | **MEDIA**, two quick presses | Goes back to CarPlay while it is connected in the background |
-| **MENU** | CarPlay home screen |
-| **OPTION** | Leaves CarPlay and shows iDrive. CarPlay stays connected |
-| **MAP** or **NAV** | Apple Maps |
-| **MEDIA**, while CarPlay is on screen | Now Playing |
-| **COM**, while CarPlay is on screen | Phone app. During a call through the car's own Bluetooth it stays with iDrive |
+| **MENU** or **OPTION** | Leaves CarPlay and shows iDrive. CarPlay stays connected |
 | Previous and next on the radio panel | Changes the song, with *Car speakers* on |
 | Steering wheel voice button, short press | Siri |
 | Steering wheel voice button, long press | The car's own voice control |
 
-To change what MENU, OPTION, MAP, NAV, MEDIA and COM do, copy [`buttons.conf`](buttons.conf) to
-`/var/local/data/CarPlay/buttons.conf`, edit it, then stop and start CarPlay. The actions are `home`,
-`idrive`, `navigation`, `now_playing`, `phone` and `play_pause`. MENU or OPTION must stay on `idrive`,
-so there is always a way out of CarPlay. If the file has a mistake, the buttons above apply.
+### Optional shortcuts
 
-**Keep CarPlay visible on MEDIA** is enabled by default. When BMW opens its short
-MEDIA popup, CarPlay requests focus every 250 ms for up to three seconds, stopping
-when focus returns or the popup changes. Uncheck this to show the native popup.
-This takes effect on the next press and leaves the shortcut in `buttons.conf` unchanged.
+MENU, OPTION, MAP, NAV, MEDIA and COM can open something in CarPlay instead. This is off until you add
+a `buttons.conf`. The [example file](buttons.conf) sets these:
 
-## Startup delay
+| Button, while CarPlay is on screen | With the example file |
+|---|---|
+| **MENU** | CarPlay home screen |
+| **OPTION** | Leaves CarPlay and shows iDrive |
+| **MAP** or **NAV** | Apple Maps |
+| **MEDIA** | Now Playing |
+| **COM** | Phone app. During a call through the car's own Bluetooth it stays with iDrive |
 
-Enable **Start automatically** in the iDrive CarPlay menu. Press **Startup delay** to cycle
-through 3, 5, 10 and 15 seconds. The selection applies at the next iDrive plugin startup.
-Manual start and the crash guard are unchanged.
+Copy it to `/var/local/data/CarPlay/buttons.conf`, edit it if you like, then stop and start CarPlay.
+The actions are `home`, `idrive`, `navigation`, `now_playing`, `phone` and `play_pause`. A button you
+leave out keeps its normal behaviour. MENU or OPTION must stay on `idrive`, so there is always a way
+out of CarPlay. A file with a mistake is ignored. To undo it, delete the file.
 
-The menu saves `autostart_delay_sec` in `/var/local/data/CarPlay/carplay.conf`. Missing or
-unsupported values default to 3 seconds. Remove this key before reverting to an older
-receiver that rejects unknown configuration keys.
+## Optional settings
 
-## CarPlay startup picture
+Without these, CarPlay works as before. The first two are in the CarPlay menu.
 
-The receiver loads `/var/local/data/CarPlay/splash.bmp` once at startup. Use an
-uncompressed 24-bit BMP with a 40-byte BITMAPINFOHEADER, up to 2048 × 1200
-and 4 MiB. A 1280 × 720 image fits the 6.5-inch F20 display. Wider displays
-use black margins. Restart CarPlay after replacing the file. If it is absent
-or invalid, the built-in splash returns. The factory iDrive startup is unchanged.
+| Setting | What it does | Default |
+|---|---|---|
+| **Startup delay** | How long *Start automatically* waits after iDrive starts: 3, 5, 10 or 15 seconds. Applies the next time iDrive starts | 10 seconds |
+| **Keep CarPlay visible on MEDIA** | When MEDIA makes BMW's own media window pop up over CarPlay, brings CarPlay back for up to three seconds. Calls, reverse gear and parking sensors still come first | Off |
+| **Own startup picture** | Shows your picture while CarPlay starts, see below | Built-in picture |
 
-## CarPlay audio rates
+**Startup picture:** save it as `/var/local/data/CarPlay/splash.bmp` and restart CarPlay. It must be an
+uncompressed 24-bit BMP, up to 2048 × 1200 pixels and 4 MiB. 1280 × 720 fits the 6.5" screen; wider
+screens get black edges. If the file is missing or not valid, the built-in picture is shown. The car's
+own BMW startup picture does not change.
 
-Press **Music audio**, **Navigation voice**, **Call audio** or **Siri audio** to cycle
-through Auto, 8, 16, 24, 32 and 44.1 kHz. Auto allows the phone to negotiate.
-An explicit choice limits the offered PCM formats for that stream. Calls and Siri
-speech recognition use the selected rate in both directions. The BMW microphone
-still captures at 16 kHz for a 44.1 kHz factory call and resamples for the phone.
-
-**Minimum speech rate** cycles through Auto, 16, 24, 32 and 44.1 kHz. Auto permits
-8 kHz. A 24 kHz minimum excludes 8 and 16 kHz for default speech, alerts and
-navigation on Auto. An explicit navigation choice takes priority. Music, calls
-and the dedicated Siri speech-recognition stream use their own settings.
-
-The receiver starts with music at 44.1 kHz, Siri and minimum speech on Auto,
-and navigation and calls following the previous 44.1 kHz checkboxes. The first
-edit saves all five values to `/var/local/data/CarPlay/audio-rates.conf` in Hz
-(0 means Auto). Changes restart a running receiver after about three seconds
-without another edit, waiting for calls and reverse gear to end. These options
-apply to CarPlay audio through the car speakers. If a stream goes silent or
-CarPlay fails to reconnect, return that stream and the minimum to Auto.
+**Going back to an older version:** if you changed *Startup delay*, first remove the
+`autostart_delay_sec` line from `/var/local/data/CarPlay/carplay.conf`. Older versions do not know it.
 
 ## Experimental settings
 
-These are in the CarPlay menu and off by default. If CarPlay is running, it restarts by itself when you change one. During a call or in reverse it waits until that is over.
+These are in the CarPlay menu and off, or on Auto, by default. If CarPlay is running, it restarts by itself when you change one. During a call or in reverse it waits until that is over.
 
 | Setting | What it does |
 |---|---|
 | **Wireless dongle** | For 2-in-1 wireless CarPlay USB dongles. Also turns on *USB cable instead of wireless*. Worked briefly in one car; some dongles do not work yet ([#10](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/10)). Leave it off if you use a cable |
 | **Car speakers** | Plays CarPlay sound directly on the car's speakers instead of over Bluetooth. No FSC code needed. A test sound worked in two cars, but music, calls and Siri have not been tried yet ([#13](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/13)). If the car refuses, CarPlay goes back to Bluetooth by itself |
 | **BMW call microphone** | With *Car speakers* on, uses BMW's own hands-free processing for calls so the other person does not hear an echo. Tested in one car. If BMW's microphone does not start or stops sending sound, CarPlay uses the normal one for that call |
+| **Music audio**, **Navigation voice**, **Call audio**, **Siri audio** | With *Car speakers* on, picks one sound quality for that sound: 8, 16, 24, 32 or 44.1 kHz. On Auto the iPhone chooses |
+| **Minimum speech rate** | With *Car speakers* on, keeps the iPhone from choosing a lower quality for alerts and navigation. A fixed *Navigation voice* setting comes first |
+
+If a sound goes silent or CarPlay does not reconnect after a sound setting, put it back on Auto.
 
 Try these while parked first.
 

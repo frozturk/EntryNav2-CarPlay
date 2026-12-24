@@ -291,7 +291,7 @@ public:
     virtual void log(const char* line) = 0;
     virtual ServiceState readService() = 0;
     virtual bool appKeyAge(long* seconds) = 0;
-    virtual bool keepMediaFocus() { return true; }
+    virtual bool keepMediaFocus() { return false; }
     virtual bool appKeyIsMedia() { return false; }
     virtual void removeAppKey() = 0;
     virtual bool hardKeyAge(long* seconds) {

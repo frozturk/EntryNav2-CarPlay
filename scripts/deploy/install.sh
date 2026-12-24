@@ -232,7 +232,7 @@ install_generated_conf() {
 # Safe defaults keep wireless=0 and wired=0 until explicitly verified and enabled.
 enabled=1
 # iDrive startup delay in seconds (3, 5, 10 or 15). Requires Start automatically.
-# autostart_delay_sec=3
+# autostart_delay_sec=10
 wireless=$CFG_WIRELESS
 wired=$CFG_WIRED
 detach_usbfs_driver=0

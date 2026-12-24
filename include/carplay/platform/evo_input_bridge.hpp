@@ -37,7 +37,6 @@ struct EvoInputBridgeConfig {
     int32_t display_width;
     int32_t display_height;
     bool menu_to_carplay;
-    bool app_shortcuts;
     ButtonMap buttons;
     bool phone_to_idrive;
     size_t max_queued_events;
@@ -46,7 +45,6 @@ struct EvoInputBridgeConfig {
         : display_width(800),
           display_height(480),
           menu_to_carplay(true),
-          app_shortcuts(false),
           phone_to_idrive(false),
           max_queued_events(256U) {}
 };

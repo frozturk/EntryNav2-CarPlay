@@ -2945,13 +2945,9 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     CHECK(plat::pathExists(appkey_file));
     CHECK(daemon.isPictureShown());
 
-    // MENU stays in CarPlay. OPTION yields the screen to iDrive.
+    // Press MENU key -> steps CarPlay aside and removes appkey file
     daemon.inputBridge()->handleHardKey(plat::kCcsKeyMenu, true, "MENU");
     daemon.inputBridge()->handleHardKey(plat::kCcsKeyMenu, false, "MENU");
-    CHECK(daemon.isPictureShown());
-    CHECK(plat::pathExists(appkey_file));
-    daemon.inputBridge()->handleHardKey(plat::kCcsKeyOption, true, "OPTION");
-    daemon.inputBridge()->handleHardKey(plat::kCcsKeyOption, false, "OPTION");
     CHECK(!daemon.isFocusOwned());
     CHECK(!daemon.isPictureShown());
     CHECK(!plat::pathExists(appkey_file));

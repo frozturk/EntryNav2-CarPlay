@@ -625,7 +625,7 @@ esac
 : > "$FAKE_ROOT/var/local/data/CarPlay/app-guard"
 : > "$FAKE_ROOT/var/local/data/CarPlay/bootguard"
 : > "$FAKE_ROOT/var/local/data/CarPlay/usb"
-for f in bmw_mic bmw-mic-off nav-44100 call-44100 audio-rates.conf media-focus-off buttons.conf splash.bmp; do
+for f in bmw_mic audio-rates.conf media-focus buttons.conf splash.bmp; do
     printf "x\n" > "$FAKE_ROOT/var/local/data/CarPlay/$f"
 done
 printf 'runtime log\n' > "$FAKE_ROOT/var/local/data/CarPlay/app.log"
@@ -685,7 +685,7 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/bootguard" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/usb" ]
-for f in bmw_mic bmw-mic-off nav-44100 call-44100 audio-rates.conf media-focus-off; do
+for f in bmw_mic audio-rates.conf media-focus; do
     if [ -e "$FAKE_ROOT/var/local/data/CarPlay/$f" ]; then echo "FAIL: uninstall left $f" >&2; exit 1; fi
 done
 # Files the owner made by hand stay.

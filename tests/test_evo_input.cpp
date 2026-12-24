@@ -3168,12 +3168,12 @@ TEST_CASE(evoKnobTiltLeftHeldRepeatAppKeyAndAudioButton) {
     CHECK_EQ(hid::zbe3::kDirLeft, rec.zbe3_dirs[0]);
     CHECK_EQ(0, static_cast<int>(rec.zbe3_dirs[1]));
 
-    // MENU keeps projection visible. OPTION releases it.
+    // MENU press fires AppKey(keep=false) to unlink stale appkey synchronously.
     const uint8_t menu_press[7] = {0U, 0U, 4U, 1U, 0U, 0x00U, plat::kCcsBtnMenu};
     knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, menu_press, 7U));
     REQUIRE(rec.app_keys.size() == 3U);
     CHECK_EQ(static_cast<int>(plat::kCcsKeyMenu), static_cast<int>(rec.app_keys[2]));
-    CHECK(rec.app_keeps[2]);
+    CHECK(!rec.app_keeps[2]);
     const uint8_t option[7] = {0U, 0U, 5U, 1U, 0U, 0U, plat::kCcsBtnOption};
     knob.onMessage(msgView(plat::kControllerFblock, 1U, 0xC20U, plat::kMostOpStatus, option, 7U));
     REQUIRE(rec.app_keys.size() == 4U);
@@ -3192,7 +3192,7 @@ TEST_CASE(evoKnobTiltLeftHeldRepeatAppKeyAndAudioButton) {
 }
 
 TEST_CASE(evoKnobMapStaysAndComReleaseDuringCallAndTouchReleaseOnHide) {
-    // 1. MAP keeps CarPlay on screen (AppKey keep=true), unlike OPTION.
+    // 1. MAP keeps CarPlay on screen (AppKey keep=true), unlike MENU/OPTIONS.
     struct Rec {
         std::vector<plat::CcsKey> app_keys;
         std::vector<bool> app_keeps;
@@ -3568,16 +3568,18 @@ TEST_CASE(evoKnobAndBridgeMflRotaryStepsTrackChange) {
 TEST_CASE(buttonMapSupportsRemappingAndRejectsBadFiles) {
     typedef plat::ButtonMap Map;
     Map m;
-    CHECK_EQ(Map::Home,m.action(plat::kCcsKeyMenu));
+    CHECK_EQ(Map::Idrive,m.action(plat::kCcsKeyMenu));
     CHECK_EQ(Map::Idrive,m.action(plat::kCcsKeyOption));
-    CHECK(!m.parse("OPTION=phone"));
+    const plat::CcsKey plain[] = {plat::kCcsKeyMap, plat::kCcsKeyNav, plat::kCcsKeyMedia, plat::kCcsKeyCom};
+    for (size_t i = 0; i < 4; ++i) CHECK_EQ(Map::Other,m.action(plain[i]));
+    CHECK(!m.parse("MENU=home\nOPTION=phone"));
     CHECK(!m.parse("MEDIA=phone\nMEDIA=home"));
     CHECK(!m.parse("MAP=unknown"));
     CHECK(!m.parse("MENU"));
     CHECK(m.parse("# test\r\n MENU = idrive\r\nOPTION=home # swap\nMEDIA=play_pause\nNAV=phone\n"));
     CHECK_EQ(Map::Home,m.action(plat::kCcsKeyOption));
     CHECK_EQ(Map::Idrive,m.action(plat::kCcsKeyMenu));
-    CHECK_EQ(Map::Navigation,m.action(plat::kCcsKeyMap));
+    CHECK_EQ(Map::Other,m.action(plat::kCcsKeyMap));  // not listed
     CHECK_EQ(Map::Phone,m.action(plat::kCcsKeyNav));
     CHECK_EQ(Map::PlayPause,m.action(plat::kCcsKeyMedia));
 }
@@ -3617,7 +3619,7 @@ TEST_CASE(consoleShortcutsUseHomeAndRequestUI) {
     REQUIRE(server.hasEventConnection());
 
     plat::EvoInputBridgeConfig br_cfg;
-    br_cfg.app_shortcuts = true;
+    REQUIRE(br_cfg.buttons.parse("MENU=home\nMAP=navigation\nNAV=navigation\nMEDIA=now_playing\nCOM=phone\n"));
     plat::EvoInputBridge bridge(reactor, server, br_cfg);
     bridge.handleHardKey(plat::kCcsKeyNav, true, "NAV"); // hidden
     bridge.setOwned(true);
@@ -3658,6 +3660,23 @@ TEST_CASE(consoleShortcutsUseHomeAndRequestUI) {
         CHECK(report->asData() == hid::knobReport(expected));
     }
     CHECK_EQ(0ULL, bridge.mediaReportsSent());
+
+    // Without buttons.conf the keys go to the phone as key reports, and no app is opened.
+    plat::EvoInputBridgeConfig plain_cfg;
+    plain_cfg.menu_to_carplay = false;
+    plat::EvoInputBridge plain(reactor, server, plain_cfg);
+    plain.setOwned(true);
+    plain.setPictureStarted(true);
+    for (size_t i = 0; i < 4; ++i) plain.handleHardKey(keys[i], true, "KEY");
+    plain.handleHardKey(plat::kCcsKeyMenu, true, "MENU");
+    ev.button_mask = hid::zbe3::kBtnMenu | hid::zbe3::kBtnMedia;
+    plain.handleZbe3(ev);
+    ev.button_mask = 0;
+    plain.handleZbe3(ev);
+    CHECK(plain.mediaReportsSent() > 0ULL);
+    cmds.clear();
+    REQUIRE(phone.readEventCommands(1U, cmds, 3000));
+    for (size_t i = 0; i < cmds.size(); ++i) CHECK(strAt(cmds[i], "type") != "requestUI");
     server.stop();
 }
 

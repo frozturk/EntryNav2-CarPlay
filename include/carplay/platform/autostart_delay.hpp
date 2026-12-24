@@ -15,6 +15,7 @@ struct Preset {
 };
 static const Preset kPresets[] = {{3, "3", 71U}, {5, "5", 72U}, {10, "10", 73U}, {15, "15", 74U}};
 static const size_t kCount = sizeof(kPresets) / sizeof(kPresets[0]);
+static const size_t kDefault = 2U;  // 10 s
 
 // The HMI runs before carplayd. Keep the last assignment, matching the daemon,
 // and edit only its value so comments and unrelated settings survive.
@@ -24,7 +25,7 @@ struct Setting {
     size_t length;
     size_t index;
 
-    Setting() : offset(std::string::npos), length(0), index(0) {}
+    Setting() : offset(std::string::npos), length(0), index(kDefault) {}
 
     bool load(const std::string& path) {
         *this = Setting();
@@ -49,7 +50,7 @@ struct Setting {
             const size_t value = line.find_first_not_of(" \t\r", eq + 1);
             offset = pos + (value == std::string::npos ? eq + 1 : value);
             length = value == std::string::npos ? 0 : line.find_last_not_of(" \t\r") + 1 - value;
-            index = 0;
+            index = kDefault;
             for (size_t i = 0; i < kCount; ++i) {
                 if (content.compare(offset, length, kPresets[i].value) == 0) index = i;
             }

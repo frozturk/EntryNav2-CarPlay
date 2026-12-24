@@ -144,7 +144,7 @@ HmiStrCopyCtorFn g_hmi_str_copy_ctor = NULL;
 bool g_home_svc_registered = false;
 volatile sig_atomic_t g_home_bar_clicked = 0;
 // Snapshot the delay once per init. Menu edits apply on the next startup.
-long g_autostart_delay_sec = autostart::kPresets[0].seconds;
+long g_autostart_delay_sec = autostart::kPresets[autostart::kDefault].seconds;
 
 long g_init_time = 0;
 long g_autostart_at = 0;
@@ -207,7 +207,7 @@ bool g_call_line[2] = {false, false};
 int g_last_gear = kGearUnknown;
 int g_last_pdc = kPdcUnknown;
 int g_last_screen = -1000;
-const char kMediaFocusOff[] = "media-focus-off";
+const char kMediaFocusFlag[] = "media-focus";
 const int kMediaScreen = 20;     // visibleContext of Media/Radio
 bool g_from_media = false;  // the Media/Radio screen was the last one before our menu
 int g_last_day_night = -1000;
@@ -1074,7 +1074,7 @@ public:
         return fileAgeSec(g_app_key_file, seconds);
     }
     virtual bool keepMediaFocus() {
-        return !pathExists(std::string(g_data_dir) + "/" + kMediaFocusOff);
+        return pathExists(std::string(g_data_dir) + "/" + kMediaFocusFlag);
     }
     virtual bool appKeyIsMedia() {
         static const char expected[] = "appkey MEDIA\n";
@@ -1145,7 +1145,7 @@ void syncSettingsModels(void* app) {
                                rhmi::kCallRateModel, rhmi::kSiriRateModel, rhmi::kSpeechMinModel};
     for (unsigned i = 0; i < AudioRates::Count; ++i)
         updateTextModel(app, models[i], rhmi::kAudioRateText + 6 * i + rates.index(i));
-    g_fw.update_model_bool(app, rhmi::kMediaFocusModel, !pathExists(dataPath(kMediaFocusOff)));
+    g_fw.update_model_bool(app, rhmi::kMediaFocusModel, pathExists(dataPath(kMediaFocusFlag)));
     g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
 }
 
@@ -2157,7 +2157,7 @@ bool onAudioRate(void*, const BmwParcelStorage&) {
 bool onMediaFocusToggle(void*, const BmwParcelStorage&) {
     try {
         if (!guardedByOverlay()) {
-            toggleFlag(kMediaFocusOff);
+            toggleFlag(kMediaFocusFlag);
             syncSettingsModels(g_run_app);
         }
     } catch (...) {

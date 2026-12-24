@@ -2,17 +2,15 @@
 
 #include <sstream>
 #include "carplay/platform/file_util.hpp"
-#include "carplay/platform/service_contract.hpp"
 
 namespace carplay { namespace platform {
 
-// Shared by iDrive and the receiver. Preserve the old switches until the first menu edit.
+// Shared by iDrive and the receiver. 0 is Auto: the phone chooses.
 struct AudioRates {
     enum Stream { Music, Navigation, Call, Siri, SpeechMin, Count };
     unsigned hz[Count];
     AudioRates() {
-        hz[Music] = 44100;
-        hz[Navigation] = hz[Call] = hz[Siri] = hz[SpeechMin] = 0;
+        for (unsigned i = 0; i < Count; ++i) hz[i] = 0;
     }
     static const char* key(unsigned stream) {
         static const char* const keys[] = {"music", "navigation", "call", "siri", "speech_min"};
@@ -35,8 +33,6 @@ struct AudioRates {
 
     bool load(const std::string& dir) {
         *this = AudioRates();
-        if (pathExists(joinPath(dir, contract::kNavRateFlag))) hz[Navigation] = 44100;
-        if (pathExists(joinPath(dir, contract::kCallRateFlag))) hz[Call] = 44100;
         std::vector<uint8_t> bytes;
         const FileReadResult result = readFileBounded(joinPath(dir, "audio-rates.conf"), 1024, bytes);
         if (result == kFileMissing) return true;

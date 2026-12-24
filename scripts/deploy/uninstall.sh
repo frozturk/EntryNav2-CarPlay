@@ -88,11 +88,8 @@ keep_logs
 wireless_dongle
 car_speakers
 bmw_mic
-bmw-mic-off
-nav-44100
-call-44100
 audio-rates.conf
-media-focus-off
+media-focus
 role_swap.disabled
 role_swap.reset
 role_swap.trial

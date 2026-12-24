@@ -95,18 +95,13 @@ TEST_CASE(safeModeConfigMissingUsesDisabledDefaults) {
     removeTempDir(dir);
 }
 
-TEST_CASE(menuRatesPersistIndependentlyAndReadOldFlags) {
+TEST_CASE(menuRatesStartOnAutoAndPersistIndependently) {
     typedef plat::AudioRates Rates;
     const std::string dir = makeTempDir("menu_rates");
     Rates r;
     REQUIRE(r.load(dir));
-    CHECK_EQ(44100U, r.hz[Rates::Music]);
-    CHECK_EQ(0U, r.hz[Rates::Siri]);
-    REQUIRE(plat::writeFileAtomic(plat::joinPath(dir, "nav-44100"), NULL, 0));
-    REQUIRE(r.load(dir));
-    CHECK_EQ(44100U, r.hz[Rates::Navigation]);
-    CHECK_EQ(0U, r.hz[Rates::Call]);
-    r.advance(Rates::Navigation);
+    for (unsigned i=0; i<Rates::Count; ++i) CHECK_EQ(0U, r.hz[i]);
+    r.hz[Rates::Music] = 44100;
     const unsigned floors[] = {16000,24000,32000,44100,0};
     for (unsigned i=0; i<5; ++i) {
         r.advance(Rates::SpeechMin);
@@ -128,9 +123,7 @@ TEST_CASE(menuRatesPersistIndependentlyAndReadOldFlags) {
     REQUIRE(plat::writeFileAtomic(plat::joinPath(dir, "audio-rates.conf"),
                                   reinterpret_cast<const uint8_t*>(bad.data()),bad.size()));
     CHECK(!r.load(dir));
-    CHECK_EQ(44100U, r.hz[Rates::Music]);
-    CHECK_EQ(44100U, r.hz[Rates::Navigation]);
-    CHECK_EQ(0U, r.hz[Rates::SpeechMin]);
+    for (unsigned i=0; i<Rates::Count; ++i) CHECK_EQ(0U, r.hz[i]);
     removeTempDir(dir);
 }
 
@@ -139,8 +132,8 @@ TEST_CASE(autostartDelayCyclesAndPreservesConfig) {
     const std::string path = plat::joinPath(dir, "carplay.conf");
     plat::autostart::Setting delay;
     REQUIRE(delay.load(path));
-    CHECK_EQ(3L, plat::autostart::kPresets[delay.index].seconds);
-    const long expected[] = {5, 10, 15, 3};
+    CHECK_EQ(10L, plat::autostart::kPresets[delay.index].seconds);
+    const long expected[] = {15, 3, 5, 10};
     for (size_t i = 0; i < 4; ++i) {
         REQUIRE(delay.advance(path));
         REQUIRE(delay.load(path));
@@ -159,7 +152,7 @@ TEST_CASE(autostartDelayCyclesAndPreservesConfig) {
     const std::string invalid = prefix + "-1";
     REQUIRE(plat::writeFileAtomic(path, reinterpret_cast<const uint8_t*>(invalid.data()), invalid.size()));
     REQUIRE(delay.load(path));
-    CHECK_EQ(3L, plat::autostart::kPresets[delay.index].seconds);
+    CHECK_EQ(10L, plat::autostart::kPresets[delay.index].seconds);
     const std::string large(65537, 'x');
     REQUIRE(plat::writeFileAtomic(path, reinterpret_cast<const uint8_t*>(large.data()), large.size()));
     CHECK(!delay.advance(path));

@@ -147,7 +147,7 @@ bool loadDaemonConfigFile(const std::string& path,
 
         bool b = false;
         unsigned long u = 0UL;
-        // The HMI owns this setting and falls back to 3 s for unsupported values.
+        // The HMI owns this setting and falls back to 10 s for unsupported values.
         if (key == autostart::kKey) continue;
         if (key == "enabled") {
             if (!parseBoolValue(val, b)) {

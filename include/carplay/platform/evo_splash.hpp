@@ -83,6 +83,41 @@ public:
                             uint32_t title_level,
                             uint32_t alpha);
 
+    struct Area {
+        uint32_t x;
+        uint32_t y;
+        uint32_t w;
+        uint32_t h;
+    };
+    /// The part of the picture that changes with `title_level`: the title and the subtitle.
+    static Area titleArea(uint32_t width, uint32_t height);
+    /// Brings a picture drawn by renderFrame(..., alpha 256) to another `title_level` by drawing
+    /// only titleArea() again. The rest of the buffer is the cached picture.
+    static void repaintTitle(uint32_t* pixels, uint32_t width, uint32_t height, uint32_t title_level);
+
+    /// The part of a buffer the compositor has to read again when it is committed. The car's
+    /// compositor behaves as if it kept what it read from each buffer (car video, 2026-12-23), so
+    /// the title alone is enough only when that buffer (`buffer_full`), and not just the picture on
+    /// screen (`shown_full`), held the picture at alpha 256 before.
+    static Area changedArea(uint32_t width,
+                            uint32_t height,
+                            bool full,
+                            bool buffer_full,
+                            bool shown_full);
+
+    /// Time between two frames: 25 per second. The CPU draws them while CarPlay is starting.
+    static const uint32_t kFrameMs = 40U;
+    /// When the frame after the one that was due at `due_ms` is due. Keeps the pace of the clock
+    /// however long drawing took; frames that were missed are left out, not caught up.
+    static uint64_t nextFrameDue(uint64_t due_ms, uint64_t now_ms) {
+        return due_ms + kFrameMs > now_ms ? due_ms + kFrameMs : now_ms + kFrameMs;
+    }
+    /// The buffer to draw into, `next` if it is free, or -1 while the compositor reads both.
+    static int freeBuffer(bool busy0, bool busy1, int next) {
+        const bool busy[2] = {busy0, busy1};
+        return !busy[next] ? next : (!busy[1 - next] ? 1 - next : -1);
+    }
+
     /// Starts the Wayland/ILM splash worker thread. Refuses to start if
     /// verifyIntegrity() fails or geometry is invalid.
     bool start(const EvoSplashConfig& cfg);

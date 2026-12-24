@@ -5,66 +5,50 @@
 
 namespace carplay { namespace platform {
 
-// Shared by iDrive and the receiver. 0 is Auto: the phone chooses.
+// audio-rates.conf: one LPCM rate per stream in Hz. 0 is auto, the phone chooses.
 struct AudioRates {
-    enum Stream { Music, Navigation, Call, Siri, SpeechMin, Count };
+    enum Stream { Music, Navigation, Call, Siri, Count };
     unsigned hz[Count];
     AudioRates() {
         for (unsigned i = 0; i < Count; ++i) hz[i] = 0;
     }
-    static const char* key(unsigned stream) {
-        static const char* const keys[] = {"music", "navigation", "call", "siri", "speech_min"};
-        return keys[stream];
-    }
-    static unsigned rate(unsigned index) {
-        static const unsigned rates[] = {0, 8000, 16000, 24000, 32000, 44100};
-        return rates[index % 6];
-    }
-    unsigned index(unsigned stream) const {
-        for (unsigned i = 0; i < 6; ++i)
-            if (hz[stream] == rate(i)) return i;
-        return 0;
-    }
-    void advance(Stream stream) {
-        hz[stream] = rate(index(stream) + 1);
-        // Auto already includes 8 kHz, the lowest supported PCM rate.
-        if (stream == SpeechMin && hz[stream] == 8000) hz[stream] = 16000;
-    }
 
+    /// False if the file cannot be read or has a mistake; every stream is on auto then.
     bool load(const std::string& dir) {
         *this = AudioRates();
         std::vector<uint8_t> bytes;
-        const FileReadResult result = readFileBounded(joinPath(dir, "audio-rates.conf"), 1024, bytes);
+        const FileReadResult result = readFileBounded(joinPath(dir, "audio-rates.conf"), 4096U, bytes);
         if (result == kFileMissing) return true;
-        if (result != kFileReadOk) return false;
-        AudioRates parsed = *this;
-        std::istringstream lines(std::string(bytes.begin(), bytes.end()));
+        return result == kFileReadOk && parse(std::string(bytes.begin(), bytes.end()));
+    }
+
+    bool parse(const std::string& text) {
+        static const char* const keys[Count] = {"music", "navigation", "call", "siri"};
+        static const char* const values[] = {"auto", "8000", "16000", "24000", "32000", "44100"};
+        static const unsigned rates[] = {0, 8000, 16000, 24000, 32000, 44100};
+        AudioRates parsed;
+        std::istringstream lines(text);
         std::string line;
         while (std::getline(lines, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
+            line = trim(line.substr(0, line.find('#')));
             if (line.empty()) continue;
             const size_t eq = line.find('=');
             if (eq == std::string::npos) return false;
-            const std::string name = line.substr(0, eq);
-            const std::string value = line.substr(eq + 1);
-            unsigned stream = 0;
-            while (stream < Count && name != key(stream)) ++stream;
-            if (stream == Count || value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
-                return false;
-            std::istringstream number(value);
-            if (!(number >> parsed.hz[stream]) || rate(parsed.index(stream)) != parsed.hz[stream])
-                return false;
-            if (stream == SpeechMin && parsed.hz[stream] == 8000) parsed.hz[stream] = 0;
+            const std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
+            unsigned k = 0, v = 0;
+            while (k < Count && key != keys[k]) ++k;
+            while (v < 6 && value != values[v]) ++v;
+            if (k == Count || v == 6) return false;
+            parsed.hz[k] = rates[v];
         }
         *this = parsed;
         return true;
     }
-    bool save(const std::string& dir) const {
-        std::ostringstream text;
-        for (unsigned i = 0; i < Count; ++i) text << key(i) << "=" << hz[i] << "\n";
-        const std::string body = text.str();
-        return writeFileAtomic(joinPath(dir, "audio-rates.conf"),
-                               reinterpret_cast<const uint8_t*>(body.data()), body.size());
+
+private:
+    static std::string trim(const std::string& s) {
+        const size_t a = s.find_first_not_of(" \t\r");
+        return a == std::string::npos ? std::string() : s.substr(a, s.find_last_not_of(" \t\r") - a + 1);
     }
 };
 

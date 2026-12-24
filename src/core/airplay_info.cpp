@@ -145,9 +145,8 @@ Value audioFormats(const AirPlayConfig& c) {
     const bool is48 = c.entertainment_sample_rate == 48000;
     const int64_t pcm_voice = 0x3fc;
     const int64_t pcm = pcm_voice | (is48 ? 0xc000 : 0xc00);
-    // A minimum removes only lower PCM rates from automatic speech and prompt output.
-    const int64_t floor = selectedPcm(c.speech_min_hz, true, 0);
-    const int64_t speech = floor ? (pcm & ~(floor - 1)) : pcm;
+    // PCM 8 kHz and 16 kHz, mono and stereo.
+    const int64_t speech = c.speech_without_8_and_16khz ? (pcm & ~static_cast<int64_t>(0x3c)) : pcm;
     const int64_t pcm_mono = 0x154 | (is48 ? 0x4000 : 0x400);
     // lpcm_only (not in the reference): no Opus bit anywhere; the AAC-LC entries are dropped below.
     const int64_t opus = c.lpcm_only ? 0 : 0x70000000;
@@ -329,6 +328,7 @@ AirPlayConfig bmwProfile(int32_t width, int32_t height, int32_t width_mm, bool t
     c.microphone = true;
     c.entertainment_sample_rate = 44100;  // Dirana TDM domain (docs/TARGET_HARDWARE.md section 7)
     c.lpcm_only = true;                   // no AAC-LC / Opus decoder on the head unit image
+    c.speech_without_8_and_16khz = true;  // without Opus, iOS picks 8 kHz for alt/guidance (101)
     c.hevc = false;
     c.has_cluster = false;
     return c;
@@ -391,7 +391,7 @@ AirPlayConfig::AirPlayConfig()
       model("xcertplay"),
       oem_label("xcertplay"),
       main_buffered_audio(false),
-      speech_min_hz(0),
+      speech_without_8_and_16khz(false),
       music_hz(0),
       nav_hz(0),
       call_hz(0),

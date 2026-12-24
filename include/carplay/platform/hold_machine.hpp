@@ -47,7 +47,6 @@ static const unsigned kActStart = 21U;
 static const unsigned kActStop = 22U;
 static const unsigned kActAutostart = 24U;
 static const unsigned kActStartupDelay = 122U;
-static const unsigned kActMediaFocus = 125U;
 static const unsigned kActUsbCable = 26U;
 static const unsigned kActKeepLogs = 27U;
 static const unsigned kActCopyLogs = 28U;
@@ -55,11 +54,6 @@ static const unsigned kActUpdate = 29U;
 static const unsigned kActDongle = 33U;
 static const unsigned kActSpeakers = 49U;
 static const unsigned kActBmwMic = 110U;
-static const unsigned kActNavRate = 111U;
-static const unsigned kActCallRate = 112U;
-static const unsigned kActMusicRate = 129U;
-static const unsigned kActSiriRate = 130U;
-static const unsigned kActSpeechMin = 131U;
 static const unsigned kActKombi = 54U;
 
 static const unsigned kEntryTextModel = 3U;
@@ -82,7 +76,6 @@ static const unsigned kTextRowUsbError = 19U;
 static const unsigned kTextRowTrustPrompt = 28U;
 static const unsigned kAutostartModel = 34U;
 static const unsigned kStartupDelayModel = 123U;
-static const unsigned kMediaFocusModel = 126U;
 static const unsigned kUsbCableModel = 38U;
 static const unsigned kKeepLogsModel = 41U;
 static const unsigned kCopyLogsModel = 43U;
@@ -90,12 +83,6 @@ static const unsigned kUpdateModel = 44U;
 static const unsigned kDongleModel = 45U;
 static const unsigned kSpeakersModel = 47U;
 static const unsigned kBmwMicModel = 113U;
-static const unsigned kNavRateModel = 117U;
-static const unsigned kCallRateModel = 118U;
-static const unsigned kMusicRateModel = 132U;
-static const unsigned kSiriRateModel = 133U;
-static const unsigned kSpeechMinModel = 134U;
-static const unsigned kAudioRateText = 80U;
 static const unsigned kKombiModel = 55U;
 static const unsigned kStartButton = 61U;
 static const unsigned kStopButton = 62U;
@@ -262,6 +249,17 @@ private:
 // nothing forces the popup do we skip stepping CarPlay aside on driving mode changes.
 inline bool driveModePopupExpected(int setting, int forced) {
     return !(setting == 0 && forced == 0);
+}
+
+/// visibleContext of iDrive's driving mode popup.
+static const int kDriveModeScreen = 1695;
+
+/// When the engine is switched off the car itself goes back to its default mode, without a popup. Car
+/// logs of 2026-12-21/22 (F20): driving.mode 7 -> 3 in P, three times; 0 -> 3 with the gear unread (0).
+/// Only the driver's own change brings the popup on screen.
+inline bool driveModeResetByCar(int gear, int mode, int screen) {
+    const bool parked = gear == 3 || gear == 0;
+    return parked && (mode == 3 || mode == 0) && screen != kDriveModeScreen;
 }
 
 // ---- HoldMachine: keeps iDrive on blank state 13 while CarPlay is on screen ----

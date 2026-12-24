@@ -34,6 +34,7 @@
 #include <string>
 
 #include "carplay/platform/autostart_delay.hpp"
+#include "carplay/platform/button_map.hpp"
 #include "carplay/platform/evo_control.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
@@ -44,7 +45,6 @@
 #include "carplay/platform/peek_timing.hpp"
 #include "carplay/platform/role_swap.hpp"
 #include "carplay/platform/service_contract.hpp"
-#include "carplay/platform/audio_rates.hpp"
 #include "carplay/platform/update_flow.hpp"
 #include "carplay/platform/vehicle_coding.hpp"
 
@@ -207,12 +207,13 @@ bool g_call_line[2] = {false, false};
 int g_last_gear = kGearUnknown;
 int g_last_pdc = kPdcUnknown;
 int g_last_screen = -1000;
-const char kMediaFocusFlag[] = "media-focus";
 const int kMediaScreen = 20;     // visibleContext of Media/Radio
 bool g_from_media = false;  // the Media/Radio screen was the last one before our menu
 int g_last_day_night = -1000;
 int g_last_drive_mode[2] = {-1000, -1000};
 long g_drive_mode_sub_at = -1;
+int g_reset_drive_mode = -1;  // a change taken for the car's own, until the popup proves otherwise
+long g_reset_drive_mode_at = 0;
 
 AppRunnable g_status_runnable;
 AppRunnable g_sub_runnable;
@@ -240,7 +241,6 @@ long g_launch_debounce_ms = kDefaultLaunchDebounceMs;
 
 bool g_stop_pending = false;
 bool g_restart_after_stop = false;
-int64_t g_rate_restart_ms = 0;
 bool g_settings_restart = false;  // a setting changed: start CarPlay again when possible
 int64_t g_stop_start_ms = 0;
 int g_stop_stage = 0;
@@ -387,7 +387,6 @@ void resetSessionRuntimeState() {
     g_call_line[1] = false;
     g_last_gear = kGearUnknown;
     g_last_pdc = kPdcUnknown;
-    g_rate_restart_ms = 0;
     g_media_retry_posted = false;
     g_last_screen = -1000;
     g_from_media = false;
@@ -395,6 +394,8 @@ void resetSessionRuntimeState() {
     g_last_drive_mode[0] = -1000;
     g_last_drive_mode[1] = -1000;
     g_drive_mode_sub_at = -1;
+    g_reset_drive_mode = -1;
+    g_reset_drive_mode_at = 0;
     g_home_bar_clicked = 0;
 }
 
@@ -1074,7 +1075,11 @@ public:
         return fileAgeSec(g_app_key_file, seconds);
     }
     virtual bool keepMediaFocus() {
-        return pathExists(std::string(g_data_dir) + "/" + kMediaFocusFlag);
+        // Asked only while a MEDIA popup covers CarPlay, so an edited file counts at once.
+        std::vector<uint8_t> bytes;
+        ButtonMap buttons;
+        return readFileBounded(std::string(g_data_dir) + "/buttons.conf", 4096U, bytes) == kFileReadOk &&
+               buttons.parse(std::string(bytes.begin(), bytes.end())) && buttons.keepOnMedia();
     }
     virtual bool appKeyIsMedia() {
         static const char expected[] = "appkey MEDIA\n";
@@ -1139,13 +1144,6 @@ void syncSettingsModels(void* app) {
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
                            pathExists(dataPath(contract::kSpeakersFlagName)));
     g_fw.update_model_bool(app, rhmi::kBmwMicModel, pathExists(dataPath(contract::kBmwMicFlag)));
-    AudioRates rates;
-    rates.load(g_data_dir);
-    const unsigned models[] = {rhmi::kMusicRateModel, rhmi::kNavRateModel,
-                               rhmi::kCallRateModel, rhmi::kSiriRateModel, rhmi::kSpeechMinModel};
-    for (unsigned i = 0; i < AudioRates::Count; ++i)
-        updateTextModel(app, models[i], rhmi::kAudioRateText + 6 * i + rates.index(i));
-    g_fw.update_model_bool(app, rhmi::kMediaFocusModel, pathExists(dataPath(kMediaFocusFlag)));
     g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
 }
 
@@ -2118,50 +2116,14 @@ bool onDongleToggle(void*, const BmwParcelStorage&) {
     }
 }
 
-bool toggleAudioOption(const char* flag) {
-    try {
-        if (!guardedByOverlay()) {
-            toggleFlag(flag);
-            syncSettingsModels(g_run_app);
-        }
-    } catch (...) {
-        appLog("unable to toggle audio setting %s", flag);
-    }
-    return true;
-}
-
 bool onBmwMicToggle(void*, const BmwParcelStorage&) {
-    return toggleAudioOption(contract::kBmwMicFlag);
-}
-
-template <AudioRates::Stream stream>
-bool onAudioRate(void*, const BmwParcelStorage&) {
-    try {
-        if (guardedByOverlay()) return true;
-        AudioRates rates;
-        rates.load(g_data_dir);
-        rates.advance(stream);
-        if (rates.save(g_data_dir)) {
-            // Let the driver cycle through multiple rows before renegotiating.
-            if (readCurrentServiceState().pid > 0) g_rate_restart_ms = monotonicMillis() + 3000;
-        } else {
-            appLog("unable to save audio rates");
-        }
-        syncSettingsModels(g_run_app);
-    } catch (...) {
-        appLog("unable to change audio rates");
-    }
-    return true;
-}
-
-bool onMediaFocusToggle(void*, const BmwParcelStorage&) {
     try {
         if (!guardedByOverlay()) {
-            toggleFlag(kMediaFocusFlag);
+            toggleFlag(contract::kBmwMicFlag);
             syncSettingsModels(g_run_app);
         }
     } catch (...) {
-        appLog("unable to toggle MEDIA focus");
+        appLog("onBmwMicToggle: caught unexpected exception");
     }
     return true;
 }
@@ -2207,14 +2169,6 @@ void stepSettingsRestart(const ServiceState& d) {
         removeFile(g_settings_restart_file);
         syncSettingsModels(g_run_app);
         g_settings_restart = true;
-    }
-    if (g_rate_restart_ms != 0) {
-        if (!d.pid) g_rate_restart_ms = 0;
-        else if (monotonicMillis() < g_rate_restart_ms) return;
-        else {
-            g_rate_restart_ms = 0;
-            g_settings_restart = true;
-        }
     }
     if (!g_settings_restart || g_stop_pending || g_restart_after_stop || callActive() ||
         g_last_gear == kReverseGear || g_update_flow.blocksCarPlayStart()) {
@@ -2754,6 +2708,15 @@ bool onPdcChanged(void*, const BmwBasicStringU16& value) {
     }
 }
 
+/// The driver changed the driving mode: CarPlay makes room for iDrive's popup.
+void announceDriveMode(int mode) {
+    g_reset_drive_mode = -1;
+    char msg[32];
+    snprintf(msg, sizeof(msg), "drivemode %d", mode);
+    sendControl(g_control_name, msg);
+    g_hold.driveModeChanged(monoSeconds());
+}
+
 bool onScreenChanged(void*, const BmwBasicStringU16& value) {
     try {
         char text[240];
@@ -2768,6 +2731,10 @@ bool onScreenChanged(void*, const BmwBasicStringU16& value) {
             }
             appLog("CDS hmi.graphicalContext = '%s'", text);
             g_hold.screenChanged(screen);
+            if (screen == kDriveModeScreen && g_reset_drive_mode >= 0 &&
+                monoSeconds() - g_reset_drive_mode_at <= 2) {
+                announceDriveMode(g_reset_drive_mode);
+            }
         }
         return true;
     } catch (...) {
@@ -2852,10 +2819,14 @@ bool onDriveModeProp(int prop, const BmwBasicStringU16& value) {
         appLog("drive mode change: iDrive driving mode popup is off; CarPlay stays on screen");
         return true;
     }
-    char msg[32];
-    snprintf(msg, sizeof(msg), "drivemode %d", v);
-    sendControl(g_control_name, msg);
-    g_hold.driveModeChanged(monoSeconds());
+    if (driveModeResetByCar(g_last_gear, v, g_last_screen)) {
+        appLog("drive mode %d -> %d in gear %d without a popup: the car's own reset, CarPlay stays "
+               "on screen", was, v, g_last_gear);
+        g_reset_drive_mode = v;
+        g_reset_drive_mode_at = monoSeconds();
+        return true;
+    }
+    announceDriveMode(v);
     return true;
 }
 
@@ -3034,8 +3005,6 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActStart, d);
             d.stub = &onStopRow;
             g_fw.add_action_handler(self, rhmi::kActStop, d);
-            d.stub = &onMediaFocusToggle;
-            g_fw.add_action_handler(self, rhmi::kActMediaFocus, d);
             d.stub = &onStartupDelay;
             g_fw.add_action_handler(self, rhmi::kActStartupDelay, d);
             d.stub = &onAutostartToggle;
@@ -3054,16 +3023,6 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActSpeakers, d);
             d.stub = &onBmwMicToggle;
             g_fw.add_action_handler(self, rhmi::kActBmwMic, d);
-            d.stub = &onAudioRate<AudioRates::Music>;
-            g_fw.add_action_handler(self, rhmi::kActMusicRate, d);
-            d.stub = &onAudioRate<AudioRates::Siri>;
-            g_fw.add_action_handler(self, rhmi::kActSiriRate, d);
-            d.stub = &onAudioRate<AudioRates::SpeechMin>;
-            g_fw.add_action_handler(self, rhmi::kActSpeechMin, d);
-            d.stub = &onAudioRate<AudioRates::Navigation>;
-            g_fw.add_action_handler(self, rhmi::kActNavRate, d);
-            d.stub = &onAudioRate<AudioRates::Call>;
-            g_fw.add_action_handler(self, rhmi::kActCallRate, d);
             d.stub = &onKombiToggle;
             g_fw.add_action_handler(self, rhmi::kActKombi, d);
         }

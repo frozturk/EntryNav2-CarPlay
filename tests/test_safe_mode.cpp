@@ -95,35 +95,27 @@ TEST_CASE(safeModeConfigMissingUsesDisabledDefaults) {
     removeTempDir(dir);
 }
 
-TEST_CASE(menuRatesStartOnAutoAndPersistIndependently) {
+TEST_CASE(audioRatesFileIsOptionalAndMistakesAreIgnored) {
     typedef plat::AudioRates Rates;
-    const std::string dir = makeTempDir("menu_rates");
+    const std::string dir = makeTempDir("audio_rates");
     Rates r;
+    REQUIRE(r.load(dir));  // no file
+    for (unsigned i = 0; i < Rates::Count; ++i) CHECK_EQ(0U, r.hz[i]);
+    const std::string good = "# test\r\nmusic=44100\r\n navigation = 24000 # voice\ncall=auto\n";
+    REQUIRE(plat::writeFileAtomic(plat::joinPath(dir, "audio-rates.conf"),
+                                  reinterpret_cast<const uint8_t*>(good.data()), good.size()));
     REQUIRE(r.load(dir));
-    for (unsigned i=0; i<Rates::Count; ++i) CHECK_EQ(0U, r.hz[i]);
-    r.hz[Rates::Music] = 44100;
-    const unsigned floors[] = {16000,24000,32000,44100,0};
-    for (unsigned i=0; i<5; ++i) {
-        r.advance(Rates::SpeechMin);
-        CHECK_EQ(floors[i], r.hz[Rates::SpeechMin]);
-    }
-    r.hz[Rates::SpeechMin] = 24000;
-    const unsigned expected[] = {8000,16000,24000,32000,44100,0};
-    for (unsigned i=0; i<6; ++i) {
-        r.advance(Rates::Call);
-        REQUIRE(r.save(dir));
-        Rates saved;
-        REQUIRE(saved.load(dir));
-        CHECK_EQ(expected[i], saved.hz[Rates::Call]);
-        CHECK_EQ(0U, saved.hz[Rates::Navigation]);
-        CHECK_EQ(44100U, saved.hz[Rates::Music]);
-        CHECK_EQ(24000U, saved.hz[Rates::SpeechMin]);
-    }
+    CHECK_EQ(44100U, r.hz[Rates::Music]);
+    CHECK_EQ(24000U, r.hz[Rates::Navigation]);
+    CHECK_EQ(0U, r.hz[Rates::Call]);
+    CHECK_EQ(0U, r.hz[Rates::Siri]);  // not listed
     const std::string bad = "music=16000\nnavigation=48000\n";
     REQUIRE(plat::writeFileAtomic(plat::joinPath(dir, "audio-rates.conf"),
-                                  reinterpret_cast<const uint8_t*>(bad.data()),bad.size()));
+                                  reinterpret_cast<const uint8_t*>(bad.data()), bad.size()));
     CHECK(!r.load(dir));
-    for (unsigned i=0; i<Rates::Count; ++i) CHECK_EQ(0U, r.hz[i]);
+    for (unsigned i = 0; i < Rates::Count; ++i) CHECK_EQ(0U, r.hz[i]);
+    CHECK(!r.parse("radio=44100"));
+    CHECK(!r.parse("music"));
     removeTempDir(dir);
 }
 

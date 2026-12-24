@@ -1,5 +1,7 @@
 #include "carplay/platform/session_server.hpp"
 
+#include <stdio.h>
+
 #include "carplay/platform/log.hpp"
 
 namespace carplay {
@@ -15,6 +17,28 @@ static const char kAltScreenUuid[] = "e5f7a68d-7b0f-4305-984b-974f677a150b";
 static const int kMaxAcceptsPerWakeup = 8;
 static const int kMaxTcpReadsPerWakeup = 16;
 static const int kMaxDatagramsPerWakeup = 32;
+
+const char* mediaKeyName(uint8_t code, char* buf, size_t buf_size) {
+    switch (code) {
+        case hid::MEDIA_NONE:
+            return "none";
+        case hid::MEDIA_PLAY:
+            return "play";
+        case hid::MEDIA_PAUSE:
+            return "pause";
+        case hid::MEDIA_PLAY_PAUSE:
+            return "play_pause";
+        case hid::MEDIA_NEXT:
+            return "next";
+        case hid::MEDIA_PREVIOUS:
+            return "previous";
+        case hid::MEDIA_USAGE_029E:
+            return "0x029e";
+        default:
+            snprintf(buf, buf_size, "0x%02x", static_cast<unsigned>(code));
+            return buf;
+    }
+}
 
 void unregisterAndClose(Reactor& reactor, TcpListener& listener) {
     if (listener.isOpen()) {
@@ -74,6 +98,7 @@ SessionServer::SessionServer(Reactor& reactor,
       unverified_timer_id_(Reactor::kNoTimer),
       has_saved_night_mode_(false),
       saved_night_mode_(false),
+      last_media_key_(0U),
       rate_limited_accepts_(0),
       busy_rejected_accepts_(0),
       event_rejected_peers_(0),
@@ -119,6 +144,7 @@ SessionServer::SessionServer(Reactor& reactor,
       unverified_timer_id_(Reactor::kNoTimer),
       has_saved_night_mode_(false),
       saved_night_mode_(false),
+      last_media_key_(0U),
       rate_limited_accepts_(0),
       busy_rejected_accepts_(0),
       event_rejected_peers_(0),
@@ -725,6 +751,7 @@ void SessionServer::destroySessionIfNeeded() {
     closeAll();
     unregisterAndClose(reactor_, control_conn_);
     control_read_paused_ = false;
+    last_media_key_ = 0U;
     if (media_engine_ != NULL) {
         media_engine_->setControlPeer(Address());
     }
@@ -738,6 +765,42 @@ void SessionServer::destroySessionIfNeeded() {
 // =============================================================================================
 // Outbound EventChannel helpers
 // =============================================================================================
+
+void SessionServer::logMediaReport(const std::vector<uint8_t>& report) {
+    if (report.size() != 1U) {
+        return;
+    }
+    const uint8_t key = report[0];
+    if (key == last_media_key_) {
+        return;
+    }
+    char buf[8];
+    if (key != hid::MEDIA_NONE) {
+        last_media_key_ = key;
+        CARPLAY_LOG_INFO("airplay", "hid media: %s (press)",
+                         mediaKeyName(key, buf, sizeof(buf)));
+    } else {
+        const uint8_t released = last_media_key_;
+        last_media_key_ = 0U;
+        CARPLAY_LOG_INFO("airplay", "hid media: %s (release)",
+                         mediaKeyName(released, buf, sizeof(buf)));
+    }
+}
+
+void SessionServer::logMediaReports(const hid::ReportSequence& reports) {
+    if (reports.size() == 2U &&
+        reports[0].size() == 1U && reports[0][0] != hid::MEDIA_NONE &&
+        reports[1].size() == 1U && reports[1][0] == hid::MEDIA_NONE) {
+        last_media_key_ = 0U;
+        char buf[8];
+        CARPLAY_LOG_INFO("airplay", "hid media: %s (press+release)",
+                         mediaKeyName(reports[0][0], buf, sizeof(buf)));
+        return;
+    }
+    for (size_t i = 0; i < reports.size(); ++i) {
+        logMediaReport(reports[i]);
+    }
+}
 
 bool SessionServer::sendHidReport(uint32_t uid, const std::vector<uint8_t>& report) {
     if (session_ == NULL || session_->closed() || !event_conn_.isOpen()) {
@@ -753,6 +816,9 @@ bool SessionServer::sendHidReport(uint32_t uid, const std::vector<uint8_t>& repo
     if (!sendOnEvent(wire)) {
         closeActiveSession("session_server.cpp:746");
         return false;
+    }
+    if (uid == hid::kUidMedia) {
+        logMediaReport(report);
     }
     return true;
 }
@@ -771,6 +837,9 @@ bool SessionServer::sendHidReports(uint32_t uid, const hid::ReportSequence& repo
     }
     if (!ok && !session_->events().ready()) {
         closeActiveSession("session_server.cpp:765");
+    }
+    if (ok && uid == hid::kUidMedia) {
+        logMediaReports(reports);
     }
     return ok;
 }

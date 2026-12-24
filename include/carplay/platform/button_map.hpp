@@ -9,7 +9,7 @@ class ButtonMap {
 public:
     // Other: no shortcut, the key keeps its built-in behaviour.
     enum Action { Other, Home, Idrive, Navigation, NowPlaying, Phone, PlayPause };
-    ButtonMap() {
+    ButtonMap() : keep_on_media_(false) {
         values_[0]=Idrive;
         values_[1]=Idrive;
         for (unsigned i=2; i<6; ++i) values_[i]=Other;
@@ -29,11 +29,14 @@ public:
         default: return Other;
         }
     }
+    /// KEEP_CARPLAY_ON_MEDIA: take the screen back from BMW's short MEDIA popup.
+    bool keepOnMedia() const { return keep_on_media_; }
     bool parse(const std::string& text) {
         const char* keys[] = {"MENU","OPTION","MAP","NAV","MEDIA","COM"};
         const char* names[] = {"home","idrive","navigation","now_playing","phone","play_pause"};
         ButtonMap parsed;
         bool seen[6] = {};
+        bool seen_keep = false;
         std::istringstream input(text);
         std::string line;
         while (std::getline(input,line)) {
@@ -42,6 +45,12 @@ public:
             const size_t eq=line.find('=');
             if (eq==std::string::npos) return false;
             const std::string key=trim(line.substr(0,eq)), value=trim(line.substr(eq+1));
+            if (key=="KEEP_CARPLAY_ON_MEDIA") {
+                if (seen_keep || (value!="on" && value!="off")) return false;
+                parsed.keep_on_media_ = value=="on";
+                seen_keep = true;
+                continue;
+            }
             unsigned k=0, v=0;
             while (k<6 && key!=keys[k]) ++k;
             while (v<6 && value!=names[v]) ++v;
@@ -59,6 +68,7 @@ private:
         return a==std::string::npos ? std::string() : s.substr(a,s.find_last_not_of(" \t\r")-a+1);
     }
     Action values_[6];
+    bool keep_on_media_;
 };
 } }
 #endif

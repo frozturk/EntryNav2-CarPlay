@@ -343,7 +343,7 @@ TEST_CASE(speechWithout8And16KhzOnlyAffectsSpeechStreams) {
     info::AirPlayConfig c = baseConfig();
     Value base;
     REQUIRE(roundTrip(c, base));
-    c.speech_min_hz = 24000;
+    c.speech_without_8_and_16khz = true;
     Value on;
     REQUIRE(roundTrip(c, on));
     const int64_t types[] = {100, 100, 101};
@@ -358,27 +358,6 @@ TEST_CASE(speechWithout8And16KhzOnlyAffectsSpeechStreams) {
     CHECK_EQ(outFmt(base, 100, "media"), outFmt(on, 100, "media"));
 }
 
-TEST_CASE(minimumSpeechRatePreservesOtherStreams) {
-    info::AirPlayConfig c = baseConfig();
-    c.entertainment_sample_rate = 44100;
-    c.lpcm_only = true;
-    c.microphone = true;
-    const unsigned floor[] = {0, 16000, 24000, 32000, 44100};
-    const int64_t allowed[] = {0xffc, 0xff0, 0xfc0, 0xf00, 0xc00};
-    for (unsigned i = 0; i < 5; ++i) {
-        c.speech_min_hz = floor[i];
-        Value out;
-        REQUIRE(roundTrip(c, out));
-        CHECK_EQ(allowed[i], outFmt(out,100,"default"));
-        CHECK_EQ(allowed[i], outFmt(out,101,"default"));
-        CHECK_EQ(allowed[i], outFmt(out,100,"alert"));
-        CHECK_EQ(0xffc, outFmt(out,100,"media"));
-        CHECK_EQ(0x554, outFmt(out,100,"telephony"));
-        CHECK_EQ(0x554, outFmt(out,100,"speechRecognition"));
-        CHECK_EQ(0x554, inFmt(out,100,"default"));
-    }
-}
-
 TEST_CASE(menuRatesAreIndependentAndPreserveMediaAndMicPolicy) {
     info::AirPlayConfig c = baseConfig();
     c.entertainment_sample_rate = 44100;
@@ -389,7 +368,7 @@ TEST_CASE(menuRatesAreIndependentAndPreserveMediaAndMicPolicy) {
     const unsigned hz[] = {8000,16000,24000,32000,44100};
     const int64_t mono[] = {4,16,64,256,1024};
     for (unsigned i = 0; i < 5; ++i) {
-        c.speech_min_hz = 24000;
+        c.speech_without_8_and_16khz = true;
         c.music_hz = hz[i];
         c.nav_hz = hz[(i+1)%5];
         c.call_hz = hz[(i+2)%5];
@@ -518,6 +497,7 @@ TEST_CASE(bmwProfilesDisplayGeometry) {
         CHECK(!c.has_cluster);
         CHECK_EQ(44100, c.entertainment_sample_rate);  // Dirana 44.1 kHz domain
         CHECK(c.lpcm_only);
+        CHECK(c.speech_without_8_and_16khz);
         CHECK(!c.bufferedAudioOutputEnabled());
         Value root;
         REQUIRE(roundTrip(c, root));
@@ -539,8 +519,16 @@ TEST_CASE(bmwProfilesDisplayGeometry) {
         checkRect(areas[0], cases[k].w, cases[k].h, 0, 0);
         checkRect(mustFind(areas[0], "safeArea"), cases[k].w, cases[k].h, 0, 0);
         CHECK_EQ(0, intAt(d, "initialViewArea"));
-        // Microphone on => input formats advertised (PCM mono 8/16/24/32/44.1 kHz, no Opus).
+        // Alt/guidance (101 default) and prompts omit 8/16 kHz PCM so iOS does not fall back to
+        // 8 kHz narrowband; calls (telephony), Siri (speechRecognition) and media stay untouched.
+        CHECK_EQ(0xfc0, outFmt(root, 101, "default"));
+        CHECK_EQ(0xfc0, outFmt(root, 100, "default"));
+        CHECK_EQ(0xfc0, outFmt(root, 100, "alert"));
+        CHECK_EQ(0xffc, outFmt(root, 100, "media"));
+        CHECK_EQ(0x554, outFmt(root, 100, "telephony"));
         CHECK_EQ(0x554, inFmt(root, 100, "telephony"));
+        CHECK_EQ(0x554, outFmt(root, 100, "speechRecognition"));
+        CHECK_EQ(0x554, inFmt(root, 100, "speechRecognition"));
         CHECK(audioFormat(root, 102, "media") == NULL);
         CHECK(!hasKey(root, "hevcInfo"));
     }
@@ -980,8 +968,8 @@ TEST_CASE(lpcmOnlyAdvertisesExactlyThePcmParts) {
             if (key == "audioFormats") continue;
             CHECK(root.asDict()[k].second == ref_root.asDict()[k].second);
         }
-        // speech_min_hz and call_at_call_rate still apply on top.
-        c.speech_min_hz = 24000;
+        // speech_without_8_and_16khz and call_at_call_rate still apply on top.
+        c.speech_without_8_and_16khz = true;
         c.call_at_call_rate = true;
         Value tuned;
         REQUIRE(roundTrip(c, tuned));

@@ -88,8 +88,6 @@ keep_logs
 wireless_dongle
 car_speakers
 bmw_mic
-audio-rates.conf
-media-focus
 role_swap.disabled
 role_swap.reset
 role_swap.trial

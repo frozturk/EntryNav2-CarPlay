@@ -1133,6 +1133,11 @@ bool MediaEngine::onAudio(session::Session& session,
     }
 
     audios_.push_back(slot);
+    CARPLAY_LOG_INFO("media", "audio stream setup: type %d (%s), %u Hz, %u ch (format 0x%llx)",
+                     static_cast<int>(type), format.audio_type.c_str(),
+                     static_cast<unsigned>(format.sample_rate),
+                     static_cast<unsigned>(format.channels),
+                     static_cast<unsigned long long>(audio::streamAudioFormatBits(stream)));
 
     response_out = bplist::Value::makeDict();
     response_out.set("type", bplist::Value::makeInt(type));

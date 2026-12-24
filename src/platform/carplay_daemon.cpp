@@ -317,21 +317,20 @@ bool CarPlayDaemon::start() {
                          static_cast<unsigned>(airplay_config_.icons.size()),
                          icon_bytes);
     }
-    // Visit 10: route CarPlay audio like Android Auto on this unit. With audio_over_bluetooth the
-    // receiver offers no CarPlay audio (DiPlay disableAudioOutput: audio feature bits cleared, no
-    // audioFormats/audioLatencies), so the iPhone keeps media and calls on its Bluetooth link and
-    // BMW's own Bluetooth source plays them.
     AudioRates rates;
     if (!rates.load(config_.data_dir))
-        CARPLAY_LOG_WARN("audio", "invalid audio-rates.conf, using Auto");
+        CARPLAY_LOG_WARN("audio", "Invalid audio-rates.conf, every sound stays on auto");
     airplay_config_.music_hz = rates.hz[AudioRates::Music];
     airplay_config_.nav_hz = rates.hz[AudioRates::Navigation];
     airplay_config_.call_hz = rates.hz[AudioRates::Call];
     airplay_config_.siri_hz = rates.hz[AudioRates::Siri];
-    airplay_config_.speech_min_hz = rates.hz[AudioRates::SpeechMin];
-    CARPLAY_LOG_INFO("audio", "preferences Hz (0=auto) music=%u nav=%u call=%u Siri=%u speech_min=%u",
+    CARPLAY_LOG_INFO("audio", "audio-rates.conf Hz (0=auto) music=%u nav=%u call=%u Siri=%u",
                      airplay_config_.music_hz, airplay_config_.nav_hz, airplay_config_.call_hz,
-                     airplay_config_.siri_hz, airplay_config_.speech_min_hz);
+                     airplay_config_.siri_hz);
+    // Visit 10: route CarPlay audio like Android Auto on this unit. With audio_over_bluetooth the
+    // receiver offers no CarPlay audio (DiPlay disableAudioOutput: audio feature bits cleared, no
+    // audioFormats/audioLatencies), so the iPhone keeps media and calls on its Bluetooth link and
+    // BMW's own Bluetooth source plays them.
     airplay_config_.disable_audio_output = config_.audio_over_bluetooth;
     if (config_.audio_over_bluetooth) {
         CARPLAY_LOG_INFO("audio", "audio route: audio_output=bluetooth: CarPlay audio not offered; "
@@ -1413,10 +1412,38 @@ void CarPlayDaemon::onHostUiRequested(session::Session& /*session*/) {
     stepVisibility();
 }
 
+bool callAnswered(const bplist::Value& modes) {
+    const bplist::Value* states = modes.find("appStates");
+    if (states == NULL || !states->isArray()) {
+        return false;
+    }
+    bool phone_call = false;
+    bool speech = false;
+    for (size_t i = 0; i < states->asArray().size(); ++i) {
+        const bplist::Value& state = states->asArray()[i];
+        const bplist::Value* id = state.find("appStateID");
+        const bplist::Value* entity = state.find("entity");
+        if (id == NULL || !id->isInt() || entity == NULL || !entity->isInt() || entity->asInt() != 1) {
+            continue;  // 1: the iPhone has it, 0: nobody
+        }
+        if (id->asInt() == 2) {
+            phone_call = true;
+        } else if (id->asInt() == 1) {
+            const bplist::Value* mode = state.find("speechMode");
+            speech = mode != NULL && mode->isInt() && mode->asInt() == 1;
+        }
+    }
+    return phone_call && speech;
+}
+
 void CarPlayDaemon::onCommand(session::Session& /*session*/,
-                              const std::string& /*type*/,
-                              const bplist::Value& /*params*/) {
+                              const std::string& type,
+                              const bplist::Value& params) {
     // Note: "requestUI" is handled exclusively by onHostUiRequested() above.
+    // The call state tells the wheel's telephone key what to do.
+    if (type == "modesChanged" && input_bridge_ != NULL) {
+        input_bridge_->setCallAnswered(callAnswered(params));
+    }
 }
 
 // Visit 9b: Session close reasons and every RTSP request/response were dropped (empty default).

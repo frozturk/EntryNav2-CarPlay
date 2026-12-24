@@ -17,6 +17,7 @@
 #include "carplay/platform/evo_knob.hpp"
 #include "carplay/platform/evo_touch.hpp"
 #include "carplay/platform/evo_touch_frame.hpp"
+#include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/reactor.hpp"
 #include "carplay/platform/session_server.hpp"
@@ -3565,6 +3566,126 @@ TEST_CASE(evoKnobAndBridgeMflRotaryStepsTrackChange) {
     g_fake_vmost = NULL;
 }
 
+namespace {
+
+struct AirPlayLog {
+    std::vector<std::string> lines;
+    static void sink(void* ctx, plat::LogLevel, const char* tag, const char* message) {
+        if (strcmp(tag, "airplay") == 0 && strncmp(message, "hid media:", 10) == 0) {
+            static_cast<AirPlayLog*>(ctx)->lines.push_back(message);
+        }
+    }
+    std::string take() {
+        std::string all;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            all += lines[i] + "\n";
+        }
+        lines.clear();
+        return all;
+    }
+};
+
+}  // namespace
+
+// Issue #49: one short log line per HID media key sent, without spamming repeats.
+TEST_CASE(hidMediaKeyLogging) {
+#ifdef _WIN32
+    return;
+#endif
+    plat::Reactor reactor;
+    REQUIRE(reactor.init());
+
+    DetRng rng("evo-hid-media-log");
+    pairing::Identity identity;
+    REQUIRE(pairing::generateIdentity(rng, identity));
+
+    pairing::InMemoryPairingStore store;
+    LoopbackPhone phone(reactor, "phone-media-log-ltsk", "11223344-5566-4777-8888-99AABBCCDDEF");
+    phone.acc_id = identity.pairing_id;
+    phone.acc_ltpk.assign(identity.keys.public_key, identity.keys.public_key + 32);
+    REQUIRE(store.save(phone.id, phone.ltsk.public_key));
+
+    session::SessionListener sess_listener;
+    session::MediaHandler media_handler;
+    const info::AirPlayConfig cfg = info::bmwEntryNav2_800x480(true);
+    plat::SessionServerConfig srv_cfg;
+    srv_cfg.control_port = 0;
+    srv_cfg.ntp_request_interval_ms = 0;
+    plat::SessionServer server(reactor, cfg, identity, store, rng, sess_listener, media_handler,
+                               NULL, srv_cfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0)));
+
+    REQUIRE(phone.connectControl(plat::Address::ipv4Loopback(server.controlPort())));
+    REQUIRE(phone.pairVerify());
+
+    plat::UdpSocket phone_timing;
+    REQUIRE(phone_timing.open(plat::Address::ipv4Loopback(0)));
+    int64_t srv_event_port = 0;
+    REQUIRE(phone.setupSession(phone_timing.port(), srv_event_port));
+    REQUIRE(phone.connectEvent(plat::Address::ipv4Loopback(static_cast<uint16_t>(srv_event_port))));
+    REQUIRE(server.hasEventConnection());
+
+    AirPlayLog log;
+    plat::setLogSink(&AirPlayLog::sink, &log);
+    {
+        plat::EvoInputBridge bridge(reactor, server);
+        bridge.setMediaSkipEnabled(true);
+        bridge.setClockForTest(&fakePttClock);
+
+        // Single wheel Next press+release logged even with key_log_ off.
+        g_fake_ptt_ms = 1000U;
+        bridge.handleMflSkip(2);
+        g_fake_ptt_ms = 1100U;
+        bridge.handleMflSkip(0);
+        std::vector<bplist::Value> cmds;
+        REQUIRE(phone.readEventCommands(2U, cmds, 2000));
+        CHECK_EQ(std::string("hid media: next (press+release)\n"), log.take());
+
+        // Single wheel roller steps are logged individually, not coalesced.
+        bridge.handleMflRotarySteps(1U, 2U);
+        bridge.handleMflRotarySteps(1U, 1U);
+        REQUIRE(phone.readEventCommands(4U, cmds, 2000));
+        CHECK_EQ(std::string("hid media: next (press+release)\n"
+                             "hid media: previous (press+release)\n"),
+                 log.take());
+
+        // Play/Pause and route-taken Pause.
+        g_fake_ptt_ms = 2000U;
+        bridge.handleMflRotaryPress(true);
+        g_fake_ptt_ms = 2100U;
+        bridge.handleMflRotaryPress(false);
+        REQUIRE(server.sendHidReports(hid::kUidMedia, hid::mediaPressReports(hid::MEDIA_PAUSE)));
+        REQUIRE(phone.readEventCommands(4U, cmds, 2000));
+        CHECK_EQ(std::string("hid media: play_pause (press+release)\n"
+                             "hid media: pause (press+release)\n"),
+                 log.take());
+
+        // Separate press / held repeats / release: repeats do not spam.
+        REQUIRE(server.sendHidReport(hid::kUidMedia, hid::mediaReport(hid::MEDIA_NEXT)));
+        REQUIRE(server.sendHidReport(hid::kUidMedia, hid::mediaReport(hid::MEDIA_NEXT)));
+        REQUIRE(server.sendHidReport(hid::kUidMedia, hid::mediaReport(hid::MEDIA_NEXT)));
+        REQUIRE(server.sendHidReport(hid::kUidMedia, hid::mediaReport(hid::MEDIA_NONE)));
+        REQUIRE(server.sendHidReport(hid::kUidMedia, hid::mediaReport(hid::MEDIA_NONE)));
+        REQUIRE(phone.readEventCommands(5U, cmds, 2000));
+        CHECK_EQ(std::string("hid media: next (press)\n"
+                             "hid media: next (release)\n"),
+                 log.take());
+
+        // Non-media HID reports are not logged here.
+        hid::KnobState ks;
+        ks.select = true;
+        REQUIRE(server.sendHidReports(hid::kUidKnob, hid::momentaryKnobReports(ks)));
+        REQUIRE(phone.readEventCommands(2U, cmds, 2000));
+        CHECK_EQ(std::string(), log.take());
+
+        // Unsent reports (after stop) are not logged.
+        server.stop();
+        CHECK(!server.sendHidReports(hid::kUidMedia, hid::mediaPressReports(hid::MEDIA_NEXT)));
+        CHECK_EQ(std::string(), log.take());
+    }
+    plat::setLogSink(NULL, NULL);
+}
+
 TEST_CASE(buttonMapSupportsRemappingAndRejectsBadFiles) {
     typedef plat::ButtonMap Map;
     Map m;
@@ -3582,6 +3703,14 @@ TEST_CASE(buttonMapSupportsRemappingAndRejectsBadFiles) {
     CHECK_EQ(Map::Other,m.action(plat::kCcsKeyMap));  // not listed
     CHECK_EQ(Map::Phone,m.action(plat::kCcsKeyNav));
     CHECK_EQ(Map::PlayPause,m.action(plat::kCcsKeyMedia));
+    CHECK(!m.keepOnMedia());
+    CHECK(m.parse("KEEP_CARPLAY_ON_MEDIA = on"));
+    CHECK(m.keepOnMedia());
+    CHECK_EQ(Map::Other,m.action(plat::kCcsKeyMedia));
+    CHECK(m.parse("KEEP_CARPLAY_ON_MEDIA=off"));
+    CHECK(!m.keepOnMedia());
+    CHECK(!m.parse("KEEP_CARPLAY_ON_MEDIA=yes"));
+    CHECK(!m.parse("KEEP_CARPLAY_ON_MEDIA=on\nKEEP_CARPLAY_ON_MEDIA=off"));
 }
 
 TEST_CASE(consoleShortcutsUseHomeAndRequestUI) {

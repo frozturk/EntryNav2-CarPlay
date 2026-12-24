@@ -11,7 +11,6 @@
       <raAction id="22"/>
       <raAction id="24"/>
       <raAction id="122"/>
-      <raAction id="125"/>
       <raAction id="26"/>
       <raAction id="27"/>
       <raAction id="28"/>
@@ -20,11 +19,6 @@
       <raAction id="49"/>
       <raAction id="54"/>
       <raAction id="110"/>
-      <raAction id="111"/>
-      <raAction id="112"/>
-      <raAction id="129"/>
-      <raAction id="130"/>
-      <raAction id="131"/>
       <hmiAction id="25" target="12"/>
     </actions>
     <models>
@@ -45,8 +39,6 @@
         <synonyms/>
       </textIdModel>
       <raBoolModel id="34"/>
-      <raBoolModel id="126"/>
-      <textIdModel id="127" textId="75"><synonyms/></textIdModel>
       <textIdModel id="123" textId="73"><synonyms/></textIdModel>
       <raBoolModel id="38"/>
       <raBoolModel id="41"/>
@@ -54,11 +46,6 @@
       <raBoolModel id="47"/>
       <raBoolModel id="113"/>
       <textIdModel id="116" textId="68"><synonyms/></textIdModel>
-      <textIdModel id="132" textId="80"><synonyms/></textIdModel>
-      <textIdModel id="117" textId="86"><synonyms/></textIdModel>
-      <textIdModel id="118" textId="92"><synonyms/></textIdModel>
-      <textIdModel id="133" textId="98"><synonyms/></textIdModel>
-      <textIdModel id="134" textId="104"><synonyms/></textIdModel>
       <raBoolModel id="55"/>
       <textIdModel id="39" textId="17">
         <synonyms/>
@@ -131,13 +118,7 @@
           <checkbox action="33" id="74" model="45" text="Wireless dongle" textModel="46"/>
           <checkbox action="49" id="75" model="47" text="Car speakers" textModel="48"/>
           <checkbox action="110" id="119" model="113" text="BMW call microphone" textModel="116"/>
-          <button action="129" id="136" model="132" text="Music audio Auto"/>
-          <button action="111" id="120" model="117" text="Navigation voice Auto"/>
-          <button action="112" id="121" model="118" text="Call audio Auto"/>
-          <button action="130" id="137" model="133" text="Siri audio Auto"/>
-          <button action="131" id="138" model="134" text="Minimum speech rate Auto"/>
-          <checkbox action="125" id="128" model="126" text="Keep CarPlay visible on MEDIA" textModel="127"/>
-          <checkbox action="54" id="76" model="55" text="Navigation in instrument cluster" textModel="56"/>
+          <checkbox action="54" id="76" model="55" text="Cluster navigation (experimental)" textModel="56"/>
           <checkbox action="27" id="69" model="41" text="Keep logs" textModel="42"/>
           <button action="28" id="72" model="43" text="Copy logs to USB stick"/>
           <button action="29" id="73" model="44" text="Update from USB stick"/>
@@ -145,7 +126,7 @@
           <button action="25" id="65" model="36" text="Help"/>
         </components>
       </hmiState>
-      <hmiState id="12" parentId="10" text="Help - 0.4.2" textModel="30">
+      <hmiState id="12" parentId="10" text="Help - 0.4.3-beta.1" textModel="30">
         <components>
           <label id="98" model="86"/>
           <label id="96" model="85"/>

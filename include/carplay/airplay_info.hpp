@@ -157,7 +157,7 @@ struct AirPlayConfig {
     std::string oem_label;
     std::vector<OemIcon> icons;
     bool main_buffered_audio;
-    unsigned speech_min_hz;
+    bool speech_without_8_and_16khz;
     // Per-stream LPCM preferences in Hz. Zero preserves negotiation.
     unsigned music_hz;
     unsigned nav_hz;
@@ -205,8 +205,9 @@ int32_t sanitizeReportedPhysicalMm(int32_t mm);
 // device_id / bt_mac are placeholders ("02:00:00:00:00:02") to be filled at runtime.
 //
 // Audio (all profiles): entertainment_sample_rate = 44100 (the Dirana TDM domain runs at 44.1 kHz,
-// docs/TARGET_HARDWARE.md section 7) and lpcm_only = true (no AAC-LC / Opus decoder on the image; see
-// the RISK note on AirPlayConfig::lpcm_only). microphone = true.
+// docs/TARGET_HARDWARE.md section 7), lpcm_only = true (no AAC-LC / Opus decoder on the image; see
+// the RISK note on AirPlayConfig::lpcm_only), speech_without_8_and_16khz = true (without Opus, iOS
+// picks 8 kHz LPCM for type-101 alt/guidance), and microphone = true.
 //
 // bmwEntryNav2_800x480 is THE profile of the profiled car (2017 F20 LCI, LayerManager screen 800x480).
 AirPlayConfig bmwEntryNav2_800x480(bool touch = false);

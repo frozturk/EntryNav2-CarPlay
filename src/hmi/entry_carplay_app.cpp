@@ -43,6 +43,7 @@
 #include "carplay/platform/peek_timing.hpp"
 #include "carplay/platform/role_swap.hpp"
 #include "carplay/platform/service_contract.hpp"
+#include "carplay/platform/speakers_setting.hpp"
 #include "carplay/platform/update_flow.hpp"
 #include "carplay/platform/vehicle_coding.hpp"
 
@@ -1246,7 +1247,7 @@ void syncSettingsModels(void* app) {
                            pathExists(std::string(g_data_dir) + "/keep_logs"));
     g_fw.update_model_bool(app, rhmi::kDongleModel, pathExists(dataPath(contract::kDongleFlagName)));
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
-                           pathExists(dataPath(contract::kSpeakersFlagName)));
+                           carSpeakersSetting(g_data_dir) != kSpeakersOff);
     g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
 }
 
@@ -2196,6 +2197,7 @@ bool onDongleToggle(void*, const BmwParcelStorage&) {
             writeFileAtomic(dataPath("usb"), NULL, 0U);
             removeFile(dataPath(role_swap::kDisabledFile));
             removeFile(dataPath(role_swap::kResetFile));
+            removeFile(dataPath(contract::kSpeakersRefusedName));
         }
         syncSettingsModels(g_run_app);
         return true;
@@ -2210,7 +2212,12 @@ bool onSpeakersToggle(void*, const BmwParcelStorage&) {
         if (guardedByOverlay()) {
             return true;
         }
-        toggleFlag(contract::kSpeakersFlagName);
+        if (carSpeakersSetting(g_data_dir) == kSpeakersForDongle) {
+            // Unticked it would leave calls without sound: the tick stays.
+            appLog("setting %s: stays on with a wireless dongle", contract::kSpeakersFlagName);
+        } else if (toggleFlag(contract::kSpeakersFlagName)) {
+            removeFile(dataPath(contract::kSpeakersRefusedName));
+        }
         syncSettingsModels(g_run_app);
         return true;
     } catch (...) {

@@ -11,6 +11,7 @@
 #include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/safe_mode.hpp"
+#include "carplay/platform/speakers_setting.hpp"
 
 namespace {
 
@@ -591,6 +592,34 @@ TEST_CASE(parsesCallGain) {
     CHECK(plat::loadDaemonConfigFile(conf, drop, why));
     plat::applyDaemonFileConfig(drop, d);
     CHECK(d.release_bt_music);
+    removeTempDir(dir);
+}
+
+// A wireless dongle sends calls and music through CarPlay only: with the iPhone's sound left on
+// the car's Bluetooth a call had no sound and the other person heard a growl.
+TEST_CASE(wirelessDongleTurnsCarSpeakersOn) {
+    namespace contract = plat::contract;
+    const std::string dir = makeTempDir("speakers_setting");
+    const std::string ticked = plat::joinPath(dir, contract::kSpeakersFlagName);
+    const std::string dongle = plat::joinPath(dir, contract::kDongleFlagName);
+    const std::string refused = plat::joinPath(dir, contract::kSpeakersRefusedName);
+    CHECK_EQ(static_cast<int>(plat::kSpeakersOff), static_cast<int>(plat::carSpeakersSetting(dir)));
+    REQUIRE(plat::writeFileAtomic(dongle, NULL, 0U));
+    CHECK_EQ(static_cast<int>(plat::kSpeakersForDongle),
+             static_cast<int>(plat::carSpeakersSetting(dir)));
+    // A car that does not give its speakers away is not asked at every start.
+    REQUIRE(plat::writeFileAtomic(refused, NULL, 0U));
+    CHECK_EQ(static_cast<int>(plat::kSpeakersOff), static_cast<int>(plat::carSpeakersSetting(dir)));
+    // The driver's own tick counts whatever happened before.
+    REQUIRE(plat::writeFileAtomic(ticked, NULL, 0U));
+    CHECK_EQ(static_cast<int>(plat::kSpeakersTicked),
+             static_cast<int>(plat::carSpeakersSetting(dir)));
+    plat::removeFile(dongle);
+    plat::removeFile(refused);
+    CHECK_EQ(static_cast<int>(plat::kSpeakersTicked),
+             static_cast<int>(plat::carSpeakersSetting(dir)));
+    plat::removeFile(ticked);
+    CHECK_EQ(static_cast<int>(plat::kSpeakersOff), static_cast<int>(plat::carSpeakersSetting(dir)));
     removeTempDir(dir);
 }
 

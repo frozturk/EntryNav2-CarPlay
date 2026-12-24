@@ -1159,6 +1159,8 @@ void CarPlayDaemon::stepAudioSource() {
                          audioRouteStateName(st));
         if (!config_.data_dir.empty()) {
             removeFile(joinPath(config_.data_dir, contract::kSpeakersFlagName));
+            // Without this a wireless dongle would turn them on again at the next start.
+            writeFileAtomic(joinPath(config_.data_dir, contract::kSpeakersRefusedName), NULL, 0U);
         }
         static const uint8_t kOne[2] = {'1', '\n'};
         writeFileAtomic(config_.settings_restart_file, kOne, sizeof(kOne));

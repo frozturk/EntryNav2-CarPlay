@@ -39,6 +39,8 @@ static const char* const kKeepLogs = "/var/local/data/CarPlay/keep_logs";
 // Menu "Wireless dongle" and "Car speakers": on while the file exists.
 static const char* const kDongleFlagName = "wireless_dongle";
 static const char* const kSpeakersFlagName = "car_speakers";
+// The car did not give us its speakers. Ticking either setting again deletes it.
+static const char* const kSpeakersRefusedName = "car_speakers.refused";
 static const char* const kKombiOffName = "kombi-off";
 static const char* const kKombiOff = "/var/local/data/CarPlay/kombi-off";
 static const char* const kHomeBarEnable = "/var/local/data/CarPlay/enable-home-bar";

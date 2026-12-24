@@ -35,6 +35,7 @@
 #include "carplay/platform/usb_update.hpp"
 #include "carplay/platform/wired_firewall.hpp"
 #include "carplay/platform/safe_mode.hpp"
+#include "carplay/platform/speakers_setting.hpp"
 #include "carplay/platform/sched_policy.hpp"
 #include "carplay/platform/sem_guard.hpp"
 #include "carplay/platform/service_contract.hpp"
@@ -796,8 +797,9 @@ int main(int argc, char** argv) {
         }
     }
     // iDrive menu "Car speakers": CarPlay's own sound, played by the car itself.
-    if (carplay::platform::pathExists(carplay::platform::joinPath(
-            cfg.data_dir, carplay::platform::contract::kSpeakersFlagName))) {
+    const carplay::platform::SpeakersSetting speakers =
+        carplay::platform::carSpeakersSetting(cfg.data_dir);
+    if (speakers != carplay::platform::kSpeakersOff) {
         cfg.audio_over_bluetooth = false;
         cfg.vmost_audio_route = true;
         cfg.own_audio_source = true;
@@ -813,7 +815,11 @@ int main(int argc, char** argv) {
         cfg.audio_config.route_open_retry_ms = 45000U;
         cfg.audio_config.media_prebuffer_ms = 500U;
         cfg.audio_config.max_queue_ms = 1000U;
-        CARPLAY_LOG_INFO("daemon", "car speakers are on: CarPlay audio on the car's speakers");
+        CARPLAY_LOG_INFO("daemon", "car speakers are on%s: CarPlay audio on the car's speakers",
+                         speakers == carplay::platform::kSpeakersForDongle
+                             ? " for the wireless dongle (it sends calls and music through "
+                               "CarPlay only)"
+                             : "");
     }
     if (cli.has_control_name) {
         cfg.control_name = cli.control_name;

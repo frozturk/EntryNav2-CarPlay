@@ -4447,6 +4447,9 @@ TEST_CASE(daemonDropsBluetoothUnlessTheCarRefusedItsSpeakers) {
             daemon.reactor().runOnce(10);
         }
         CHECK_EQ(refuse != 0, plat::pathExists(cfg.settings_restart_file));
+        // Remembered, so that a wireless dongle does not turn the speakers on again at each start.
+        CHECK_EQ(refuse != 0, plat::pathExists(plat::joinPath(
+                                  cfg.data_dir, plat::contract::kSpeakersRefusedName)));
 
         carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
         // The iPhone says it again later, when Bluetooth has come back: once per session is

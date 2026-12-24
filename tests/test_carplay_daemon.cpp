@@ -1177,6 +1177,62 @@ TEST_CASE(activeCallReclaimsWhen508DisplacesOwnPopupOrCdsRepeats) {
     }
 }
 
+namespace {
+
+/// iDrive's call screen 508 takes the focus at `t`; returns true when CarPlay asked for the
+/// controller again (our popup, then the hold event) and got it back.
+bool callScreenTakenBack(CallRig& r, long t) {
+    const size_t asked = r.holdsAsked();
+    r.callScreen(plat::kActiveCallsScreen);
+    r.poll(t);
+    r.hold.screenChanged(50004);  // our own popup
+    r.poll(t + 1L);
+    r.poll(t + 2L);
+    if (r.holdsAsked() == asked) {
+        return false;
+    }
+    r.hold.carPlayFocus(true);
+    r.poll(t + 2L);
+    return r.hold.pictureOnTop(r.io.service);
+}
+
+}  // namespace
+
+// Issue #24: the three tries are for a fight over the focus, not for the whole call. Once CarPlay
+// has had the controller for a while, a later return of screen 508 is a new event.
+TEST_CASE(longCallTakesEachLaterCallScreenBack) {
+    CallRig r;
+    r.hold.callChanged(true, 1000L);
+    long t = 1000L;
+    for (int round = 0; round < 6; ++round) {
+        CHECK(callScreenTakenBack(r, t));
+        for (long held = t + 3L; held < t + 13L; ++held) {  // CarPlay keeps the controller
+            r.poll(held);
+        }
+        t += 20L;
+    }
+    CHECK_EQ(6U, r.holdsAsked());
+
+    // A second call arriving while the first is still up (no call end in between) gets its tries.
+    r.hold.callChanged(true, t);
+    CHECK(callScreenTakenBack(r, t));
+}
+
+// The limit still holds when iDrive takes the focus right back each time.
+TEST_CASE(quickFightOverTheCallScreenStaysBounded) {
+    CallRig r;
+    r.hold.callChanged(true, 1000L);
+    long t = 1000L;
+    size_t back = 0U;
+    for (int round = 0; round < 8; ++round) {
+        back += callScreenTakenBack(r, t) ? 1U : 0U;
+        r.poll(t + 3L);  // focus held for a second or two only
+        t += 4L;
+    }
+    CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), back);
+    CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.popupsOpened());
+}
+
 TEST_CASE(answeredOnTheWheelDuringTheAttempt) {
     CallRig r;
     r.hold.callChanged(true, 102L);

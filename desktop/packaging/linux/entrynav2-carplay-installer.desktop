@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=EntryNav2 CarPlay Installer
+Comment=Installs EntryNav2-CarPlay on the head unit
+Comment[tr]=EntryNav2-CarPlay'i araç ekranına kurar
+Exec=entrynav2-carplay-installer
+Icon=entrynav2-carplay-installer
+Categories=Utility;
+Terminal=false

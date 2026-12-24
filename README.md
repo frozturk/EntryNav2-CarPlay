@@ -91,6 +91,10 @@ The development history is in [PROGRESS.md](PROGRESS.md).
 
 Park the car and leave the ignition on until the head unit has restarted.
 
+### Desktop app (in development)
+
+An app for Windows, macOS and Linux that installs CarPlay over the ENET cable without a terminal is in the works. It has not been tested in a car yet, so please use the steps below for now. See [docs/DESKTOP_INSTALLER.md](docs/DESKTOP_INSTALLER.md).
+
 ### First install
 
 On your computer, in the folder with the downloaded file (replace `VERSION` with the one in its name):

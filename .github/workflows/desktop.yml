@@ -1,0 +1,198 @@
+# Desktop installer (desktop/): tests, packages for the three systems and, for a tag, a draft release.
+#
+# App releases are tagged installer-vX.Y.Z. They must NEVER become the repository's "latest" release:
+# the README and the iPhone app use releases/latest to find the CarPlay package for the head unit.
+# See "For maintainers" in docs/DESKTOP_INSTALLER.md.
+
+name: Desktop Installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["installer-v*"]
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+
+      - name: Install GTK and WebKitGTK headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: go vet, go test -race
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        run: |
+          go vet -tags webkit2_41 ./...
+          go test -race -tags webkit2_41 ./...
+
+      # On Windows internal/selfupdate really replaces a running .exe.
+      - name: go test
+        if: runner.os != 'Linux'
+        working-directory: desktop
+        env:
+          # The Wails CLI adds this framework itself, a plain "go test" does not.
+          CGO_LDFLAGS: ${{ runner.os == 'macOS' && '-framework UniformTypeIdentifiers' || '' }}
+        run: go test ./...
+
+      - name: Frontend tests
+        if: runner.os == 'Linux'
+        run: node --test "desktop/frontend/tests/*.test.js"
+
+  build:
+    name: Build (${{ matrix.system }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: macos
+            os: macos-15
+          - system: windows
+            os: windows-latest
+          - system: linux
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The Linux build brings its own Go, inside the container.
+      - uses: actions/setup-go@v7
+        if: matrix.system != 'linux'
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+          # A release is built without files from an earlier run.
+          cache: ${{ github.ref_type != 'tag' }}
+
+      - name: Install the Wails CLI (same version as in go.mod)
+        if: matrix.system != 'linux'
+        working-directory: desktop
+        run: |
+          version=$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)
+          go install "github.com/wailsapp/wails/v2/cmd/wails@$version"
+
+      - name: Build
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#installer-v}
+          else
+            version=0.0.0-ci.$GITHUB_RUN_NUMBER
+          fi
+          "desktop/packaging/build_$SYSTEM.sh" "$version"
+
+      - name: Start the AppImage
+        if: matrix.system == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 xvfb x11-utils
+          desktop/packaging/linux/smoke.sh desktop/packaging/bin/*.AppImage
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-installer-${{ matrix.system }}
+          path: desktop/packaging/bin/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Draft release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: desktop/go.mod
+          cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: desktop-installer-*
+          merge-multiple: true
+          path: dist
+
+      - name: Sign the update manifest
+        working-directory: desktop
+        env:
+          INSTALLER_SIGN_KEY: ${{ secrets.INSTALLER_SIGN_KEY }}
+        run: |
+          if [ -z "$INSTALLER_SIGN_KEY" ]; then
+            echo "::error::The secret INSTALLER_SIGN_KEY is missing, see docs/DESKTOP_INSTALLER.md"
+            exit 1
+          fi
+          if ! grep -qE '^[A-Za-z0-9+/]{43}=$' internal/selfupdate/pubkey.txt; then
+            echo "::error::internal/selfupdate/pubkey.txt has no public key, the app could never update itself"
+            exit 1
+          fi
+          version=${GITHUB_REF_NAME#installer-v}
+          base=../dist/EntryNav2-CarPlay-Installer-$version
+          go run ./cmd/signupdate sign -version "$version" -key-env INSTALLER_SIGN_KEY \
+            -out ../dist/installer-update.json \
+            "darwin-universal=$base-macos-universal.zip" \
+            "windows-amd64=$base-windows-amd64.exe" \
+            "linux-amd64=$base-linux-amd64.AppImage"
+          test -s ../dist/installer-update.json.sig
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=${GITHUB_REF_NAME#installer-v}
+          (cd dist && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS" && mv "$RUNNER_TEMP/SHA256SUMS" .)
+          # --latest=false: see the comment at the top of this file.
+          flags=(--draft --latest=false --verify-tag)
+          case "$version" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
+            --title "Desktop installer $version" \
+            --notes "Installer app for Windows, macOS and Linux. How to use it: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/DESKTOP_INSTALLER.md" \
+            dist/*

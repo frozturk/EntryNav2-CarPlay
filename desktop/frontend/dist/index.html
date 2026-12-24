@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Wails puts /wails/ipc.js and /wails/runtime.js at the top of <head>; both are same-origin scripts, so 'self' covers them. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>EntryNav2 CarPlay Installer</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<a id="skip" href="#main"></a>
+<div id="shell">
+  <aside id="rail">
+    <div id="rail-top"></div>
+    <nav id="rail-nav"></nav>
+    <div id="rail-end"></div>
+  </aside>
+  <main id="main" tabindex="-1">
+    <div id="strips"></div>
+    <div id="view"></div>
+  </main>
+</div>
+<div id="dialogs"></div>
+<div id="status" class="sr" role="status" aria-live="polite"></div>
+<noscript>JavaScript is off.</noscript>
+</body>
+</html>

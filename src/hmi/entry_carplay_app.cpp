@@ -231,6 +231,8 @@ AppRunnable g_status_runnable;
 AppRunnable g_sub_runnable;
 AppRunnable g_spin_runnable;
 AppRunnable g_menu_return_runnable;
+AppRunnable g_media_retry_runnable;
+bool g_media_retry_posted = false;
 bool g_menu_return_posted = false;
 AppRunnable g_home_bar_runnable;
 
@@ -415,6 +417,7 @@ void resetSessionRuntimeState() {
     g_ignition_lines = 0U;
     g_last_gear = kGearUnknown;
     g_last_pdc = kPdcUnknown;
+    g_media_retry_posted = false;
     g_last_screen = -1000;
     g_from_media = false;
     g_last_day_night = -1000;
@@ -1187,6 +1190,13 @@ public:
     }
     virtual bool appKeyAge(long* seconds) {
         return fileAgeSec(g_app_key_file, seconds);
+    }
+    virtual bool appKeyIsMedia() {
+        static const char kExpected[] = "appkey MEDIA\n";
+        std::vector<uint8_t> bytes;
+        return g_app_key_file != NULL &&
+               readFileBounded(g_app_key_file, 63U, bytes) == kFileReadOk &&
+               std::string(bytes.begin(), bytes.end()) == kExpected;
     }
     virtual void removeAppKey() {
         removeFile(g_app_key_file);
@@ -2397,6 +2407,27 @@ long carSourceMs() {
     return strtol(reinterpret_cast<const char*>(&text[0]), NULL, 10);
 }
 
+void postMediaRetry() {
+    if (g_hold.mediaRetryPending() && !g_media_retry_posted && g_run_app != NULL &&
+        g_fw.post_runnable != NULL) {
+        g_media_retry_posted = true;
+        g_fw.post_runnable(g_run_app, &g_media_retry_runnable, HoldMachine::kMediaRetryMs);
+    }
+}
+
+void mediaRetryRun(void*) {
+    g_media_retry_posted = false;
+    try {
+        if (g_run_app == NULL || !g_hold.mediaRetryPending()) {
+            return;
+        }
+        g_hold.retryMediaFocus(readCurrentServiceState(), monotonicMillis());
+        postMediaRetry();
+    } catch (...) {
+        appLog("mediaRetryRun: caught unexpected exception");
+    }
+}
+
 void postMenuReturn() {
     if (g_run_app != NULL && g_fw.post_runnable != NULL) {
         g_menu_return_posted = true;
@@ -3305,7 +3336,8 @@ void statusRun(void*) {
             g_shown_row = row;
         }
 
-        g_hold.poll(d, monoSeconds());
+        g_hold.poll(d, monoSeconds(), monotonicMillis());
+        postMediaRetry();
         const bool on_top = g_hold.pictureOnTop(d);
         g_voice_carplay_on_top = on_top;
         {
@@ -3371,6 +3403,7 @@ bool appOnInit(void* self) {
         syncSettingsModels(self);
         makeRunnable(g_spin_runnable, &spinRun);
         makeRunnable(g_menu_return_runnable, &menuReturnRun);
+        makeRunnable(g_media_retry_runnable, &mediaRetryRun);
         makeRunnable(g_sub_runnable, &subscribeRun);
 #ifndef _WIN32
         makeRunnable(g_home_bar_runnable, &homeBarClickRun);

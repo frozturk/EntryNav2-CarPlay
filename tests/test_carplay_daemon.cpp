@@ -568,9 +568,12 @@ struct MockHoldIo : public plat::HoldIo {
     long app_key_age;
     bool has_tel_key;
     long tel_key_age;
+    bool media_key;
 
     MockHoldIo()
-        : service(), has_app_key(false), app_key_age(0), has_tel_key(false), tel_key_age(0) {}
+        : service(), has_app_key(false), app_key_age(0), has_tel_key(false), tel_key_age(0),
+          media_key(false) {}
+    virtual bool appKeyIsMedia() { return has_app_key && media_key; }
 
     virtual void triggerEvent(unsigned event) { events.push_back(event); }
     virtual void ownPopup(bool open) { popups.push_back(open); }
@@ -779,6 +782,83 @@ struct CallRig {
         return n;
     }
 };
+
+TEST_CASE(mediaPopupIsAskedTwiceThenShown) {
+    CallRig r;
+    r.io.has_app_key = r.io.media_key = true;
+    r.callScreen(plat::kMediaPopupScreen);
+    r.poll(102);
+    CHECK(r.hold.mediaRetryPending());
+    CHECK_EQ(1U, r.holdsAsked());
+    CHECK_EQ(0U, r.count("popup 1"));
+    CHECK(!r.io.has_app_key);
+    r.io.has_app_key = true;  // pressed again: the window does not start again
+    r.hold.retryMediaFocus(r.io.service, 102500);
+    CHECK_EQ(2U, r.holdsAsked());
+    CHECK_EQ(0U, r.count("popup 1"));
+    r.hold.retryMediaFocus(r.io.service, 102000 + plat::HoldMachine::kMediaWindowMs);
+    CHECK(!r.hold.mediaRetryPending());
+    r.poll(103);
+    CHECK_EQ(2U, r.holdsAsked());
+    CHECK_EQ(1U, r.count("popup 1"));
+
+    // Without the timer the 1 Hz poll ends it.
+    CallRig slow;
+    slow.io.has_app_key = slow.io.media_key = true;
+    slow.callScreen(plat::kMediaPopupScreen);
+    slow.poll(102);
+    slow.poll(103);
+    CHECK_EQ(1U, slow.holdsAsked());
+    CHECK_EQ(1U, slow.count("popup 1"));
+
+    CallRig ok;
+    ok.io.has_app_key = ok.io.media_key = true;
+    ok.callScreen(plat::kMediaPopupScreen);
+    ok.poll(102);
+    ok.hold.carPlayFocus(true);
+    ok.poll(103);
+    CHECK_EQ(1U, ok.holdsAsked());
+    CHECK_EQ(0U, ok.count("popup 1"));
+}
+
+TEST_CASE(mediaPopupRetryStopsForFocusCallsAndParking) {
+    for (int i = 0; i < 8; ++i) {
+        CallRig r;
+        r.io.has_app_key = r.io.media_key = true;
+        r.callScreen(plat::kMediaPopupScreen);
+        r.poll(102);
+        REQUIRE(r.hold.mediaRetryPending());
+        if (i == 0) r.hold.carPlayFocus(true);
+        if (i == 1) r.hold.screenChanged(1234);
+        if (i == 2) r.hold.callChanged(true, 102);
+        if (i == 3) r.hold.gearChanged(plat::kReverseGear, 102);
+        if (i == 4) r.hold.pdcChanged(plat::kParkAssistOn);
+        if (i == 5) r.io.service = plat::ServiceState("connected", 3003, 0);
+        if (i == 6) r.hold.carPlayVisible(false, 102);
+        if (i == 7) r.hold.screenChanged(plat::kIncomingCallScreen);
+        const size_t before = r.holdsAsked();
+        r.hold.retryMediaFocus(r.io.service, 102500);
+        CHECK(!r.hold.mediaRetryPending());
+        CHECK_EQ(before, r.holdsAsked());
+    }
+}
+
+TEST_CASE(otherPopupsAreShownAtOnce) {
+    for (int i = 0; i < 7; ++i) {
+        CallRig r;
+        r.io.has_app_key = i != 0;
+        r.io.media_key = i != 1;
+        if (i == 2) r.io.app_key_age = 5;
+        if (i == 4) r.hold.callChanged(true, 102);
+        if (i == 5) r.hold.gearChanged(plat::kReverseGear, 102);
+        if (i == 6) r.hold.pdcChanged(plat::kParkAssistOn);
+        r.callScreen(i == 3 ? 1234 : plat::kMediaPopupScreen);
+        r.poll(102);
+        CHECK(!r.hold.mediaRetryPending());
+        CHECK_EQ(0U, r.holdsAsked());
+        if (i < 5) CHECK_EQ(1U, r.count("popup 1"));
+    }
+}
 
 namespace {
 

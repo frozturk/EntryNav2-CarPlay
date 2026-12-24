@@ -42,6 +42,9 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 |---|---|
 | **MEDIA**, two quick presses | Goes back to CarPlay while it is connected in the background |
 | **MENU** or **OPTION** | Leaves CarPlay and shows iDrive. CarPlay stays connected |
+| **MAP** or **NAV**, in CarPlay | Opens Apple Maps |
+| **MEDIA**, in CarPlay | Opens Now Playing |
+| **COM**, in CarPlay | Opens the iPhone's Phone app. During a call through the car's own Bluetooth it opens iDrive's phone page |
 | Previous and next on the radio panel | Changes the song, with *Car speakers* on |
 | Steering wheel voice button, short press | Siri |
 | Steering wheel voice button, long press | The car's own voice control |

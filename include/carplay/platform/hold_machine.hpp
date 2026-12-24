@@ -270,6 +270,8 @@ static const int kOurScreensFrom = 50000;
 static const int kRadioStationScreen = 523;
 // hmi.graphicalContext visibleContext of iDrive's Media/Radio menu (auto-raised when audio leaves FM).
 static const int kMediaMenuScreen = 20;
+// iDrive's audio source popup after a MEDIA press. It takes the controller, CarPlay stays visible under it.
+static const int kMediaPopupScreen = 2026;
 // iDrive's incoming call popup (answer / decline), drawn over our blank state (issue #12).
 static const int kIncomingCallScreen = 510;
 // iDrive's "Active calls" page. While it has the focus a controller press ends the call (issue #24).
@@ -286,6 +288,7 @@ public:
     virtual void log(const char* line) = 0;
     virtual ServiceState readService() = 0;
     virtual bool appKeyAge(long* seconds) = 0;
+    virtual bool appKeyIsMedia() { return false; }
     virtual void removeAppKey() = 0;
     virtual bool hardKeyAge(long* seconds) {
         (void)seconds;
@@ -360,7 +363,15 @@ public:
 
     // 1 Hz status poll
     void tellService(const ServiceState& service);
-    void poll(const ServiceState& service, long now);
+    void poll(const ServiceState& service, long now, int64_t now_ms = -1);
+
+    /// iDrive's MEDIA popup is asked to give the controller back: once by poll(), then by this, called
+    /// every kMediaRetryMs while mediaRetryPending(). The CarPlay picture hides the popup meanwhile and
+    /// a press would reach it unseen, so after kMediaWindowMs the popup is shown instead.
+    static const unsigned kMediaRetryMs = 500U;
+    static const unsigned kMediaWindowMs = 1000U;
+    bool mediaRetryPending() const { return media_deadline_ms_ != 0; }
+    void retryMediaFocus(const ServiceState& service, int64_t now_ms);
 
     bool holding() const { return holding_; }
     bool blankShown() const { return cp_visible_ && !menu_focused_; }
@@ -406,7 +417,10 @@ private:
     void bringIdrive(const ServiceState& service, long now);
     void say(const char* fmt, ...);
 
+    bool mediaPopupCovers(const ServiceState& service) const;
+
     HoldIo& io_;
+    int64_t media_deadline_ms_;  // 0 = no MEDIA popup is being asked to go
     PopupPeek popup_;
     long popup_since_;
     bool popup_lapsed_;

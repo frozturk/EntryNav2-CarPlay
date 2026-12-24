@@ -5,15 +5,18 @@
 
 namespace carplay { namespace platform {
 
-// audio-rates.conf: one LPCM rate per stream in Hz. 0 is auto, the phone chooses.
+// audio-rates.conf: one LPCM rate per stream in Hz (0 is auto, the phone chooses), and how much music
+// is collected before it plays.
 struct AudioRates {
     enum Stream { Music, Navigation, Call, Siri, Count };
+    static const unsigned kMinBufferMs = 100, kMaxBufferMs = 900;  // the queue holds 1000 ms
     unsigned hz[Count];
-    AudioRates() {
+    unsigned music_buffer_ms;
+    AudioRates() : music_buffer_ms(500U) {
         for (unsigned i = 0; i < Count; ++i) hz[i] = 0;
     }
 
-    /// False if the file cannot be read or has a mistake; every stream is on auto then.
+    /// False if the file cannot be read or has a mistake; everything has its default then.
     bool load(const std::string& dir) {
         *this = AudioRates();
         std::vector<uint8_t> bytes;
@@ -35,6 +38,15 @@ struct AudioRates {
             const size_t eq = line.find('=');
             if (eq == std::string::npos) return false;
             const std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
+            if (key == "music_buffer_ms") {
+                if (value.empty() || value.size() > 3U ||
+                    value.find_first_not_of("0123456789") != std::string::npos) return false;
+                unsigned ms = 0;
+                for (size_t i = 0; i < value.size(); ++i) ms = ms * 10U + static_cast<unsigned>(value[i] - '0');
+                if (ms < kMinBufferMs || ms > kMaxBufferMs) return false;
+                parsed.music_buffer_ms = ms;
+                continue;
+            }
             unsigned k = 0, v = 0;
             while (k < Count && key != keys[k]) ++k;
             while (v < 6 && value != values[v]) ++v;

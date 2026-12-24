@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "carplay/platform/audio_rates.hpp"
 #include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/audio_source_helper.hpp"
 #include "carplay/platform/carplay_daemon.hpp"
@@ -645,7 +646,9 @@ int main(int argc, char** argv) {
         // Any other output is silent here: wait for the route instead of falling back.
         cfg.audio_config.media_fallback_devices.clear();
         cfg.audio_config.route_open_retry_ms = 45000U;
-        cfg.audio_config.media_prebuffer_ms = 500U;
+        carplay::platform::AudioRates sound;
+        sound.load(cfg.data_dir);  // a mistake is logged by CarPlayDaemon; the defaults apply
+        cfg.audio_config.media_prebuffer_ms = sound.music_buffer_ms;
         cfg.audio_config.max_queue_ms = 1000U;
         CARPLAY_LOG_INFO("daemon", "car speakers are on: CarPlay audio on the car's speakers");
     }

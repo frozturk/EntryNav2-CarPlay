@@ -114,6 +114,16 @@ TEST_CASE(audioRatesFileIsOptionalAndMistakesAreIgnored) {
                                   reinterpret_cast<const uint8_t*>(bad.data()), bad.size()));
     CHECK(!r.load(dir));
     for (unsigned i = 0; i < Rates::Count; ++i) CHECK_EQ(0U, r.hz[i]);
+    CHECK_EQ(500U, r.music_buffer_ms);
+    REQUIRE(r.parse("music=44100\nmusic_buffer_ms = 200 # quicker\n"));
+    CHECK_EQ(200U, r.music_buffer_ms);
+    CHECK_EQ(44100U, r.hz[Rates::Music]);
+    const char* const wrong[] = {"", "auto", "99", "901", "1000", "-200", "0.2", "200ms"};
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); ++i) {
+        CHECK(!r.parse(std::string("music_buffer_ms=") + wrong[i]));
+    }
+    REQUIRE(r.parse("music=auto"));  // not listed
+    CHECK_EQ(500U, r.music_buffer_ms);
     CHECK(!r.parse("radio=44100"));
     CHECK(!r.parse("music"));
     removeTempDir(dir);

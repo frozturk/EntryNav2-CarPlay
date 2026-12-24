@@ -319,14 +319,14 @@ bool CarPlayDaemon::start() {
     }
     AudioRates rates;
     if (!rates.load(config_.data_dir))
-        CARPLAY_LOG_WARN("audio", "Invalid audio-rates.conf, every sound stays on auto");
+        CARPLAY_LOG_WARN("audio", "Invalid audio-rates.conf, every sound stays on auto and the buffer on its default");
     airplay_config_.music_hz = rates.hz[AudioRates::Music];
     airplay_config_.nav_hz = rates.hz[AudioRates::Navigation];
     airplay_config_.call_hz = rates.hz[AudioRates::Call];
     airplay_config_.siri_hz = rates.hz[AudioRates::Siri];
-    CARPLAY_LOG_INFO("audio", "audio-rates.conf Hz (0=auto) music=%u nav=%u call=%u Siri=%u",
+    CARPLAY_LOG_INFO("audio", "audio-rates.conf Hz (0=auto) music=%u nav=%u call=%u Siri=%u, music buffer %u ms",
                      airplay_config_.music_hz, airplay_config_.nav_hz, airplay_config_.call_hz,
-                     airplay_config_.siri_hz);
+                     airplay_config_.siri_hz, rates.music_buffer_ms);
     // Visit 10: route CarPlay audio like Android Auto on this unit. With audio_over_bluetooth the
     // receiver offers no CarPlay audio (DiPlay disableAudioOutput: audio feature bits cleared, no
     // audioFormats/audioLatencies), so the iPhone keeps media and calls on its Bluetooth link and

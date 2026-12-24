@@ -101,6 +101,11 @@ and start CarPlay. `music`, `navigation`, `call` and `siri` can each be `auto`, 
 `32000` or `44100` Hz. Sounds you leave out stay on `auto`, and a file with a mistake is ignored. If a sound
 goes silent or CarPlay does not reconnect, put it back on `auto` or delete the file.
 
+**Sound delay:** `music_buffer_ms` in the same file sets how much music is collected before it plays, from
+`100` to `900` milliseconds. The default is `500`. Less reacts faster when you skip a song. If you hear gaps,
+raise it again. The iPhone and a wireless dongle add their own delay. Remove this line before you go back to
+an older version: it would ignore the whole file.
+
 Try these while parked first.
 
 ## Screenshots

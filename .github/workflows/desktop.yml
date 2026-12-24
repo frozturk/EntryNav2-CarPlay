@@ -12,11 +12,15 @@ on:
     tags: ["installer-v*"]
     paths:
       - "desktop/**"
+      # The app carries a copy of uninstall.sh and runs the release's install.sh: a test compares them.
+      - "scripts/deploy/**"
       - ".github/workflows/desktop.yml"
   pull_request:
     branches: [main]
     paths:
       - "desktop/**"
+      # The app carries a copy of uninstall.sh and runs the release's install.sh: a test compares them.
+      - "scripts/deploy/**"
       - ".github/workflows/desktop.yml"
   workflow_dispatch:
 

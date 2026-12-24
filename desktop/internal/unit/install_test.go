@@ -249,6 +249,14 @@ func TestFailedInstallRollsBack(t *testing.T) {
 		"update, last file": {true, func(t *testing.T, u *fakeunit.Unit) {
 			put(t, u, "fake/cp.fail", "deploy/99-ipod_entrycarplay")
 		}, "previous version is installed again", "restore:done"},
+		"update, / stays writable": {true, func(t *testing.T, u *fakeunit.Unit) {
+			put(t, u, "fake/cp.fail", "install-root/"+pluginPath+"EntryCarPlay.xml")
+			put(t, u, "fake/mount.ro.fail", "")
+		}, "previous version is installed again. The system partition could not be made read-only again: restart the head unit before you drive", "restore:done"},
+		"first installation, / stays writable": {false, func(t *testing.T, u *fakeunit.Unit) {
+			put(t, u, "fake/cp.fail", "install-root/"+pluginPath+"EntryCarPlay.xml")
+			put(t, u, "fake/mount.ro.fail", "")
+		}, "CarPlay is not installed. The system partition could not be made read-only again: restart the head unit before you drive", "restore:done"},
 		"first installation": {false, func(t *testing.T, u *fakeunit.Unit) {
 			put(t, u, "fake/cp.fail", "install-root/"+pluginPath+"EntryCarPlay.xml")
 		}, "CarPlay is not installed", "restore:done"},

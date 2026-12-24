@@ -122,4 +122,8 @@ test('the sentences about a failed job match the backend', () => {
     assert.ok(key in I18N.en, key);
   }
   assert.ok(job.includes('The job did not start') && read('state.js').includes('The job did not start'));
+  // A way back that left / writable asks for a restart instead of forbidding one.
+  const mark = /STILL_WRITABLE = '([^']+)'/.exec(read('ui.js'))[1];
+  assert.ok(job.includes(mark), mark);
+  assert.ok('job.writable' in I18N.en && 'job.writable' in I18N.tr);
 });

@@ -177,6 +177,7 @@ var en = {
   'job.rolledBack': 'The previous version is installed again.',
   'job.notInstalled': 'The incomplete installation was removed. CarPlay is not installed now.',
   'job.partial': 'The previous state could not be restored completely. Do not restart the head unit. Try again.',
+  'job.writable': 'The system partition of the head unit could not be made read-only again. Save the logs, then restart the head unit before you drive.',
   'job.unknown': 'The state of the head unit is not known. Connect again and check the installed version.',
 
   'lost.title': 'The connection was lost',
@@ -460,6 +461,7 @@ var tr = {
   'job.rolledBack': 'Önceki sürüm yeniden kuruldu.',
   'job.notInstalled': 'Yarım kalan kurulum kaldırıldı. CarPlay şu an kurulu değil.',
   'job.partial': 'Önceki durum tam olarak geri yüklenemedi. Üniteyi yeniden başlatmayın. Tekrar deneyin.',
+  'job.writable': 'Ünitenin sistem bölümü yeniden salt okunur yapılamadı. Kayıtları kaydedin, sonra yola çıkmadan önce üniteyi yeniden başlatın.',
   'job.unknown': 'Ünitenin durumu bilinmiyor. Yeniden bağlanıp kurulu sürüme bakın.',
 
   'lost.title': 'Bağlantı koptu',

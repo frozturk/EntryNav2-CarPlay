@@ -110,6 +110,7 @@ func Dirs() []string {
 //	cp.fail                cp fails when its arguments contain this text
 //	cp.slow                cp waits two seconds when its arguments contain this text
 //	mount.fail             mount fails
+//	mount.ro.fail          mount -o remount,ro fails, as it does while iDrive still maps a removed plugin
 //	calls                  written: calls of mount, systemctl and udevadm
 func Files() map[string]File {
 	const head = "#!/bin/sh\nF=${CARPLAY_ROOT:-}/fake\n"
@@ -138,6 +139,7 @@ esac; fi
 exec /bin/cp "$@"
 `, 0o755},
 		"fake/bin/mount": {head + `echo "mount $*" >> "$F/calls"
+if [ -f "$F/mount.ro.fail" ]; then case "$*" in *remount,ro*) exit 1 ;; esac; fi
 [ ! -f "$F/mount.fail" ]
 `, 0o755},
 		"fake/bin/systemctl": {head + `echo "systemctl $*" >> "$F/calls"

@@ -25,11 +25,16 @@ func (k jobKind) vars() []shVar {
 
 // What the job wrote about the unit when it failed.
 var jobStates = map[string]string{
-	"unchanged":     "Nothing was changed on the head unit.",
-	"rolled_back":   "The previous version is installed again.",
-	"not_installed": "The incomplete installation was removed. CarPlay is not installed.",
-	"partial":       "The previous state could NOT be restored completely. Do not restart the head unit; try again.",
+	"unchanged":              "Nothing was changed on the head unit.",
+	"rolled_back":            "The previous version is installed again.",
+	"not_installed":          "The incomplete installation was removed. CarPlay is not installed.",
+	"rolled_back_writable":   "The previous version is installed again. " + stillWritable,
+	"not_installed_writable": "The incomplete installation was removed. CarPlay is not installed. " + stillWritable,
+	"partial":                "The previous state could NOT be restored completely. Do not restart the head unit; try again.",
 }
+
+// The way back worked, but / could not be made read-only again (iDrive still maps a removed plugin).
+const stillWritable = "The system partition could not be made read-only again: restart the head unit before you drive."
 
 const unknownState = "The job ended without a result. The state of the head unit is not known; connect again and check."
 
@@ -75,7 +80,7 @@ func (c *Client) runJob(ctx context.Context, kind jobKind, r reports) error {
 			f.success()
 			return nil
 		case p.code != "":
-			f.undone = p.state == "unchanged" || p.state == "rolled_back" || p.state == "not_installed"
+			f.undone = p.state == "unchanged" || strings.HasPrefix(p.state, "rolled_back") || strings.HasPrefix(p.state, "not_installed")
 			return f.fail(jobFailed(p.state, f.text))
 		case p.run != "running":
 			return f.fail(jobFailed("", f.text))

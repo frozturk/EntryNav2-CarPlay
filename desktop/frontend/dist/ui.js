@@ -118,9 +118,15 @@ function jobState(detail) {
   var hit = JOB_STATES.filter(function (j) { return detail.indexOf(j[0]) >= 0; })[0];
   return hit ? t(hit[1]) : '';
 }
+// The way back worked but the unit's system partition stayed writable: it has to be restarted.
+var STILL_WRITABLE = 'could not be made read-only again';
+export function stillWritable(e) {
+  return !!e && String(e.detail || '').indexOf(STILL_WRITABLE) >= 0;
+}
 export function errorBody(e, id) {
   var state = jobState(e.detail);
-  return [state && h('p', { 'class': 'strong' }, state), para(t('err.' + e.code + '.text')),
+  return [state && h('p', { 'class': 'strong' }, state),
+    para(t(stillWritable(e) ? 'job.writable' : 'err.' + e.code + '.text')),
     e.detail && details(id, t('common.details'), pre(e.detail), true)];
 }
 

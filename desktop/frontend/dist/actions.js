@@ -3,7 +3,7 @@ import { REPO, parseError, installAction } from './lib.js';
 import {
   S, busy, changesCar, defaultTag, errorTitle, findRelease, has, linkText, lostResult, running, save, t, verdict, versionText
 } from './state.js';
-import { $, button, check, details, errorBody, h, link, markdown, message, openDialog, para, say } from './ui.js';
+import { $, button, check, details, errorBody, h, link, markdown, message, openDialog, para, say, stillWritable } from './ui.js';
 import { drawOpActions, drawOpSteps, render } from './views.js';
 
 function app() { return window.go.main.App; }
@@ -174,6 +174,7 @@ function runOp(kind, tag, call, onDone) {
   }, function (e) {
     op.running = false;
     op.error = parseError(e);
+    if (stillWritable(op.error)) S.needsRestart = true; // offers the restart once this screen is closed
     op.steps.forEach(function (s) { if (s.state === 'running') s.state = 'failed'; });
     failed(op);
   }).then(function () {

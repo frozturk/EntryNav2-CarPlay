@@ -170,6 +170,17 @@ go_back() {
     fi
 }
 
+# After a way back: is / still writable? iDrive can keep a removed plugin mapped, and then the
+# remount fails until the restart. The app has to tell the user to restart before driving.
+MARK=""
+check_writable() {
+    if mount -o remount,ro / 2>/dev/null; then
+        return 0
+    fi
+    echo "WARNING: / is still writable; a restart is needed before driving"
+    MARK=_writable
+}
+
 # Something went wrong after the copies were made: bring the unit back to where it was.
 undo() {
     echo "ERROR: $1"
@@ -186,12 +197,13 @@ undo() {
     is_as_before || go_back
     if restore_settings && is_as_before; then
         drop_copies
+        check_writable
         if [ "$HAD_INSTALL" = 1 ]; then
             echo "the previous version is back"
-            finish 1 rolled_back
+            finish 1 "rolled_back$MARK"
         fi
         echo "the incomplete installation was removed"
-        finish 1 not_installed
+        finish 1 "not_installed$MARK"
     fi
     echo "ERROR: the previous state could not be restored completely; copies are in $JOB"
     finish 1 partial

@@ -152,6 +152,8 @@ is_as_before() {
     return 0
 }
 
+MARK=""
+WENT_BACK=0
 go_back() {
     mount -o remount,rw / || echo "WARNING: could not make / writable"
     while read -r kind p; do
@@ -164,7 +166,11 @@ go_back() {
         fi
     done < "$ROLL_LIST"
     sync
-    mount -o remount,ro / || echo "WARNING: / stays writable until the restart"
+    WENT_BACK=1
+    if ! mount -o remount,ro /; then
+        echo "WARNING: / stays writable until the restart"
+        MARK=_writable
+    fi
     if command -v udevadm >/dev/null 2>&1; then
         udevadm control --reload-rules 2>/dev/null || :
     fi
@@ -172,12 +178,12 @@ go_back() {
 
 # After a way back: is / still writable? iDrive can keep a removed plugin mapped, and then the
 # remount fails until the restart. The app has to tell the user to restart before driving.
-MARK=""
+# go_back has asked already; without it (uninstall.sh removed a first installation) ask here.
 check_writable() {
-    if mount -o remount,ro / 2>/dev/null; then
+    if [ "$WENT_BACK" = 1 ] || mount -o remount,ro / 2>/dev/null; then
         return 0
     fi
-    echo "WARNING: / is still writable; a restart is needed before driving"
+    echo "WARNING: / stays writable until the restart"
     MARK=_writable
 }
 

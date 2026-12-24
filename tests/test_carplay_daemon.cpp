@@ -1112,6 +1112,79 @@ TEST_CASE(evoSplashIntegrityAndRender) {
     CHECK(!plat::EvoSplash::staysUp(true, true, 0U, 0U));
 }
 
+TEST_CASE(evoSplashRedrawsOnlyTheTitleAtAFixedPace) {
+    // A breathing frame drawn over an older one is the same picture as a whole new frame.
+    const uint32_t sizes[3][2] = {{800U, 480U}, {1280U, 480U}, {320U, 240U}};
+    for (size_t s = 0U; s < 3U; ++s) {
+        const uint32_t w = sizes[s][0];
+        const uint32_t h = sizes[s][1];
+        std::vector<uint32_t> cached(w * h, 0x12345678U);
+        std::vector<uint32_t> whole(w * h, 0U);
+        plat::EvoSplash::renderFrame(&cached[0], w, h, 256U, 256U);
+        const uint32_t levels[4] = {106U, 200U, 0U, 256U};
+        for (size_t i = 0U; i < 4U; ++i) {
+            plat::EvoSplash::repaintTitle(&cached[0], w, h, levels[i]);
+            plat::EvoSplash::renderFrame(&whole[0], w, h, levels[i], 256U);
+            CHECK(cached == whole);
+        }
+        const plat::EvoSplash::Area area = plat::EvoSplash::titleArea(w, h);
+        CHECK(area.w > 0U && area.h > 0U);
+        CHECK(area.x + area.w <= w && area.y + area.h <= h);
+        CHECK(s == 2U || area.w * area.h < w * h / 8U);
+    }
+
+    // The next frame keeps the clock's pace; frames missed while busy are left out.
+    CHECK_EQ(1040ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1000U)));
+    CHECK_EQ(1040ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1015U)));
+    CHECK_EQ(1540ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(1000U, 1500U)));
+    CHECK_EQ(1540ULL, static_cast<unsigned long long>(plat::EvoSplash::nextFrameDue(0U, 1500U)));
+
+    // Never a buffer the compositor still reads.
+    CHECK_EQ(0, plat::EvoSplash::freeBuffer(false, false, 0));
+    CHECK_EQ(1, plat::EvoSplash::freeBuffer(false, false, 1));
+    CHECK_EQ(1, plat::EvoSplash::freeBuffer(true, false, 0));
+    CHECK_EQ(0, plat::EvoSplash::freeBuffer(false, true, 1));
+    CHECK_EQ(-1, plat::EvoSplash::freeBuffer(true, true, 0));
+    CHECK_EQ(-1, plat::EvoSplash::freeBuffer(true, true, 1));
+}
+
+TEST_CASE(evoSplashNeverShowsAnOldBufferAroundTheTitle) {
+    // The car's compositor keeps its own copy of each buffer and reads only the damaged part again.
+    // The first commit is transparent, so a title-only damage of that buffer let CarPlay through
+    // around a black box on every second frame.
+    const uint32_t w = 800U;
+    const uint32_t h = 480U;
+    const uint32_t alphas[13] = {0U, 256U, 256U, 256U, 256U, 208U, 104U,
+                                 0U, 256U, 256U, 256U, 52U,  256U};
+    std::vector<uint32_t> drawn[2];
+    std::vector<uint32_t> read[2];
+    bool buffer_full[2] = {false, false};
+    for (int i = 0; i < 2; ++i) {
+        drawn[i].assign(w * h, 0U);
+        read[i].assign(w * h, 0U);
+    }
+    bool shown_full = false;
+    size_t title_only = 0U;
+    for (size_t n = 0U; n < 13U; ++n) {
+        const size_t b = n % 2U;
+        const bool full = alphas[n] == 256U;
+        const uint32_t level = 100U + static_cast<uint32_t>(n) * 10U;
+        plat::EvoSplash::renderFrame(&drawn[b][0], w, h, level, alphas[n]);
+        const plat::EvoSplash::Area a =
+            plat::EvoSplash::changedArea(w, h, full, buffer_full[b], shown_full);
+        for (uint32_t y = a.y; y < a.y + a.h; ++y) {
+            for (uint32_t x = a.x; x < a.x + a.w; ++x) {
+                read[b][y * w + x] = drawn[b][y * w + x];
+            }
+        }
+        CHECK(read[b] == drawn[b]);
+        title_only += a.w < w ? 1U : 0U;
+        buffer_full[b] = full;
+        shown_full = full;
+    }
+    CHECK_EQ(3U, title_only);  // breathing frames stay cheap once both buffers are whole
+}
+
 // =================================================================================================
 // 5. HMI Plugin Shared Library (libEntryCarPlay.so) ABI, Guards & Mock Framework Lifecycle
 // =================================================================================================
@@ -3695,6 +3768,31 @@ TEST_CASE(daemonBoundsTheRamLogOnlyWhenStderrIsThatFile) {
     removeTempDir(dir);
 }
 
+// The states are the ones the iPhone sent on 2026-12-22 for a call that rang, was answered and ended.
+TEST_CASE(callAnsweredOnlyAfterTheCallIsPickedUp) {
+    typedef carplay::bplist::Value Value;
+    const int cases[4][4] = {
+        // phone entity, speech entity, speechMode, answered
+        {0, 0, -1, 0}, {1, 0, -1, 0}, {1, 1, 1, 1}, {0, 1, 1, 0}};
+    for (size_t i = 0; i < 4U; ++i) {
+        Value call = Value::makeDict();
+        call.set("entity", Value::makeInt(cases[i][0]));
+        call.set("appStateID", Value::makeInt(2));
+        Value speech = Value::makeDict();
+        speech.set("entity", Value::makeInt(cases[i][1]));
+        speech.set("speechMode", Value::makeInt(cases[i][2]));
+        speech.set("appStateID", Value::makeInt(1));
+        Value::Array states;
+        states.push_back(call);
+        states.push_back(speech);
+        Value modes = Value::makeDict();
+        modes.set("appStates", Value::makeArray(states));
+        CHECK_EQ(cases[i][3] != 0, plat::callAnswered(modes));
+    }
+    CHECK(!plat::callAnswered(Value::makeDict()));
+    CHECK(!plat::callAnswered(Value::makeInt(1)));
+}
+
 TEST_CASE(daemonReportsLongestReactorCallbackAndWritesBreadcrumbs) {
     const std::string dir = makeTempDir("daemon_stall");
     plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
@@ -3748,6 +3846,13 @@ TEST_CASE(pdcMapKeyDriveModePopupAndAaCoexistence) {
     CHECK(plat::driveModePopupExpected(0, 1));
     CHECK(plat::driveModePopupExpected(-1, -1));
     CHECK(plat::driveModePopupExpected(0, -1));
+
+    // Engine switched off: the car goes back to its default mode by itself, in P and without a popup.
+    CHECK(plat::driveModeResetByCar(3, 3, 50004));
+    CHECK(plat::driveModeResetByCar(0, 0, 50004));
+    CHECK(!plat::driveModeResetByCar(3, 3, plat::kDriveModeScreen));  // the driver, popup open
+    CHECK(!plat::driveModeResetByCar(3, 7, 50004));                   // not the default mode
+    CHECK(!plat::driveModeResetByCar(7, 3, 50004));                   // while driving
 
     // 2. HoldMachine empty-screen-after-reverse fix (AA rc.8): out of reverse with PDC still on,
     //    when iDrive returns focus to blank state 13, PDC is dismissed so CarPlay returns.

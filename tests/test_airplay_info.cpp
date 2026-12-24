@@ -461,6 +461,7 @@ TEST_CASE(bmwProfilesDisplayGeometry) {
         CHECK(!c.has_cluster);
         CHECK_EQ(44100, c.entertainment_sample_rate);  // Dirana 44.1 kHz domain
         CHECK(c.lpcm_only);
+        CHECK(c.speech_without_8_and_16khz);
         CHECK(!c.bufferedAudioOutputEnabled());
         Value root;
         REQUIRE(roundTrip(c, root));
@@ -482,8 +483,16 @@ TEST_CASE(bmwProfilesDisplayGeometry) {
         checkRect(areas[0], cases[k].w, cases[k].h, 0, 0);
         checkRect(mustFind(areas[0], "safeArea"), cases[k].w, cases[k].h, 0, 0);
         CHECK_EQ(0, intAt(d, "initialViewArea"));
-        // Microphone on => input formats advertised (PCM mono 8/16/24/32/44.1 kHz, no Opus).
+        // Alt/guidance (101 default) and prompts omit 8/16 kHz PCM so iOS does not fall back to
+        // 8 kHz narrowband; calls (telephony), Siri (speechRecognition) and media stay untouched.
+        CHECK_EQ(0xfc0, outFmt(root, 101, "default"));
+        CHECK_EQ(0xfc0, outFmt(root, 100, "default"));
+        CHECK_EQ(0xfc0, outFmt(root, 100, "alert"));
+        CHECK_EQ(0xffc, outFmt(root, 100, "media"));
+        CHECK_EQ(0x554, outFmt(root, 100, "telephony"));
         CHECK_EQ(0x554, inFmt(root, 100, "telephony"));
+        CHECK_EQ(0x554, outFmt(root, 100, "speechRecognition"));
+        CHECK_EQ(0x554, inFmt(root, 100, "speechRecognition"));
         CHECK(audioFormat(root, 102, "media") == NULL);
         CHECK(!hasKey(root, "hevcInfo"));
     }

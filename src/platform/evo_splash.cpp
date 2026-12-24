@@ -75,6 +75,9 @@ const SplashFont kSubtitleFont = SPLASH_FONT(Subtitle);
 const SplashFont kSmallFont = SPLASH_FONT(Small);
 #undef SPLASH_FONT
 
+/// How soon a splash that could not be put on screen is tried again.
+const uint32_t kShowRetryMs = 100U;
+
 uint64_t monotonicMs() {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -98,6 +101,15 @@ uint32_t ease(uint32_t t) {
     return t * t * (768U - 2U * t) / 65536U;
 }
 
+int32_t textWidth16(const SplashFont& font, const char* text) {
+    int32_t total16 = 0;
+    for (const char* c = text; *c != '\0'; ++c) {
+        const SplashGlyph* g = findGlyph(font, *c);
+        total16 += g != NULL ? g->advance16 : 0;
+    }
+    return total16;
+}
+
 /// Draws `text` centred on `cx` in one grey level over the black background.
 void drawText(uint32_t* pixels,
               uint32_t width,
@@ -107,12 +119,7 @@ void drawText(uint32_t* pixels,
               int32_t cx,
               int32_t baseline,
               uint32_t grey) {
-    int32_t total16 = 0;
-    for (const char* c = text; *c != '\0'; ++c) {
-        const SplashGlyph* g = findGlyph(font, *c);
-        total16 += g != NULL ? g->advance16 : 0;
-    }
-    int32_t pen16 = cx * 16 - total16 / 2;
+    int32_t pen16 = cx * 16 - textWidth16(font, text) / 2;
     for (const char* c = text; *c != '\0'; ++c) {
         const SplashGlyph* g = findGlyph(font, *c);
         if (g == NULL) {
@@ -136,6 +143,47 @@ void drawText(uint32_t* pixels,
         }
         pen16 += g->advance16;
     }
+}
+
+struct Box {
+    int32_t x0;
+    int32_t y0;
+    int32_t x1;
+    int32_t y1;
+};
+
+/// Grows `box` by the pixels drawText() can touch.
+void addTextBox(const SplashFont& font, const char* text, int32_t cx, int32_t baseline, Box& box) {
+    int32_t pen16 = cx * 16 - textWidth16(font, text) / 2;
+    for (const char* c = text; *c != '\0'; ++c) {
+        const SplashGlyph* g = findGlyph(font, *c);
+        if (g == NULL) {
+            continue;
+        }
+        const int32_t x = (pen16 + 8) / 16 + g->left;
+        const int32_t y = baseline + g->top;
+        box.x0 = x < box.x0 ? x : box.x0;
+        box.y0 = y < box.y0 ? y : box.y0;
+        box.x1 = x + g->w > box.x1 ? x + g->w : box.x1;
+        box.y1 = y + g->h > box.y1 ? y + g->h : box.y1;
+        pen16 += g->advance16;
+    }
+}
+
+const int32_t kTitleBelowMiddle = 4;
+const int32_t kSubtitleBelowMiddle = 48;
+
+void drawTitle(uint32_t* pixels, uint32_t width, uint32_t height, uint32_t title_level) {
+    const int32_t cx = static_cast<int32_t>(width / 2U);
+    const int32_t cy = static_cast<int32_t>(height / 2U);
+    drawText(pixels, width, height, kTitleFont, kSplashTitle, cx, cy + kTitleBelowMiddle,
+             245U * title_level / 256U);
+    drawText(pixels, width, height, kSubtitleFont, kSplashSubtitle, cx, cy + kSubtitleBelowMiddle,
+             150U * title_level / 256U);
+}
+
+uint32_t clampTo(int32_t v, uint32_t max) {
+    return v < 0 ? 0U : (static_cast<uint32_t>(v) > max ? max : static_cast<uint32_t>(v));
 }
 
 }  // namespace
@@ -184,6 +232,49 @@ uint32_t EvoSplash::titleLevel(uint64_t ms) {
     return 256U - ease(up * 256U / kHalfBreathMs) * kDim / 256U;
 }
 
+EvoSplash::Area EvoSplash::titleArea(uint32_t width, uint32_t height) {
+    const int32_t cx = static_cast<int32_t>(width / 2U);
+    const int32_t cy = static_cast<int32_t>(height / 2U);
+    Box box = {cx, cy, cx, cy};
+    addTextBox(kTitleFont, kSplashTitle, cx, cy + kTitleBelowMiddle, box);
+    addTextBox(kSubtitleFont, kSplashSubtitle, cx, cy + kSubtitleBelowMiddle, box);
+    Area area;
+    area.x = clampTo(box.x0, width);
+    area.y = clampTo(box.y0, height);
+    area.w = clampTo(box.x1, width) - area.x;
+    area.h = clampTo(box.y1, height) - area.y;
+    return area;
+}
+
+EvoSplash::Area EvoSplash::changedArea(uint32_t width,
+                                       uint32_t height,
+                                       bool full,
+                                       bool buffer_full,
+                                       bool shown_full) {
+    if (full && buffer_full && shown_full) {
+        return titleArea(width, height);
+    }
+    const Area whole = {0U, 0U, width, height};
+    return whole;
+}
+
+void EvoSplash::repaintTitle(uint32_t* pixels,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t title_level) {
+    if (pixels == NULL || width == 0U || height == 0U) {
+        return;
+    }
+    const Area area = titleArea(width, height);
+    for (uint32_t y = area.y; y < area.y + area.h; ++y) {
+        uint32_t* row = pixels + static_cast<size_t>(y) * width + area.x;
+        for (uint32_t x = 0U; x < area.w; ++x) {
+            row[x] = 0xff000000U;
+        }
+    }
+    drawTitle(pixels, width, height, title_level);
+}
+
 void EvoSplash::renderFrame(uint32_t* pixels,
                             uint32_t width,
                             uint32_t height,
@@ -193,21 +284,14 @@ void EvoSplash::renderFrame(uint32_t* pixels,
         return;
     }
 
-    const int32_t cx = static_cast<int32_t>(width / 2U);
-    const int32_t cy = static_cast<int32_t>(height / 2U);
-
     const uint32_t total = width * height;
     for (uint32_t i = 0; i < total; ++i) {
         pixels[i] = 0xff000000U;
     }
 
-    drawText(pixels, width, height, kTitleFont, kSplashTitle, cx, cy + 4,
-             245U * title_level / 256U);
-    drawText(pixels, width, height, kSubtitleFont, kSplashSubtitle, cx, cy + 48,
-             150U * title_level / 256U);
-
-    const int32_t h = static_cast<int32_t>(height);
-    drawText(pixels, width, height, kSmallFont, kSplashWatermark, cx, h - 20, 130U);
+    drawTitle(pixels, width, height, title_level);
+    drawText(pixels, width, height, kSmallFont, kSplashWatermark, static_cast<int32_t>(width / 2U),
+             static_cast<int32_t>(height) - 20, 130U);
 
     if (alpha < 256U) {
         for (uint32_t i = 0; i < total; ++i) {
@@ -345,6 +429,8 @@ struct EvoSplash::Wayland {
     wl_proxy* pool;
     wl_proxy* buffers[2];
     bool busy[2];
+    bool full_picture[2];  // the buffer holds the picture at alpha 256: only the title changes
+    bool full_shown;       // so does the last committed one
     uint32_t* map;
     size_t map_bytes;
     int shm_fd;
@@ -389,6 +475,9 @@ struct EvoSplash::Wayland {
           w(0U),
           h(0U),
           next_buf(0) {
+        full_picture[0] = false;
+        full_picture[1] = false;
+        full_shown = false;
         buffers[0] = NULL;
         buffers[1] = NULL;
         busy[0] = false;
@@ -543,27 +632,60 @@ struct EvoSplash::Wayland {
         return true;
     }
 
-    bool present(uint32_t title_level, uint32_t alpha) {
+    enum Presented { kPresented, kBothBusy, kPresentFailed };
+
+    /// Draws and commits one frame. While the compositor still reads both buffers nothing is
+    /// drawn: writing into one of them tears the picture on screen.
+    Presented present(uint32_t title_level, uint32_t alpha) {
         if (display == NULL || surface == NULL || map == NULL) {
-            return false;
+            return kPresentFailed;
         }
-        int idx = next_buf;
-        if (busy[idx] && !busy[1 - idx]) {
-            idx = 1 - idx;
+        const int idx = EvoSplash::freeBuffer(busy[0], busy[1], next_buf);
+        if (idx < 0) {
+            return kBothBusy;
         }
         next_buf = 1 - idx;
         const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
         uint32_t* dst = map + static_cast<size_t>(idx) * count;
+        const bool full = alpha >= 256U;
         if (alpha == 0U) {
             memset(dst, 0, count * sizeof(uint32_t));
+        } else if (full && full_picture[idx]) {
+            EvoSplash::repaintTitle(dst, w, h, title_level);
         } else {
             EvoSplash::renderFrame(dst, w, h, title_level, alpha);
         }
+        const Area changed =
+            EvoSplash::changedArea(w, h, full, full_picture[idx], full_shown);
+        full_picture[idx] = full;
+        full_shown = full;
         busy[idx] = true;
         marshal(surface, kSurfaceAttach, buffers[idx], 0, 0);
-        marshal(surface, kSurfaceDamage, 0, 0, static_cast<int>(w), static_cast<int>(h));
+        marshal(surface, kSurfaceDamage, static_cast<int>(changed.x), static_cast<int>(changed.y),
+                static_cast<int>(changed.w), static_cast<int>(changed.h));
         marshal(surface, kSurfaceCommit);
-        return flush(display) >= 0;
+        return flush(display) >= 0 ? kPresented : kPresentFailed;
+    }
+
+    /// Handles Wayland events (buffer releases) until `until_ms`; false when the connection broke.
+    bool dispatchUntil(uint64_t until_ms) {
+        for (;;) {
+            const uint64_t now = monotonicMs();
+            struct pollfd p;
+            p.fd = getFd(display);
+            p.events = POLLIN;
+            p.revents = 0;
+            const int r = poll(&p, 1, until_ms > now ? static_cast<int>(until_ms - now) : 0);
+            if (r < 0 && errno != EINTR) {
+                return false;
+            }
+            if (r > 0 && ((p.revents & POLLIN) == 0 || dispatch(display) < 0)) {
+                return false;
+            }
+            if (r == 0 && monotonicMs() >= until_ms) {
+                return true;
+            }
+        }
     }
 
     void close() {
@@ -706,15 +828,13 @@ void EvoSplash::stop() {
 void EvoSplash::show(uint32_t min_show_ms) {
     {
         LockGuard lock(mu_);
-        if (!started_) {
-            return;
+        if (!started_ || want_visible_) {
+            return;  // asked again on every daemon tick: only a change wakes the thread
         }
-        if (!want_visible_) {
-            want_visible_ = true;
-            video_ready_ = false;
-            show_started_ms_ = monotonicMs();
-            min_show_ms_ = min_show_ms;
-        }
+        want_visible_ = true;
+        video_ready_ = false;
+        show_started_ms_ = monotonicMs();
+        min_show_ms_ = min_show_ms;
     }
     wake();
 }
@@ -724,6 +844,9 @@ void EvoSplash::hide(bool immediate) {
         LockGuard lock(mu_);
         if (!started_) {
             return;
+        }
+        if (immediate ? (!want_visible_ && !video_ready_) : video_ready_) {
+            return;  // no change
         }
         if (immediate) {
             want_visible_ = false;
@@ -781,7 +904,7 @@ void EvoSplash::run() {
     if (!ilm.surfaceAbsent(cfg_.surface_id)) {
         CARPLAY_LOG_WARN("splash", "surface 0x%x already taken: splash disabled", cfg_.surface_id);
     } else if (w.load() && w.open(cfg_.surface_id, cfg_.screen_w, cfg_.screen_h) &&
-               w.present(0U, 0U)) {
+               w.present(0U, 0U) == Wayland::kPresented) {
         for (int i = 0; i < 20; ++i) {
             {
                 LockGuard lock(mu_);
@@ -816,6 +939,7 @@ void EvoSplash::run() {
     const int wl_fd = (w.display != NULL) ? w.getFd(w.display) : -1;
     bool cur_visible = false;
     uint64_t visible_since = 0U;
+    uint64_t frame_due = 0U;
 
     while (placed) {
         bool want = false;
@@ -831,9 +955,13 @@ void EvoSplash::run() {
             want = want_visible_;
         }
 
-        if (want) {
-            const uint64_t ms = cur_visible ? monotonicMs() - visible_since : 0U;
-            if (w.present(titleLevel(ms), 256U) && !cur_visible) {
+        // Buffer releases and state changes wake this loop too; they do not make a frame due.
+        const uint64_t now = monotonicMs();
+        if (want && now >= frame_due) {
+            const uint64_t ms = cur_visible ? now - visible_since : 0U;
+            frame_due = nextFrameDue(frame_due, now);
+            const Wayland::Presented done = w.present(titleLevel(ms), 256U);
+            if (done == Wayland::kPresented && !cur_visible) {
                 ilm.raiseSurface(cfg_.surface_id, cfg_.layer_id);
                 bool late = false;  // raising takes a while: the picture can be up by now
                 {
@@ -843,26 +971,35 @@ void EvoSplash::run() {
                 if (!late && ilm.setSurfaceVisibility(cfg_.surface_id, true)) {
                     cur_visible = true;
                     visible_since = monotonicMs();
+                    frame_due = visible_since;
+                } else {
+                    frame_due = monotonicMs() + kShowRetryMs;
                 }
             }
-        } else if (cur_visible) {
+        } else if (!want && cur_visible) {
             // The picture is there: melt into it. Stepping aside for iDrive clears video_ready_
             // and hides at once.
-            const uint32_t level = titleLevel(monotonicMs() - visible_since);
+            const uint32_t level = titleLevel(now - visible_since);
+            uint64_t step_due = now;
             for (uint32_t alpha = 208U; alpha > 0U; alpha -= 52U) {
                 bool melt = false;
                 {
                     LockGuard lock(mu_);
                     melt = running_ && video_ready_ && !want_visible_;
                 }
-                if (!melt || !w.present(level, alpha)) {
+                // With both buffers busy this step is left out.
+                if (!melt || w.present(level, alpha) == Wayland::kPresentFailed) {
                     break;
                 }
-                usleep(40000);
+                step_due = nextFrameDue(step_due, monotonicMs());
+                if (!w.dispatchUntil(step_due)) {
+                    break;
+                }
             }
             ilm.setSurfaceVisibility(cfg_.surface_id, false);
             w.present(0U, 0U);
             cur_visible = false;
+            frame_due = 0U;
         }
 
         {
@@ -877,12 +1014,13 @@ void EvoSplash::run() {
         p[1].fd = wl_fd;
         p[1].events = POLLIN;
         p[1].revents = 0;
-        // With nothing visible and nothing wanted every state change (show, hide, video ready,
-        // stop) writes the wake pipe, so wait without a timeout. A wanted-but-not-yet-shown
-        // splash keeps retrying every 100 ms; a visible one keeps its 50 ms animation/min-show tick.
-        int timeout_ms = cur_visible ? 50 : 100;
-        if (!want && !cur_visible && wake_read_fd_ >= 0) {
-            timeout_ms = -1;
+        // Every state change (show, hide, video ready, stop) writes the wake pipe, so with nothing
+        // wanted there is no timeout. A wanted splash waits for its next frame, or, not yet on
+        // screen, for the next try.
+        int timeout_ms = -1;
+        if (want) {
+            const uint64_t t = monotonicMs();
+            timeout_ms = frame_due > t ? static_cast<int>(frame_due - t) : 0;
         }
         const int r = poll(p, wl_fd >= 0 ? 2 : 1, timeout_ms);
         if (r < 0 && errno != EINTR) {

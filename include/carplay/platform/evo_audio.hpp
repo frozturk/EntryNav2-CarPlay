@@ -159,10 +159,15 @@ struct EvoAudioConfig {
 
     /// alpha.9 vMOST ConnectionMaster audio routes (see audio_route.hpp and
     /// EvoAudioSink::setRouteManager()).
-    /// While a role's route is being built, its primary PCM is retried (250 ms doubling to 1 s)
-    /// for up to this long before the fallback chain is tried (`auxbt` releases 01ch only after
-    /// the car has switched source).
+    /// A role's primary PCM is opened once its route is granted, and then retried (250 ms doubling
+    /// to 1 s) while it is still busy. This long after the first look the fallback chain is tried
+    /// instead; without the route the primary PCM is not part of it.
     uint32_t route_open_retry_ms;     // default 6000
+    /// #51: a device with a route is not opened before the car has granted the route (an open
+    /// that fails makes the car's alsa-lib remove the semaphore BMW's player shares with us).
+    /// The main device is opened this long after the grant, and after the car gave the source
+    /// back: BMW's player closes it around that moment. A guess until it is measured in a car.
+    uint32_t route_settle_ms;         // default 200
     /// The alt route is given back this long after the last alt stream stops (prompts come in
     /// bursts). The media route is kept for the AirPlay session unless media_route_hold_ms > 0.
     uint32_t alt_route_hold_ms;       // default 2000

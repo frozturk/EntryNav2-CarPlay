@@ -27,6 +27,108 @@ namespace {
 /// How long the phone may take to open its screen stream again before CarPlay counts as gone.
 const int64_t kStreamRestartMs = 4000;
 
+bool isHexDigit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/// Length of the MAC address starting at `at` (6 hex pairs, joined by ':' or '-' or nothing), or 0.
+size_t macLengthAt(const std::string& s, size_t at) {
+    if (at > 0U && isHexDigit(s[at - 1U])) {
+        return 0U;
+    }
+    const char sep = (at + 2U < s.size() && (s[at + 2U] == ':' || s[at + 2U] == '-')) ? s[at + 2U] : '\0';
+    size_t p = at;
+    for (int pair = 0; pair < 6; ++pair) {
+        if (pair > 0 && sep != '\0') {
+            if (p >= s.size() || s[p] != sep) {
+                return 0U;
+            }
+            ++p;
+        }
+        if (p + 1U >= s.size() || !isHexDigit(s[p]) || !isHexDigit(s[p + 1U])) {
+            return 0U;
+        }
+        p += 2U;
+    }
+    return (p < s.size() && isHexDigit(s[p])) ? 0U : p - at;
+}
+
+/// Users post these logs in public issues: no MAC address stays readable.
+std::string maskMacs(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const size_t n = macLengthAt(s, i);
+        if (n > 0U) {
+            out += "<mac>";
+            i += n;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+/// Compact text of a command's params for the log: raw bytes only as their length.
+void appendValue(const bplist::Value& v, int depth, std::string& out) {
+    static const size_t kMaxText = 2048U;
+    if (out.size() > kMaxText || depth > 6) {
+        out += "...";
+        return;
+    }
+    char buf[48];
+    if (v.isDict()) {
+        const bplist::Value::Dict& d = v.asDict();
+        out += '{';
+        for (size_t i = 0; i < d.size() && out.size() <= kMaxText; ++i) {
+            out += (i > 0U) ? ", " : "";
+            out += d[i].first;
+            out += '=';
+            appendValue(d[i].second, depth + 1, out);
+        }
+        out += '}';
+    } else if (v.isArray()) {
+        const bplist::Value::Array& a = v.asArray();
+        out += '[';
+        for (size_t i = 0; i < a.size() && out.size() <= kMaxText; ++i) {
+            out += (i > 0U) ? ", " : "";
+            appendValue(a[i], depth + 1, out);
+        }
+        out += ']';
+    } else if (v.isString()) {
+        out += v.asString();
+    } else if (v.isBool()) {
+        out += v.asBool() ? "true" : "false";
+    } else if (v.isInt()) {
+        snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v.asInt()));
+        out += buf;
+    } else if (v.isReal()) {
+        snprintf(buf, sizeof(buf), "%g", v.asReal());
+        out += buf;
+    } else if (v.isData()) {
+        snprintf(buf, sizeof(buf), "<%u bytes>", static_cast<unsigned>(v.asData().size()));
+        out += buf;
+    } else {
+        out += '?';
+    }
+}
+
+std::string commandText(const bplist::Value& params) {
+    static const size_t kMaxLogged = 440U;  // of kLogMaxMessage
+    std::string raw;
+    appendValue(params, 0, raw);
+    std::string out = maskMacs(raw);
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (static_cast<unsigned char>(out[i]) < 0x20U || out[i] == 0x7f) {
+            out[i] = '?';
+        }
+    }
+    if (out.size() > kMaxLogged) {
+        out.resize(kMaxLogged);
+        out += "...";
+    }
+    return out;
+}
+
 int daemonPid() {
 #ifndef _WIN32
     return static_cast<int>(getpid());
@@ -87,6 +189,8 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       mfi_auth_(NULL),
       server_(NULL),
       connectivity_(reactor_, rng_),
+      bt_music_(),
+      bt_music_asked_(false),
       knob_(),
       touch_(),
       input_bridge_(NULL),
@@ -99,6 +203,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       guidance_seen_(false),
       guidance_asks_(0U),
       guidance_next_ask_ms_(-1),
+      guidance_watch_(),
       last_log_trim_ms_(0),
       last_stall_report_ms_(-1),
       control_(),
@@ -131,6 +236,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       peer_on_screen_(false),
       peer_check_ms_(-10000),
       stream_started_ms_(0),
+      last_modes_text_(),
       last_keyframe_req_ms_(0),
       ddp_down_(false),
       ddp_reacquiring_(false),
@@ -800,6 +906,7 @@ void CarPlayDaemon::stop() {
     }
     delete audio_source_;
     audio_source_ = NULL;
+    bt_music_.stop();
     video_.stop();
     video_running_ = false;
     video_stopped_at_ms_ = 0;
@@ -1076,6 +1183,8 @@ void CarPlayDaemon::stepAudioSource() {
                          audioRouteStateName(st));
         if (!config_.data_dir.empty()) {
             removeFile(joinPath(config_.data_dir, contract::kSpeakersFlagName));
+            // Without this a wireless dongle would turn them on again at the next start.
+            writeFileAtomic(joinPath(config_.data_dir, contract::kSpeakersRefusedName), NULL, 0U);
         }
         static const uint8_t kOne[2] = {'1', '\n'};
         writeFileAtomic(config_.settings_restart_file, kOne, sizeof(kOne));
@@ -1093,9 +1202,11 @@ void CarPlayDaemon::stepGuidanceAsk(int64_t now_ms) {
         guidance_seen_ = false;
         guidance_asks_ = 0U;
         guidance_next_ask_ms_ = -1;
+        guidance_watch_.reset();
         return;
     }
     if (guidance_seen_) {
+        stepGuidanceWatch(now_ms);
         return;
     }
     if (guidance_next_ask_ms_ < 0) {
@@ -1110,6 +1221,25 @@ void CarPlayDaemon::stepGuidanceAsk(int64_t now_ms) {
     if (guidance_asks_ <= kAsksLogged) {
         CARPLAY_LOG_INFO("kombi", "no route guidance from the phone yet: subscription %s (%u)",
                          sent ? "repeated" : "not repeated, no iAP2 session", guidance_asks_);
+    }
+}
+
+/// Car log of 2026-12-21: with a wireless dongle every iAP2 message stopped in the middle of a route
+/// while the picture went on, and the cluster showed "30 m" for nine minutes.
+void CarPlayDaemon::stepGuidanceWatch(int64_t now_ms) {
+    const iap2::GuidanceWatchdog::Action action =
+        guidance_watch_.step(now_ms, route_guidance_.snapshot().active);
+    if (action == iap2::GuidanceWatchdog::kNothing) {
+        return;
+    }
+    const bool sent = connectivity_.resubscribeRouteGuidance();
+    const bool hide = action == iap2::GuidanceWatchdog::kHide;
+    CARPLAY_LOG_WARN("kombi", "the phone is silent during a route: %ssubscription %s",
+                     hide ? "old guidance taken off the cluster, " : "",
+                     sent ? "repeated" : "not repeated, no iAP2 session");
+    if (hide) {
+        // The tracker keeps its maneuvers: the phone sends each of them only once.
+        kombi_hud_.updateGuidance(iap2::RouteGuidanceSnapshot());
     }
 }
 
@@ -1140,6 +1270,9 @@ void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
             const std::string kept_old = config_.data_dir + "/carplayd.old.log";
             rotated = rotateKeptLogIfNeeded(STDERR_FILENO, kept.c_str(), kept_old.c_str(),
                                             static_cast<off_t>(config_.log_max_bytes));
+        }
+        if (input_bridge_ != NULL) {
+            input_bridge_->setKeyLog(rotated != kKeptLogNotKept);
         }
         if (rotated == kKeptLogNotKept && !config_.ram_log_path.empty()) {
             // stderr is the RAM log only if it is the very file at ram_log_path; a pipe, a
@@ -1398,6 +1531,17 @@ void CarPlayDaemon::onDeviceInfo(session::Session& /*session*/, const session::D
 }
 
 void CarPlayDaemon::onHostUiRequested(session::Session& /*session*/) {
+    const int64_t now_ms = monotonicMillis();
+    const int64_t press_ms =
+        input_bridge_ != NULL ? static_cast<int64_t>(input_bridge_->lastPressMs()) : 0;
+    if (!requestUiCounts(now_ms, stream_started_ms_, press_ms, config_.request_ui_settle_ms)) {
+        CARPLAY_LOG_INFO("daemon", "requestUI ignored: no press before it and the screen stream %s "
+                         "(%lld ms)",
+                         stream_started_ms_ > 0 ? "has only just started" : "is not open",
+                         static_cast<long long>(stream_started_ms_ > 0 ? now_ms - stream_started_ms_
+                                                                       : 0));
+        return;
+    }
     CARPLAY_LOG_INFO("daemon", "CarPlay OEM icon tapped: returning to iDrive");
     focus_ = false;
     asking_ = false;
@@ -1440,9 +1584,26 @@ void CarPlayDaemon::onCommand(session::Session& /*session*/,
                               const std::string& type,
                               const bplist::Value& params) {
     // Note: "requestUI" is handled exclusively by onHostUiRequested() above.
-    // The call state tells the wheel's telephone key what to do.
-    if (type == "modesChanged" && input_bridge_ != NULL) {
-        input_bridge_->setCallAnswered(callAnswered(params));
+    // Issue #12: who owns the screen, the speakers and a call, and whether the phone asks us to
+    // drop its Bluetooth link. Logged; the call state also tells the wheel's telephone key what to do.
+    if (type == "modesChanged") {
+        if (input_bridge_ != NULL) {
+            input_bridge_->setCallAnswered(callAnswered(params));
+        }
+        const std::string text = commandText(params);
+        if (text != last_modes_text_) {
+            last_modes_text_ = text;
+            CARPLAY_LOG_INFO("airplay", "modesChanged %s", text.c_str());
+        }
+    } else if (type == "disableBluetooth") {
+        CARPLAY_LOG_INFO("airplay", "disableBluetooth %s", commandText(params).c_str());
+        // Our own wireless session has its iAP2 link on the same Bluetooth stack: not dropped there.
+        // Once per session: the iPhone may say it again when Bluetooth has come back.
+        if (config_.own_audio_source && config_.release_bt_music && !speakers_off_ &&
+            !bt_music_asked_ && connectivity_.activeTransport() != kActiveWireless) {
+            bt_music_asked_ = true;
+            bt_music_.release();
+        }
     }
 }
 
@@ -1462,6 +1623,8 @@ void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     route_guidance_.reset();
     kombi_hud_.onSessionEnded();
     session_focus_initialized_ = false;
+    bt_music_asked_ = false;
+    last_modes_text_.clear();
     stream_started_ms_ = 0;
     last_keyframe_req_ms_ = 0;
     mic_.stopCapture();
@@ -1573,6 +1736,7 @@ void CarPlayDaemon::onIapMessage(const uint8_t* data, size_t len) {
     if (config_.kombi_config.enabled && data != NULL && len > 0U) {
         if (route_guidance_.feedCsmBytes(data, len)) {
             guidance_seen_ = true;
+            guidance_watch_.onMessage(reactor_.now() / 1000000LL, true);
             const iap2::RouteGuidanceSnapshot& snap = route_guidance_.snapshot();
             CARPLAY_LOG_INFO("kombi",
                              "route guidance (airplay): active=%d dir=%d dist='%s' unit='%s' street='%s'",
@@ -1648,6 +1812,10 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
     if (is_app_key && !config_.app_key_file.empty()) {
         writeAppKeyFile(config_.app_key_file.c_str(), name ? name : "KEY");
     }
+}
+
+void CarPlayDaemon::onTelephoneKey() {
+    writeAppKeyFile(contract::kTelKeyFile, "TEL");
 }
 
 void CarPlayDaemon::appKeyThunk(CcsKey key, bool keep_carplay, const char* name, void* user) {
@@ -1750,6 +1918,10 @@ void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
                           frame.message_id == iap2::msg::kRouteGuidanceManeuverUpdate ||
                           frame.message_id == iap2::msg::kStopRouteGuidanceUpdates;
     kombi_hud_.noteIap2Message(guidance);
+    const bool redraw = guidance_watch_.onMessage(reactor_.now() / 1000000LL, guidance);
+    if (redraw) {
+        CARPLAY_LOG_INFO("kombi", "route guidance is back after the phone was silent");
+    }
     if (guidance) {
         if (!guidance_seen_) {
             guidance_seen_ = true;
@@ -1758,7 +1930,7 @@ void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
         }
         const bool changed = route_guidance_.feedFrame(frame);
         logGuidanceFrame(frame, changed);
-        if (changed) {
+        if (changed || redraw) {
             const iap2::RouteGuidanceSnapshot& snap = route_guidance_.snapshot();
             CARPLAY_LOG_INFO("kombi",
                              "route guidance (iap2 0x%04x): active=%d dir=%d dist='%s' unit='%s' street='%s'",

@@ -17,7 +17,7 @@ namespace platform {
 namespace contract {
 
 // ---- Project version (kept in sync with VERSION and hmiapp/make_db.py) ----
-static const char* const kVersion = "0.4.3-beta.1";
+static const char* const kVersion = "0.4.3";
 
 // ---- System partition binaries & plugin directory (/opt) ----
 static const char* const kSupervisor = "/opt/carplay/carplay-supervisor";
@@ -40,6 +40,8 @@ static const char* const kKeepLogs = "/var/local/data/CarPlay/keep_logs";
 static const char* const kDongleFlagName = "wireless_dongle";
 static const char* const kSpeakersFlagName = "car_speakers";
 static const char* const kBmwMicFlag = "bmw_mic";
+// The car did not give us its speakers. Ticking either setting again deletes it.
+static const char* const kSpeakersRefusedName = "car_speakers.refused";
 static const char* const kKombiOffName = "kombi-off";
 static const char* const kKombiOff = "/var/local/data/CarPlay/kombi-off";
 static const char* const kHomeBarEnable = "/var/local/data/CarPlay/enable-home-bar";
@@ -72,6 +74,8 @@ static const char* const kSettingsRestartFile = "/tmp/entry-carplayd-settings-re
 static const char* const kCarSourceFile = "/tmp/entry-carplayd-car-source";
 static const char* const kAppKeyFile = "/tmp/entry-carplayd-appkey";
 static const char* const kHardKeyFile = "/tmp/entry-carplayd-hardkey";
+// The wheel's telephone key went to the iPhone (iDrive gets it too).
+static const char* const kTelKeyFile = "/tmp/entry-carplayd-telkey";
 static const char* const kApRebuiltFile = "/tmp/entry-carplayd-ap-rebuilt";
 static const char* const kDayNightFile = "/tmp/entry-carplayd-daynight";
 static const char* const kWirelessLock = "/tmp/entry-carplayd-wireless.lock";

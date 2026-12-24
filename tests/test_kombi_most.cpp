@@ -258,6 +258,98 @@ TEST_CASE(iap2GuidanceFollowsTheNextManeuverNotTheDestination) {
     CHECK(!feedUpdate(t, total));
 }
 
+TEST_CASE(iap2GuidanceCountsDownTheFirstStepByTheWayToTheDestination) {
+    // Car log of 2026-12-22: no distance to the first turn for 30 s, the cluster stayed at "1 km".
+    iap2::RouteGuidanceTracker t;
+    feedManeuver(t, 0U, 11U, "Start St", 0U);
+    feedManeuver(t, 1U, 3U, "First St", 1000U);
+    iap2::ParameterList start;
+    start.addU8(1U, 1U);
+    addTotal(start, 9900U, "9,9");
+    addList(start, 0U, 1U);
+    REQUIRE(feedUpdate(t, start));
+    CHECK_EQ(std::string("1.0"), t.snapshot().distance);
+
+    iap2::ParameterList on;
+    addTotal(on, 9700U, "9,7");
+    REQUIRE(feedUpdate(t, on));
+    CHECK_EQ(std::string("800"), t.snapshot().distance);
+    CHECK_EQ(std::string("m"), t.snapshot().unit);
+
+    // The phone's own distance wins as soon as it comes.
+    iap2::ParameterList own;
+    addTotal(own, 9600U, "9,6");
+    addNext(own, 500U, "500", 2U);
+    addList(own, 1U, 2U);
+    REQUIRE(feedUpdate(t, own));
+    CHECK_EQ(std::string("500"), t.snapshot().distance);
+}
+
+TEST_CASE(iap2GuidanceShowsNoDistanceRatherThanAWrongOne) {
+    iap2::RouteGuidanceTracker t;
+    feedManeuver(t, 0U, 11U, "Start St", 0U);
+    feedManeuver(t, 1U, 1U, "First St", 800U);
+    iap2::ParameterList start;
+    start.addU8(1U, 1U);
+    addTotal(start, 11000U, "11");  // rounded to 1 km
+    addList(start, 0U, 1U);
+    REQUIRE(feedUpdate(t, start));
+    CHECK_EQ(std::string(""), t.snapshot().distance);
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirLeft), static_cast<int>(t.snapshot().direction));
+
+    // The next route: neither the old total nor the old start may count.
+    iap2::ParameterList none;
+    none.addU8(1U, 0U);
+    REQUIRE(feedUpdate(t, none));
+    iap2::ParameterList again;
+    again.addU8(1U, 1U);
+    REQUIRE(feedUpdate(t, again));
+    CHECK_EQ(std::string("800"), t.snapshot().distance);
+    iap2::ParameterList first;
+    addTotal(first, 5000U, "5");
+    CHECK(!feedUpdate(t, first));
+    // A detour makes the route longer: count from there.
+    iap2::ParameterList longer;
+    addTotal(longer, 5400U, "5,4");
+    CHECK(!feedUpdate(t, longer));
+    iap2::ParameterList on;
+    addTotal(on, 5200U, "5,2");
+    REQUIRE(feedUpdate(t, on));
+    CHECK_EQ(std::string("600"), t.snapshot().distance);
+    // Farther than the step is long: unknown, not 0 m.
+    iap2::ParameterList past;
+    addTotal(past, 4500U, "4,5");
+    REQUIRE(feedUpdate(t, past));
+    CHECK_EQ(std::string(""), t.snapshot().distance);
+}
+
+TEST_CASE(iap2GuidanceWatchdogHidesOldGuidanceWhenThePhoneIsSilent) {
+    typedef iap2::GuidanceWatchdog Dog;
+    Dog d;
+    CHECK_EQ(static_cast<int>(Dog::kNothing), static_cast<int>(d.step(99000, true)));  // no message yet
+    CHECK(!d.onMessage(100000, true));
+    CHECK_EQ(static_cast<int>(Dog::kNothing), static_cast<int>(d.step(114900, true)));
+    CHECK_EQ(static_cast<int>(Dog::kAskAgain), static_cast<int>(d.step(115000, true)));
+    CHECK_EQ(static_cast<int>(Dog::kNothing), static_cast<int>(d.step(115100, true)));
+    CHECK_EQ(static_cast<int>(Dog::kAskAgain), static_cast<int>(d.step(130000, true)));
+    CHECK_EQ(static_cast<int>(Dog::kHide), static_cast<int>(d.step(145000, true)));
+    CHECK(d.hidden());
+    CHECK_EQ(static_cast<int>(Dog::kNothing), static_cast<int>(d.step(200000, true)));
+    CHECK_EQ(static_cast<int>(Dog::kAskAgain), static_cast<int>(d.step(265000, true)));
+
+    // Another message shows only that the link lives; guidance brings the picture back, once.
+    CHECK(!d.onMessage(266000, false));
+    CHECK(d.hidden());
+    CHECK(d.onMessage(267000, true));
+    CHECK(!d.hidden());
+    CHECK(!d.onMessage(268000, true));
+
+    // Other messages keep a quiet route on the cluster; without a route nothing is asked.
+    CHECK(!d.onMessage(290000, false));
+    CHECK_EQ(static_cast<int>(Dog::kNothing), static_cast<int>(d.step(304000, true)));
+    CHECK_EQ(static_cast<int>(Dog::kNothing), static_cast<int>(d.step(900000, false)));
+}
+
 TEST_CASE(iap2GuidanceKeepsManeuversThroughAGapAndOnLongRoutes) {
     iap2::RouteGuidanceTracker t;
     for (uint16_t i = 0U; i < 60U; ++i) {

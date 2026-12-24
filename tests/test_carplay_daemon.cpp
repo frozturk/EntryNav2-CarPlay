@@ -566,11 +566,15 @@ struct MockHoldIo : public plat::HoldIo {
     plat::ServiceState service;
     bool has_app_key;
     long app_key_age;
+    bool has_tel_key;
+    long tel_key_age;
 
     bool media_key;
     bool keep_media = true;
     virtual bool keepMediaFocus() { return keep_media; }
-    MockHoldIo() : service(), has_app_key(false), app_key_age(0), media_key(false) {}
+    MockHoldIo()
+        : service(), has_app_key(false), app_key_age(0), has_tel_key(false), tel_key_age(0),
+          media_key(false) {}
     virtual bool appKeyIsMedia() { return has_app_key && media_key; }
 
     virtual void triggerEvent(unsigned event) { events.push_back(event); }
@@ -584,6 +588,12 @@ struct MockHoldIo : public plat::HoldIo {
         return true;
     }
     virtual void removeAppKey() { has_app_key = false; }
+    virtual bool telKeyAge(long* seconds) {
+        if (!has_tel_key) return false;
+        if (seconds) *seconds = tel_key_age;
+        return true;
+    }
+    virtual void removeTelKey() { has_tel_key = false; }
 
     void clearOutputs() {
         events.clear();
@@ -759,6 +769,13 @@ struct CallRig {
         }
         return n;
     }
+    size_t popupsOpened() const {
+        size_t n = 0U;
+        for (size_t i = 0; i < io.popups.size(); ++i) {
+            n += io.popups[i] ? 1U : 0U;
+        }
+        return n;
+    }
     size_t holdsAsked() const {
         size_t n = 0U;
         for (size_t i = 0; i < io.events.size(); ++i) {
@@ -926,15 +943,25 @@ TEST_CASE(ringingStaysInCarPlay) {
         }
         r.callScreen(plat::kIncomingCallScreen);
         r.hold.callChanged(true, 102L);
-        // The controller is asked back at once and iDrive's answer / decline is never shown.
-        CHECK_EQ(1U, r.holdsAsked());
+        // Our own popup takes the controller at once; iDrive's answer / decline is never shown.
+        REQUIRE(r.io.popups.size() == 1U);
+        CHECK(r.io.popups[0]);
+        CHECK_EQ(0U, r.holdsAsked());
         CHECK(r.hold.pictureOnTop(r.io.service));
+        r.hold.screenChanged(50006);  // our own popup
+        r.poll(102L);
+        CHECK_EQ(0U, r.holdsAsked());  // the popup gets a full second, whenever the poll comes
+        r.poll(103L);
+        CHECK_EQ(1U, r.holdsAsked());
+        REQUIRE(r.io.popups.size() == 2U);
+        CHECK(!r.io.popups[1]);
         r.hold.carPlayFocus(true);
-        for (long t = 102L; t < 110L; ++t) {
+        for (long t = 104L; t < 110L; ++t) {
             r.poll(t);
         }
         CHECK_EQ(0U, r.count("popup 1"));
         CHECK_EQ(1U, r.holdsAsked());
+        CHECK_EQ(2U, r.io.popups.size());
         CHECK(r.hold.pictureOnTop(r.io.service));
     }
 }
@@ -950,8 +977,8 @@ TEST_CASE(ringingShowsTheCarsPopupOnlyWhenRefused) {
     }
     CHECK_EQ(1U, r.count("popup 1"));
     CHECK(!r.hold.pictureOnTop(r.io.service));
-    // Asked directly and once under our popup, then the answer / decline buttons are left alone.
-    CHECK_EQ(2U, r.holdsAsked());
+    // Asked once under our popup, then the answer / decline buttons are left alone.
+    CHECK_EQ(1U, r.holdsAsked());
     REQUIRE(r.io.popups.size() == 2U);
     CHECK(!r.io.popups[1]);
     r.hold.callChanged(false, 125L);
@@ -963,8 +990,134 @@ TEST_CASE(ringingShowsTheCarsPopupOnlyWhenRefused) {
     r.io.clearOutputs();
     r.hold.callChanged(true, 200L);
     r.callScreen(plat::kIncomingCallScreen);
-    CHECK_EQ(1U, r.holdsAsked());
+    CHECK_EQ(1U, r.popupsOpened());
     CHECK(r.hold.pictureOnTop(r.io.service));
+}
+
+// 2026-12-22, F20: TEL on the wheel answered the CarPlay call, and iDrive put "Phone not connected"
+// (666) over it for over a minute.
+TEST_CASE(phoneWarningAfterTheWheelKeyIsClosed) {
+    for (int late = 0; late < 2; ++late) {  // the key's note can come after iDrive's screen
+        CallRig r;
+        r.io.has_tel_key = late == 0;
+        r.callScreen(plat::kPhoneWarningScreen);
+        if (late != 0) {
+            CHECK(r.io.popups.empty());
+            r.io.has_tel_key = true;
+            r.poll(102L);
+        }
+        CHECK(!r.io.has_tel_key);  // one press, one attempt
+        REQUIRE(r.io.popups.size() == 1U);
+        CHECK(r.io.popups[0]);
+        CHECK(r.hold.pictureOnTop(r.io.service));
+        r.hold.screenChanged(50006);  // our own popup
+        r.poll(103L);
+        r.poll(104L);
+        CHECK_EQ(1U, r.holdsAsked());
+        REQUIRE(r.io.popups.size() == 2U);
+        CHECK(!r.io.popups[1]);
+        r.hold.carPlayFocus(true);
+        for (long t = 105L; t < 110L; ++t) {
+            r.poll(t);
+        }
+        CHECK_EQ(1U, r.holdsAsked());
+        CHECK_EQ(2U, r.io.popups.size());
+        CHECK_EQ(0U, r.count("popup 1"));
+        CHECK(r.hold.pictureOnTop(r.io.service));
+    }
+}
+
+TEST_CASE(phoneWarningIsClosedForEveryPress) {
+    CallRig r;
+    for (long at = 200L; at <= 700L; at += 100L) {
+        r.io.clearOutputs();
+        r.io.has_tel_key = true;
+        r.poll(at);
+        r.callScreen(plat::kPhoneWarningScreen);
+        r.poll(at + 1L);
+        r.poll(at + 2L);
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK_EQ(1U, r.holdsAsked());
+        r.hold.carPlayFocus(true);
+        r.poll(at + 3L);
+        CHECK(r.hold.pictureOnTop(r.io.service));
+    }
+}
+
+TEST_CASE(phoneWarningStaysWhenIdriveRefuses) {
+    CallRig r;
+    for (int press = 1; press <= 4; ++press) {  // every press gets its one attempt
+        const long at = 100L * press + 2L;
+        r.io.clearOutputs();
+        r.io.has_tel_key = true;
+        r.callScreen(plat::kPhoneWarningScreen);
+        for (long t = at; t < at + 20L; ++t) {
+            r.poll(t);
+            const bool own = !r.io.popups.empty() && r.io.popups.back();
+            r.hold.screenChanged(own ? 50006 : plat::kPhoneWarningScreen);
+        }
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK_EQ(1U, r.holdsAsked());
+        CHECK_EQ(1U, r.count("popup 1"));
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+        r.hold.carPlayFocus(true);  // the driver closes it
+        r.poll(at + 20L);
+        CHECK_EQ(1U, r.count("popup 0"));
+        CHECK(r.hold.pictureOnTop(r.io.service));
+    }
+}
+
+TEST_CASE(otherIdrivePopupsAreLeftAlone) {
+    for (int c = 0; c < 7; ++c) {
+        CallRig r;
+        int screen = plat::kPhoneWarningScreen;
+        r.io.has_tel_key = c != 0;  // 0: the warning without the key
+        r.io.tel_key_age = c == 1 ? 3L : 0L;
+        if (c == 2) {
+            screen = 679;  // Check Control
+        } else if (c == 3) {
+            screen = plat::kDriveModeScreen;
+        } else if (c == 4) {
+            screen = 1796;
+        } else if (c == 5) {
+            r.hold.gearChanged(plat::kReverseGear, 102L);
+        } else if (c == 6) {
+            r.hold.pdcChanged(plat::kParkAssistOn);
+        }
+        r.callScreen(screen);
+        for (long t = 102L; t < 110L; ++t) {
+            r.poll(t);
+        }
+        CHECK(r.io.popups.empty());
+        CHECK_EQ(0U, r.holdsAsked());
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+    }
+    // CarPlay is not on screen: the driver wants the car's phone.
+    CallRig r;
+    r.io.service = plat::ServiceState("connected", 3003, 0);
+    r.poll(102L);
+    r.io.clearOutputs();
+    r.io.has_tel_key = true;
+    r.callScreen(plat::kPhoneWarningScreen);
+    r.poll(103L);
+    CHECK(r.io.popups.empty());
+    CHECK_EQ(0U, r.holdsAsked());
+}
+
+TEST_CASE(phoneWarningGivesWayToReverse) {
+    CallRig r;
+    r.io.has_tel_key = true;
+    r.callScreen(plat::kPhoneWarningScreen);
+    REQUIRE(r.io.popups.size() == 1U);
+    r.hold.gearChanged(plat::kReverseGear, 102L);
+    r.poll(102L);
+    REQUIRE(r.io.popups.size() == 2U);
+    CHECK(!r.io.popups[1]);
+    for (long t = 103L; t < 110L; ++t) {
+        r.poll(t);
+    }
+    CHECK_EQ(0U, r.holdsAsked());
+    CHECK_EQ(2U, r.io.popups.size());
 }
 
 TEST_CASE(activeCallTakesTheControllerBack) {
@@ -972,13 +1125,16 @@ TEST_CASE(activeCallTakesTheControllerBack) {
     r.hold.callChanged(true, 102L);
     r.callScreen(plat::kActiveCallsScreen);
     // At once, not at the next poll: the driver may press the controller right away.
-    CHECK_EQ(1U, r.holdsAsked());
+    REQUIRE(r.io.popups.size() == 1U);
+    CHECK(r.io.popups[0]);
+    CHECK_EQ(0U, r.holdsAsked());
     CHECK(!r.hold.pictureOnTop(r.io.service));
     // iDrive gives the focus to our blank state: only now does the picture return.
     r.hold.carPlayFocus(true);
     CHECK_EQ(1U, r.count("popup 0"));
     CHECK(r.hold.pictureOnTop(r.io.service));
-    CHECK(r.io.popups.empty());
+    REQUIRE(r.io.popups.size() == 2U);
+    CHECK(!r.io.popups[1]);
 }
 
 TEST_CASE(activeCallFocusAndScreenInEitherOrder) {
@@ -1009,7 +1165,8 @@ TEST_CASE(activeCallAsksUnderOurPopupThenStaysAside) {
     REQUIRE(!r.io.popups.empty());
     CHECK(!r.io.popups.back());
     // Bounded: iDrive is not pestered for the whole call.
-    CHECK_EQ(static_cast<size_t>(2 * plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.popupsOpened());
     // The service shows CarPlay again after 120 s unless it is told again.
     CHECK(r.count("popup 1") >= 3U);
     CHECK_EQ(0U, r.count("popup 0"));
@@ -1022,7 +1179,92 @@ TEST_CASE(activeCallAsksUnderOurPopupThenStaysAside) {
     r.hold.callChanged(true, 500L);
     r.callScreen(plat::kActiveCallsScreen);
     r.poll(500L);
-    CHECK_EQ(1U, r.holdsAsked());
+    CHECK_EQ(1U, r.popupsOpened());
+}
+
+// Issue #24 (uif2 app.log 874-905): screen 508 displaces our own popup on try 1, then returns
+// on the next call (or stays after our popup closes) without a fresh CDS visibleContext=508.
+TEST_CASE(activeCallReclaimsWhen508DisplacesOwnPopupOrCdsRepeats) {
+    // 1. uif2 Call #1 (874-879): 508 opens -> our popup opens (50004) -> 508 populates and steals
+    //    focus back before event 52 -> try 1 refused -> try 2 succeeds and returns CarPlay.
+    {
+        CallRig r;
+        r.hold.callChanged(true, 874L);
+        r.callScreen(plat::kActiveCallsScreen);
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+        r.hold.screenChanged(50004);
+        r.poll(874L);
+        r.hold.screenChanged(plat::kActiveCallsScreen);  // 508 displaces our popup
+        r.poll(875L);
+        CHECK_EQ(1U, r.holdsAsked());
+        r.poll(876L);
+        r.poll(877L);
+        r.poll(878L);
+        CHECK_EQ(2U, r.popupsOpened());
+        r.hold.screenChanged(50004);
+        r.poll(879L);
+        CHECK_EQ(2U, r.holdsAsked());
+        r.hold.carPlayFocus(true);
+        CHECK(r.hold.pictureOnTop(r.io.service));
+        CHECK_EQ(1U, r.count("popup 0"));
+
+        // 2. uif2 Call #2 (893-905): state 13 regained focus without CDS 50002; if the next call's
+        //    508 also arrives without a new CDS visibleContext, poll() still reclaims (bounded).
+        r.hold.callChanged(false, 884L);
+        r.poll(885L);
+        r.io.clearOutputs();
+        r.hold.callChanged(true, 893L);
+        r.hold.carPlayFocus(false);
+        r.poll(893L);
+        CHECK_EQ(1U, r.count("popup 1"));
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+        r.hold.screenChanged(50004);
+        r.poll(894L);
+        CHECK_EQ(1U, r.holdsAsked());
+        r.hold.carPlayFocus(true);
+        CHECK(r.hold.pictureOnTop(r.io.service));
+        CHECK_EQ(1U, r.count("popup 0"));
+    }
+
+    // 3. Refused try 1 where iDrive does not re-emit 508 after our popup closes (screen_ stays
+    //    50004): tries 2 and 3 still run and remain bounded at kCallReclaims.
+    {
+        CallRig r;
+        r.hold.callChanged(true, 102L);
+        r.callScreen(plat::kActiveCallsScreen);
+        r.hold.screenChanged(50004);
+        for (long t = 102L; t < 130L; ++t) {
+            r.poll(t);
+            CHECK(!r.hold.pictureOnTop(r.io.service));
+        }
+        CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.popupsOpened());
+        CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    }
+
+    // 4. Ringing refused without iDrive re-emitting 510 (screen_ stays 50004): must not retry
+    //    ringing; once answered (508), active-call retries still work even without re-emitting 508.
+    {
+        CallRig r;
+        r.hold.callChanged(true, 102L);
+        r.callScreen(plat::kIncomingCallScreen);
+        r.hold.screenChanged(50004);
+        for (long t = 102L; t < 115L; ++t) {
+            r.poll(t);
+        }
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK_EQ(1U, r.holdsAsked());
+        CHECK(!r.hold.pictureOnTop(r.io.service));
+
+        r.hold.screenChanged(plat::kActiveCallsScreen);
+        r.hold.screenChanged(50004);
+        for (long t = 115L; t < 140L; ++t) {
+            r.poll(t);
+        }
+        CHECK_EQ(static_cast<size_t>(1 + plat::HoldMachine::kCallReclaims), r.popupsOpened());
+        CHECK_EQ(static_cast<size_t>(1 + plat::HoldMachine::kCallReclaims), r.holdsAsked());
+    }
 }
 
 TEST_CASE(answeredOnTheWheelDuringTheAttempt) {
@@ -1036,20 +1278,70 @@ TEST_CASE(answeredOnTheWheelDuringTheAttempt) {
     CHECK(r.hold.pictureOnTop(r.io.service));
 }
 
+TEST_CASE(answeredRightAfterTheControllerCameBack) {
+    CallRig r;
+    r.hold.callChanged(true, 102L);
+    r.callScreen(plat::kIncomingCallScreen);
+    r.hold.screenChanged(50006);
+    r.poll(102L);
+    r.poll(103L);
+    r.hold.carPlayFocus(true);
+    CHECK_EQ(1U, r.popupsOpened());
+    // "Active calls" before the next poll: not left with the controller until the ringing attempt
+    // would have timed out.
+    r.callScreen(plat::kActiveCallsScreen);
+    CHECK_EQ(2U, r.popupsOpened());
+    CHECK(r.io.popups.back());
+    r.poll(104L);
+    r.poll(105L);
+    CHECK_EQ(2U, r.holdsAsked());
+    CHECK(!r.io.popups.back());
+}
+
+TEST_CASE(callEndsDuringTheAttempt) {
+    for (int focus_back = 0; focus_back < 2; ++focus_back) {
+        CallRig r;
+        r.hold.callChanged(true, 102L);
+        r.callScreen(plat::kIncomingCallScreen);
+        REQUIRE(r.popupsOpened() == 1U);
+        r.hold.screenChanged(50006);
+        r.poll(102L);
+        r.hold.callChanged(false, 102L);
+        if (focus_back != 0) {
+            r.hold.carPlayFocus(true);  // the popup must not stay over CarPlay
+            CHECK(!r.io.popups.back());
+        }
+        r.poll(103L);
+        r.poll(104L);
+        CHECK_EQ(1U, r.popupsOpened());
+        CHECK_EQ(2U, r.io.popups.size());
+        CHECK(!r.io.popups.back());
+        CHECK_EQ(focus_back != 0 ? 0U : 1U, r.holdsAsked());
+        CHECK_EQ(0U, r.count("popup 1"));
+    }
+    // CarPlay itself goes while our popup is open.
+    CallRig q;
+    q.hold.callChanged(true, 102L);
+    q.callScreen(plat::kActiveCallsScreen);
+    REQUIRE(q.popupsOpened() == 1U);
+    q.io.service = plat::ServiceState("connecting", 3003, 0);
+    q.poll(102L);
+    CHECK(!q.io.popups.back());
+}
+
 TEST_CASE(cameraWinsOverTheCallAttempt) {
     CallRig r;
     r.hold.callChanged(true, 102L);
     r.callScreen(plat::kActiveCallsScreen);
-    r.poll(102L);
-    r.poll(103L);
     REQUIRE(!r.io.popups.empty());
-    CHECK(r.hold.gearChanged(plat::kReverseGear, 103L));
-    r.poll(104L);
+    CHECK(r.io.popups.back());
+    CHECK(r.hold.gearChanged(plat::kReverseGear, 102L));
+    r.poll(103L);
     CHECK(!r.io.popups.back());
-    const size_t asked = r.holdsAsked();
+    r.poll(104L);
     r.poll(105L);
-    r.poll(106L);
-    CHECK_EQ(asked, r.holdsAsked());
+    CHECK_EQ(0U, r.holdsAsked());
+    CHECK_EQ(1U, r.popupsOpened());
 }
 
 TEST_CASE(otherPopupDuringACallIsLeftAlone) {
@@ -1085,6 +1377,7 @@ TEST_CASE(blankStateUnfocusedAfterTheCallIsTakenBack) {
     r.hold.callChanged(true, 102L);
     r.callScreen(plat::kIncomingCallScreen);
     r.poll(102L);
+    r.poll(103L);
     r.hold.callChanged(false, 110L);
     r.hold.screenChanged(50004);
     r.io.clearOutputs();
@@ -1092,6 +1385,7 @@ TEST_CASE(blankStateUnfocusedAfterTheCallIsTakenBack) {
     r.poll(112L);
     r.poll(113L);
     CHECK_EQ(1U, r.holdsAsked());
+    CHECK(r.io.popups.empty());
 }
 
 TEST_CASE(lostSessionGoesToOurMenuNotHome) {
@@ -1324,7 +1618,7 @@ struct MockBmwEnv {
     unsigned state_kinds[8];
     plat::BmwActionDelegate state_handlers[8];
     size_t state_count;
-    plat::BmwCdsDelegate cds[8];
+    plat::BmwCdsDelegate cds[12];
     size_t cds_count;
     std::vector<unsigned> triggered_events;
     std::vector<unsigned> updated_text_models;
@@ -1465,7 +1759,7 @@ void mockUpdateImage(void*, unsigned, const plat::BmwImageIdStorage&) {}
 void mockUpdateBool(void*, unsigned, bool) {}
 void mockSetProperty(void*, unsigned, unsigned, const plat::BmwParcelStorage&) {}
 void mockCdsAdd(void*, plat::BmwBasicStringChar&, unsigned, const plat::BmwCdsDelegate& d) {
-    if (g_mock_bmw != NULL && g_mock_bmw->cds_count < 8U) {
+    if (g_mock_bmw != NULL && g_mock_bmw->cds_count < 12U) {
         g_mock_bmw->cds[g_mock_bmw->cds_count++] = d;
     }
 }
@@ -1503,6 +1797,21 @@ void initMockFrameworkApi(plat::BmwFrameworkApi& api, MockBmwEnv& env) {
     api.on_init = &mockOnInit;
     api.on_finalize = &mockOnFinalize;
     api.runnable_vtable = env.fake_runnable_vtbl;
+}
+
+void sendCds(const MockBmwEnv& env, size_t index, const char* text) {
+    std::vector<uint16_t> wide(text, text + strlen(text) + 1U);
+    plat::BmwBasicStringU16 value;
+    value.data = &wide[0];
+    env.cds[index].stub(env.cds[index].object, value);
+}
+
+size_t countText(const std::string& in, const std::string& what) {
+    size_t n = 0U;
+    for (size_t p = in.find(what); p != std::string::npos; p = in.find(what, p + what.size())) {
+        ++n;
+    }
+    return n;
 }
 
 typedef void (*SetApiFn)(const plat::BmwFrameworkApi*,
@@ -1630,7 +1939,28 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
 
     // Invoke posted subscribeRun runnable and statusRun runnable
     invokeRunnableObj(mock_env.posted_runnables[0]);
-    CHECK_EQ(static_cast<size_t>(8U), mock_env.cds_count);
+    CHECK_EQ(static_cast<size_t>(10U), mock_env.cds_count);
+
+    // Issue #12: a call's state and the ignition values go to app.log when they change, but
+    // nothing else the car sends about a call.
+    {
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":2,\"name\":\"Alice\"}}");
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":2,\"state\":2}}");
+        sendCds(mock_env, 4U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":10}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":10}}");
+        sendCds(mock_env, 8U, "{\"keyPosition\":{\"terminalStatus\":13}}");
+        sendCds(mock_env, 9U, "{\"status\":2}");
+        const std::string log = readTextFile(dir + "/app.log");
+        CHECK_EQ(1U, countText(log, "callStatus0: state 0 -> 2"));
+        CHECK_EQ(2U, countText(log, "callStatus0: state"));
+        CHECK_EQ(1U, countText(log, "callStatus1: state"));
+        CHECK_EQ(0U, countText(log, "Alice"));
+        CHECK_EQ(1U, countText(log, "driving.keyPosition = '{\"keyPosition\":{\"terminalStatus\":10}}'"));
+        CHECK_EQ(2U, countText(log, "driving.keyPosition"));
+        CHECK_EQ(1U, countText(log, "engine.status = '{\"status\":2}'"));
+    }
     invokeRunnableObj(mock_env.posted_runnables[1]);
 
     // Invoke vtable slot 23 (onFinalize) and destroy
@@ -3259,6 +3589,121 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
 #endif
 }
 
+#if !defined(_WIN32) && defined(__linux__)
+/// Runs the plugin's status poll until service `script` has started `runs` times.
+static bool pollUntilRuns(void* status_run, const std::string& runs_file, size_t runs, int timeout_ms) {
+    const int64_t dl = plat::monotonicMillis() + timeout_ms;
+    while (plat::monotonicMillis() < dl) {
+        invokeRunnableObj(status_run);
+        if (countText(readTextFile(runs_file), "run") >= runs) {
+            return true;
+        }
+        sleepMs(10);
+    }
+    return false;
+}
+#endif
+
+TEST_CASE(failedAutostartIsStartedAgainTwice) {
+#if !defined(_WIN32) && defined(__linux__)
+    void* handle = dlopen(siblingBinaryPath("libEntryCarPlay.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+    SetApiFn set_api = NULL;
+    void* set_api_sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(set_api_sym != NULL);
+    memcpy(&set_api, &set_api_sym, sizeof(set_api));
+
+    enum Scenario {
+        kFailsAlways,     // started 3 times in all
+        kRefuses,         // exit 78: once
+        kEndsCleanly,     // exit 0: once
+        kUserStop,        // Stop before the first relaunch: once
+        kUserStart,       // started by hand meanwhile, which fails too: twice
+        kSettingOff,      // autostart unticked meanwhile: once
+        kGuardFull,       // the boot guard allows one start more: once
+        kScenarios
+    };
+    for (int s = 0; s < kScenarios; ++s) {
+        const std::string dir = makeTempDir("carplay-autostart");
+        const std::string state_file = dir + "/state";
+        const std::string stop_file = dir + "/STOP";
+        const std::string service_log = dir + "/service.log";
+        const std::string runs_file = dir + "/runs";
+        const std::string script = dir + "/service.sh";
+        const std::string text = "#!/bin/sh\necho run >> " + runs_file + "\nexit " +
+                                 (s == kRefuses ? "78" : s == kEndsCleanly ? "0" : "1") + "\n";
+        REQUIRE(plat::writeFileAtomic(script, reinterpret_cast<const uint8_t*>(text.data()),
+                                      text.size()));
+        REQUIRE(chmod(script.c_str(), 0755) == 0);
+        REQUIRE(plat::writeFileAtomic(dir + "/autostart", NULL, 0U));
+        if (s == kGuardFull) {
+            CHECK(plat::bootGuardAllowsInDir(dir.c_str(), static_cast<long>(time(NULL))));
+            CHECK(plat::bootGuardAllowsInDir(dir.c_str(), static_cast<long>(time(NULL))));
+        }
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        plat::EntryCarPlayTestOptions opts;
+        opts.stop_file = stop_file.c_str();
+        opts.service_bin = script.c_str();
+        opts.service_log = service_log.c_str();
+        opts.launch_debounce_ms = 0L;
+        opts.autostart_delay_sec = 0L;
+        opts.autostart_relaunch_ms[0] = 200L;
+        opts.autostart_relaunch_ms[1] = 400L;
+        char ctrl_name[64];
+        snprintf(ctrl_name, sizeof(ctrl_name), "cp-test-auto-%d-%d", static_cast<int>(getpid()), s);
+        set_api(&api, dir.c_str(), ctrl_name, state_file.c_str(), &opts);
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        REQUIRE(on_init_hook(app));
+        REQUIRE(mock_env.posted_runnables.size() == 2U);
+        void* status_run = mock_env.posted_runnables[1];
+
+        CHECK(pollUntilRuns(status_run, runs_file, 1U, 2000));
+        CHECK(waitForLogSubstring(dir + "/app.log", " ended (exit ", 2000));
+        const int64_t ended = plat::monotonicMillis();
+        size_t want = 1U;
+        if (s == kFailsAlways) {
+            CHECK(pollUntilRuns(status_run, runs_file, 2U, 3000));
+            CHECK(plat::monotonicMillis() - ended >= 150);
+            const int64_t second = plat::monotonicMillis();
+            CHECK(pollUntilRuns(status_run, runs_file, 3U, 3000));
+            CHECK(plat::monotonicMillis() - second >= 350);
+            want = 3U;
+        } else if (s == kUserStop) {
+            CHECK(mock_env.invokeAction(plat::rhmi::kActStop));
+        } else if (s == kUserStart) {
+            CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
+            want = 2U;
+        } else if (s == kSettingOff) {
+            plat::removeFile(dir + "/autostart");
+        }
+        CHECK(!pollUntilRuns(status_run, runs_file, want + 1U, 900));
+        CHECK_EQ(want, countText(readTextFile(runs_file), "run"));
+
+        void (*on_fin_hook)(void*) = NULL;
+        memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
+        on_fin_hook(app);
+        info->destroy(app);
+        set_api(NULL, NULL, NULL, NULL, NULL);
+        g_mock_bmw = NULL;
+        sleepMs(50);
+        removeTempDir(dir);
+    }
+    dlclose(handle);
+#endif
+}
+
 TEST_CASE(experimentalSettingsRestartCarPlay) {
 #if !defined(_WIN32) && defined(__linux__)
     const std::string dir = makeTempDir("carplay-settings-hmi");
@@ -3749,6 +4194,50 @@ TEST_CASE(hmiEntryMenuDefaultAndEntryDirectOptIn) {
     CHECK(mock_env.invokeAction(plat::rhmi::kActStop));
     CHECK(!plat::pathExists(stop_file));
 
+    // Issue #24 (uif2 875-893): state 13 regains focus after screen 508 without CDS emitting
+    // 50002, so g_last_screen must be cleared; otherwise a second 508 is dropped by onScreenChanged.
+    {
+        const plat::BmwActionDelegate* cp_vis =
+            mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerVisible);
+        const plat::BmwActionDelegate* cp_focus =
+            mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerFocus);
+        REQUIRE(cp_vis != NULL && cp_focus != NULL);
+        plat::BmwParcelStorage yes;
+        memset(&yes, 0, sizeof(yes));
+        mockParcelCtorBool(&yes, true);
+        cp_vis->stub(cp_vis->object, yes);
+        mockParcelCtorBool(&yes, true);
+        cp_focus->stub(cp_focus->object, yes);
+        REQUIRE(mock_env.posted_runnables.size() > 1U);
+        invokeRunnableObj(mock_env.posted_runnables[1]);  // statusRun sees overlay=1
+
+        // Call #1: 508 takes focus, then state 13 regains focus WITHOUT CDS visibleContext=50002.
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":2}}");
+        sendCds(mock_env, 2U, "{\"graphicalContext\":{\"visibleContext\":508}}");
+        plat::BmwParcelStorage no;
+        memset(&no, 0, sizeof(no));
+        mockParcelCtorBool(&no, false);
+        cp_focus->stub(cp_focus->object, no);
+        mockParcelCtorBool(&yes, true);
+        cp_focus->stub(cp_focus->object, yes);
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        invokeRunnableObj(mock_env.posted_runnables[1]);  // statusRun between calls
+
+        // Call #2: 508 opens again -> must NOT be dropped as a duplicate of stale g_last_screen.
+        mock_env.triggered_events.clear();
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":2}}");
+        sendCds(mock_env, 2U, "{\"graphicalContext\":{\"visibleContext\":508}}");
+        mockParcelCtorBool(&no, false);
+        cp_focus->stub(cp_focus->object, no);
+        REQUIRE(!mock_env.triggered_events.empty());
+        CHECK_EQ(plat::rhmi::kEvOwnPopup, mock_env.triggered_events[0]);
+        const std::string log = readTextFile(dir + "/app.log");
+        CHECK_EQ(2U, countText(log, "\"visibleContext\":508"));
+        sendCds(mock_env, 3U, "{\"callStatus\":{\"id\":1,\"state\":0}}");
+        mockParcelCtorBool(&yes, true);
+        cp_focus->stub(cp_focus->object, yes);
+    }
+
     void (*on_fin_hook)(void*) = NULL;
     memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
     if (on_fin_hook != NULL) on_fin_hook(app);
@@ -3772,6 +4261,7 @@ TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
     cfg.enable_control = false;
     cfg.query_display_from_ilm = false;
     cfg.tick_interval_ms = 0;
+    cfg.request_ui_settle_ms = 60;
 
     plat::CarPlayDaemon daemon(cfg);
     REQUIRE(daemon.start());
@@ -3783,12 +4273,42 @@ TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
     // must leave focus_ == false so tapping the OEM icon returns cleanly to iDrive.
     CHECK(daemon.isFocusOwned());
     carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+
+    // Issue #12: a dongle sent one 42 ms after the first picture and CarPlay went away. Without a
+    // screen stream, or with one just opened, it is not the driver.
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    daemon.onScreenStreamActive(110, true);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    sleepMs(80);
+    // The stream closed and opened again: the time starts anew.
+    daemon.onScreenStreamActive(110, false);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    daemon.onScreenStreamActive(110, true);
+    daemon.onHostUiRequested(*fake_sess);
+    CHECK(daemon.isFocusOwned());
+    sleepMs(80);
     daemon.onHostUiRequested(*fake_sess);
     daemon.onCommand(*fake_sess, "requestUI", carplay::bplist::Value::makeDict());
     CHECK(!daemon.isFocusOwned());
 
     daemon.stop();
     removeTempDir(dir);
+}
+
+TEST_CASE(requestUiCountsAfterAPressOrOnASettledStream) {
+    CHECK_EQ(3000LL, static_cast<long long>(plat::CarPlayDaemonConfig().request_ui_settle_ms));
+    // (now, stream opened, last press, settle)
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100000, 0, 0, 3000));
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100042, 100000, 0, 3000));
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(102999, 100000, 0, 3000));
+    CHECK(plat::CarPlayDaemon::requestUiCounts(103000, 100000, 0, 3000));
+    // A tap on the BMW icon right after CarPlay came up.
+    CHECK(plat::CarPlayDaemon::requestUiCounts(101200, 100000, 101000, 3000));
+    // An old press does not vouch for it.
+    CHECK(!plat::CarPlayDaemon::requestUiCounts(100042, 100000, 98000, 3000));
 }
 
 #ifndef _WIN32
@@ -3902,6 +4422,35 @@ TEST_CASE(daemonBoundsTheRamLogOnlyWhenStderrIsThatFile) {
     removeTempDir(dir);
 }
 
+// Issue #25: key presses are logged only while the log is kept ("Keep logs").
+TEST_CASE(daemonLogsKeysOnlyInTheKeptLog) {
+    const std::string dir = makeTempDir("daemon_key_log");
+    const char* const names[2] = {"/service.log", "/carplayd.log"};
+    for (int kept = 0; kept < 2; ++kept) {
+        const std::string path = dir + names[kept];
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.enable_input = true;
+        cfg.use_test_touch_udp = true;
+        cfg.test_touch_udp_port = 0U;
+        cfg.ram_log_path = dir + "/service.log";
+        {
+            const StderrRedirect redirect(path);
+            plat::CarPlayDaemon daemon(cfg);
+            REQUIRE(daemon.start());
+            const int64_t dl = plat::monotonicMillis() + 200;
+            while (plat::monotonicMillis() < dl) {
+                daemon.reactor().runOnce(10);
+            }
+            REQUIRE(daemon.inputBridge() != NULL);
+            daemon.inputBridge()->handleMflTelephone(true);
+            daemon.stop();
+        }
+        const bool logged = readWholeFile(path).find("wheel TEL: dropped") != std::string::npos;
+        CHECK_EQ(kept != 0, logged);
+    }
+    removeTempDir(dir);
+}
+
 // The states are the ones the iPhone sent on 2026-12-22 for a call that rang, was answered and ended.
 TEST_CASE(callAnsweredOnlyAfterTheCallIsPickedUp) {
     typedef carplay::bplist::Value Value;
@@ -3925,6 +4474,199 @@ TEST_CASE(callAnsweredOnlyAfterTheCallIsPickedUp) {
     }
     CHECK(!plat::callAnswered(Value::makeDict()));
     CHECK(!plat::callAnswered(Value::makeInt(1)));
+}
+
+int g_bus_opened = 0;
+carplay::platform::dbus_bool_raw stubThreadsInit() { return 1U; }
+void stubErrInit(plat::DbusErrorRaw*) {}
+plat::DbusConnection* stubNoBus(int, plat::DbusErrorRaw*) {
+    ++g_bus_opened;
+    return NULL;
+}
+
+// Issue #47: the car's Bluetooth is touched only with "Car speakers" on and the setting left on.
+TEST_CASE(daemonReleasesBluetoothMusicOnlyWithCarSpeakers) {
+    plat::DbusApi api;
+    api.threads_init_default = &stubThreadsInit;
+    api.error_init = &stubErrInit;
+    api.error_free = &stubErrInit;
+    api.bus_get_private = &stubNoBus;
+    carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+    for (int i = 0; i < 4; ++i) {
+        const std::string dir = makeTempDir("daemon_bt_music");
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.own_audio_source = (i & 1) != 0;
+        cfg.release_bt_music = (i & 2) != 0;
+        g_bus_opened = 0;
+        {
+            plat::CarPlayDaemon daemon(cfg);
+            daemon.setBtMusicDbusForTest(&api);
+            daemon.onCommand(*fake_sess, "modesChanged", carplay::bplist::Value::makeDict());
+            daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
+        }  // joins the worker
+        CHECK_EQ(i == 3 ? 1 : 0, g_bus_opened);
+        removeTempDir(dir);
+    }
+}
+
+#ifndef _WIN32
+struct BtDropState {
+    plat::Mutex mu;
+    std::vector<std::string> requests;
+};
+
+BtDropState* g_bt_drop = NULL;
+
+plat::DbusConnection* btDropBusGet(int, plat::DbusErrorRaw*) {
+    return reinterpret_cast<plat::DbusConnection*>(g_bt_drop);
+}
+void btDropNoopConn(plat::DbusConnection*) {}
+void btDropNoopConnBool(plat::DbusConnection*, plat::dbus_bool_raw) {}
+plat::DbusMessage* btDropNewCall(const char*, const char*, const char*, const char* method) {
+    return reinterpret_cast<plat::DbusMessage*>(new std::string(method));
+}
+void btDropUnref(plat::DbusMessage* m) { delete reinterpret_cast<std::string*>(m); }
+plat::DbusMessage* btDropSend(plat::DbusConnection*, plat::DbusMessage* m, int, plat::DbusErrorRaw*) {
+    plat::LockGuard g(g_bt_drop->mu);
+    g_bt_drop->requests.push_back(*reinterpret_cast<std::string*>(m));
+    return NULL;  // no answer: the request itself still counts
+}
+
+class AnswerRouteRunner : public plat::AudioRouteRunner {
+public:
+    explicit AnswerRouteRunner(bool refuse) : refuse_(refuse) {}
+    virtual plat::AudioRouteResult run(bool build, uint16_t, std::string&) {
+        return (build && refuse_) ? plat::kAudioRouteRefused : plat::kAudioRouteGranted;
+    }
+private:
+    bool refuse_;
+};
+
+// Issue #51: with Car speakers the phone's Bluetooth is dropped once, and never after the car
+// refused its speakers.
+TEST_CASE(daemonDropsBluetoothUnlessTheCarRefusedItsSpeakers) {
+    plat::DbusApi api;
+    api.threads_init_default = &stubThreadsInit;
+    api.error_init = &stubErrInit;
+    api.error_free = &stubErrInit;
+    api.bus_get_private = &btDropBusGet;
+    api.connection_set_exit_on_disconnect = &btDropNoopConnBool;
+    api.connection_close = &btDropNoopConn;
+    api.connection_unref = &btDropNoopConn;
+    api.connection_send_with_reply_and_block = &btDropSend;
+    api.message_new_method_call = &btDropNewCall;
+    api.message_unref = &btDropUnref;
+    for (int refuse = 0; refuse < 2; ++refuse) {
+        BtDropState st;
+        g_bt_drop = &st;
+        const std::string dir = makeTempDir("daemon_bt_drop");
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.enable_audio = true;
+        cfg.audio_over_bluetooth = false;
+        cfg.vmost_audio_route = true;
+        cfg.own_audio_source = true;
+        cfg.release_bt_music = true;
+        cfg.audio_config.media_device = "entertainment";
+        cfg.audio_config.alt_device = "carplay_alt";
+        cfg.settings_restart_file = plat::joinPath(dir, "restart");
+
+        AnswerRouteRunner runner(refuse != 0);
+        plat::CarPlayDaemon daemon(cfg);
+        daemon.setAudioRouteRunnerForTest(&runner);
+        daemon.setBtMusicDbusForTest(&api);
+        REQUIRE(daemon.start());
+        REQUIRE(daemon.audioRoutes() != NULL);
+        daemon.audioRoutes()->acquire(plat::kAudioRouteMedia);
+        const int64_t dl = plat::monotonicMillis() + (refuse != 0 ? 3000 : 300);
+        while (plat::monotonicMillis() < dl && !plat::pathExists(cfg.settings_restart_file)) {
+            daemon.reactor().runOnce(10);
+        }
+        CHECK_EQ(refuse != 0, plat::pathExists(cfg.settings_restart_file));
+        // Remembered, so that a wireless dongle does not turn the speakers on again at each start.
+        CHECK_EQ(refuse != 0, plat::pathExists(plat::joinPath(
+                                  cfg.data_dir, plat::contract::kSpeakersRefusedName)));
+
+        carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+        // The iPhone says it again later, when Bluetooth has come back: once per session is
+        // enough, or the car's Bluetooth would be dropped again and again.
+        for (int again = 0; again < 3; ++again) {
+            daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
+            const int64_t sent_by = plat::monotonicMillis() + 150;
+            while (plat::monotonicMillis() < sent_by) {
+                daemon.reactor().runOnce(10);
+            }
+        }
+        {
+            plat::LockGuard g(st.mu);
+            CHECK_EQ(refuse != 0 ? 0U : 1U, static_cast<unsigned>(st.requests.size()));
+        }
+        // The next session asks again.
+        daemon.onSessionEnded(*fake_sess);
+        daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
+        daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
+        daemon.stop();  // joins the worker
+        REQUIRE(st.requests.size() == (refuse != 0 ? 0U : 2U));
+        if (refuse == 0) {
+            CHECK_EQ(std::string("BtApplDevDisconnectAllReq"), st.requests[0]);
+        }
+        g_bt_drop = NULL;
+        removeTempDir(dir);
+    }
+}
+#endif
+
+TEST_CASE(daemonLogsModesAndDisableBluetoothWithoutMacs) {
+    typedef carplay::bplist::Value Value;
+    const std::string dir = makeTempDir("daemon_cmd_log");
+    plat::CarPlayDaemon daemon(quietDaemonConfig(dir));
+    carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+    g_captured_logs.clear();
+    plat::setLogSink(&captureLog, NULL);
+
+    Value audio = Value::makeDict();
+    audio.set("resourceID", Value::makeInt(2));
+    audio.set("entity", Value::makeInt(1));
+    Value call = Value::makeDict();
+    call.set("appStateID", Value::makeInt(2));
+    call.set("state", Value::makeBool(true));
+    Value modes = Value::makeDict();
+    modes.set("resources", Value::makeArray(Value::Array(1U, audio)));
+    modes.set("appStates", Value::makeArray(Value::Array(1U, call)));
+    daemon.onCommand(*fake_sess, "modesChanged", modes);
+    daemon.onCommand(*fake_sess, "modesChanged", modes);  // the same again: not logged
+    daemon.onCommand(*fake_sess, "duckAudio", modes);
+
+    const char* macs[3] = {"AA:bb:0C:dd:EE:0f", "aa-bb-0c-dd-ee-0f", "AABB0CDDEE0F"};
+    for (int i = 0; i < 3; ++i) {
+        Value off = Value::makeDict();
+        off.set("deviceID", Value::makeString(macs[i]));
+        const uint8_t raw[6] = {0xaaU, 0xbbU, 0x0cU, 0xddU, 0xeeU, 0x0fU};
+        off.set("raw", Value::makeData(raw, sizeof(raw)));
+        off.set("note", Value::makeString("line\nbreak 0123456789abcdef"));
+        daemon.onCommand(*fake_sess, "disableBluetooth", off);
+    }
+    // Hostile sizes stay within one log line.
+    Value deep = Value::makeInt(1);
+    for (int i = 0; i < 40; ++i) {
+        deep = Value::makeArray(Value::Array(3U, i < 8 ? deep : Value(deep.asArray()[0])));
+    }
+    Value big = Value::makeDict();
+    big.set("deep", deep);
+    big.set("long", Value::makeString(std::string(5000U, 'x')));
+    daemon.onCommand(*fake_sess, "disableBluetooth", big);
+    plat::setLogSink(NULL, NULL);
+
+    REQUIRE(g_captured_logs.size() == 5U);
+    CHECK_EQ(std::string("modesChanged {resources=[{resourceID=2, entity=1}], "
+                         "appStates=[{appStateID=2, state=true}]}"),
+             g_captured_logs[0]);
+    for (size_t i = 1U; i < 4U; ++i) {
+        CHECK_EQ(std::string("disableBluetooth {deviceID=<mac>, raw=<6 bytes>, "
+                             "note=line?break 0123456789abcdef}"),
+                 g_captured_logs[i]);
+    }
+    CHECK(g_captured_logs[4].size() < plat::kLogMaxMessage);
+    removeTempDir(dir);
 }
 
 TEST_CASE(daemonReportsLongestReactorCallbackAndWritesBreadcrumbs) {
@@ -4084,6 +4826,1004 @@ TEST_CASE(pdcMapKeyDriveModePopupAndAaCoexistence) {
 
     daemon.stop();
     removeTempDir(dir);
+}
+
+#if !defined(_WIN32) && defined(__linux__)
+struct VoiceCallRecord {
+    bool attach;
+    void* unit;
+    void* target;
+    uintptr_t fn_ptr;
+    intptr_t adj;
+    unsigned group;
+    unsigned subtype;
+};
+
+struct MockVoiceEnv {
+    bool on_hmi_thread;
+    bool return_null_unit;
+    bool bad_vtbl_layout;
+    bool missing_speech_sym;
+    bool missing_reg_sym;
+    bool missing_event_vtbl;
+    bool a4a_missing;
+    bool a4a_null_initially;
+    int get_proc_unit_calls;
+    int a4a_req_calls;
+    uint16_t event_group;
+    void* speech_inst;
+    void* a4a_target_obj;
+    void* event_vtbl[4];  // CHmiMFLControllerEvent's: offset to top, type info, functions
+    void* app_target;     // the app's own wheel key listener, kept out of `calls`
+    uintptr_t app_fn;
+    unsigned app_changes;
+    void* proc_unit_vtbl[16];
+    void* proc_unit_obj;
+    void* cache_vtbl[4];
+    void* cache_obj;
+    struct {
+        char pad[8];
+        void* inst;
+    } a4a_tls_entry;
+    int speech_dummy;
+    int a4a_dummy;
+    int a4a_dummy2;  // the session iDrive makes in place of the first
+    std::vector<VoiceCallRecord> calls;
+    // IDevCarFES, which holds the driving mode popup setting.
+    bool fes_present;
+    bool fes_popup_on;
+    int fes_req_calls;
+    int fes_avail_calls;
+    void* fes_cache_vtbl[4];
+    void* fes_cache_obj;
+    struct {
+        char pad[8];
+        void* inst;
+    } fes_tls_entry;
+    void* fes_dev_vtbl[24];
+    void* fes_dev_obj;
+
+    MockVoiceEnv()
+        : on_hmi_thread(false),
+          return_null_unit(false),
+          bad_vtbl_layout(false),
+          missing_speech_sym(false),
+          missing_reg_sym(false),
+          missing_event_vtbl(false),
+          a4a_missing(false),
+          a4a_null_initially(true),
+          get_proc_unit_calls(0),
+          a4a_req_calls(0),
+          event_group(0x1cffU),
+          speech_inst(&speech_dummy),
+          a4a_target_obj(&a4a_dummy),
+          app_target(NULL),
+          app_fn(0U),
+          app_changes(0U),
+          proc_unit_obj(NULL),
+          cache_obj(NULL),
+          speech_dummy(1),
+          a4a_dummy(2),
+          a4a_dummy2(3),
+          fes_present(false),
+          fes_popup_on(false),
+          fes_req_calls(0),
+          fes_avail_calls(0),
+          fes_cache_obj(NULL),
+          fes_dev_obj(NULL) {
+        memset(fes_cache_vtbl, 0, sizeof(fes_cache_vtbl));
+        memset(fes_tls_entry.pad, 0, sizeof(fes_tls_entry.pad));
+        fes_tls_entry.inst = NULL;
+        memset(fes_dev_vtbl, 0, sizeof(fes_dev_vtbl));
+        memset(event_vtbl, 0, sizeof(event_vtbl));
+        memset(proc_unit_vtbl, 0, sizeof(proc_unit_vtbl));
+        memset(cache_vtbl, 0, sizeof(cache_vtbl));
+        memset(a4a_tls_entry.pad, 0, sizeof(a4a_tls_entry.pad));
+        a4a_tls_entry.inst = NULL;
+    }
+};
+
+MockVoiceEnv* g_mock_voice = NULL;
+
+bool isIdriveVoiceTarget(const void* target) {
+    return target == &g_mock_voice->speech_dummy || target == &g_mock_voice->a4a_dummy ||
+           target == &g_mock_voice->a4a_dummy2;
+}
+
+void mockProcUnitRegister(void* unit,
+                          void* target,
+                          uintptr_t fn_ptr,
+                          intptr_t adj,
+                          unsigned group,
+                          unsigned subtype) {
+    if (g_mock_voice != NULL && !isIdriveVoiceTarget(target)) {
+        CHECK(g_mock_voice->on_hmi_thread);
+        CHECK(g_mock_voice->app_target == NULL);
+        CHECK_EQ(static_cast<unsigned>(g_mock_voice->event_group), group);
+        CHECK_EQ(0xFFFFU, subtype);
+        CHECK(adj == 0);
+        g_mock_voice->app_target = target;
+        g_mock_voice->app_fn = fn_ptr;
+        ++g_mock_voice->app_changes;
+        return;
+    }
+    if (g_mock_voice != NULL) {
+        VoiceCallRecord rec;
+        rec.attach = true;
+        rec.unit = unit;
+        rec.target = target;
+        rec.fn_ptr = fn_ptr;
+        rec.adj = adj;
+        rec.group = group;
+        rec.subtype = subtype;
+        g_mock_voice->calls.push_back(rec);
+    }
+}
+
+void mockProcUnitUnregister(void* unit,
+                            void* target,
+                            uintptr_t fn_ptr,
+                            intptr_t adj,
+                            unsigned group,
+                            unsigned subtype) {
+    if (g_mock_voice != NULL && !isIdriveVoiceTarget(target)) {
+        CHECK_EQ(g_mock_voice->app_target, target);
+        CHECK(g_mock_voice->app_fn == fn_ptr);
+        g_mock_voice->app_target = NULL;
+        ++g_mock_voice->app_changes;
+        return;
+    }
+    if (g_mock_voice != NULL) {
+        VoiceCallRecord rec;
+        rec.attach = false;
+        rec.unit = unit;
+        rec.target = target;
+        rec.fn_ptr = fn_ptr;
+        rec.adj = adj;
+        rec.group = group;
+        rec.subtype = subtype;
+        g_mock_voice->calls.push_back(rec);
+    }
+}
+
+void mockProcUnitWrongSlot(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) {
+    // Must never be called when vtable layout check rejects the slot.
+    if (g_mock_voice != NULL) {
+        VoiceCallRecord rec;
+        rec.attach = false;
+        rec.unit = NULL;
+        rec.target = NULL;
+        rec.fn_ptr = 0xdeadbeefU;
+        rec.adj = 0;
+        rec.group = 0U;
+        rec.subtype = 0U;
+        g_mock_voice->calls.push_back(rec);
+    }
+}
+
+void* mockGetHmiProcUnit() {
+    if (g_mock_voice == NULL) {
+        return NULL;
+    }
+    ++g_mock_voice->get_proc_unit_calls;
+    if (!g_mock_voice->on_hmi_thread || g_mock_voice->return_null_unit) {
+        return NULL;
+    }
+    return &g_mock_voice->proc_unit_obj;
+}
+
+void* mockGetCacheEntry(void* cache) {
+    // The thread that brings the driving mode has an entry here, so that a request is within reach.
+    if (g_mock_voice != NULL && cache == &g_mock_voice->fes_cache_obj) {
+        return &g_mock_voice->fes_tls_entry;
+    }
+    if (g_mock_voice == NULL || cache != &g_mock_voice->cache_obj) {
+        return NULL;
+    }
+    if (!g_mock_voice->on_hmi_thread) {
+        return NULL;
+    }
+    return &g_mock_voice->a4a_tls_entry;
+}
+
+void* mockCacheByName(const char* name) {
+    if (g_mock_voice != NULL && name != NULL && strcmp(name, "IDevCarFES") == 0) {
+        return g_mock_voice->fes_present ? &g_mock_voice->fes_cache_obj : NULL;
+    }
+    if (g_mock_voice == NULL || name == NULL || strcmp(name, "IDevA4AVoiceSession") != 0) {
+        return NULL;
+    }
+    if (g_mock_voice->a4a_missing) {
+        return NULL;
+    }
+    return &g_mock_voice->cache_obj;
+}
+
+void mockRequestA4A(void* entry) {
+    if (g_mock_voice == NULL || entry != &g_mock_voice->a4a_tls_entry) {
+        return;
+    }
+    // iDrive's request<T>() can wait on a semaphore and reach abort(): the app must never call it.
+    ++g_mock_voice->a4a_req_calls;
+}
+
+/// As iDrive's request<IDevCarFES>() does when all goes well: it makes the device. Must never run.
+void mockRequestFes(void* entry) {
+    if (g_mock_voice == NULL || entry != &g_mock_voice->fes_tls_entry) {
+        return;
+    }
+    ++g_mock_voice->fes_req_calls;
+    g_mock_voice->fes_tls_entry.inst = &g_mock_voice->fes_dev_obj;
+}
+
+bool mockFesIsPopupAvailable(const void* dev) {
+    if (g_mock_voice == NULL || dev != &g_mock_voice->fes_dev_obj) {
+        return false;
+    }
+    ++g_mock_voice->fes_avail_calls;
+    return g_mock_voice->fes_popup_on;
+}
+
+/// One wheel key as iDrive's dispatcher hands it to the app, on iDrive's own thread.
+void wheelKeyEvent(MockVoiceEnv& venv, unsigned key, bool down, bool held, bool other_class = false) {
+    if (venv.app_target == NULL) {
+        return;
+    }
+    char event[0x40];
+    memset(event, 0, sizeof(event));
+    const void* const vptr = other_class ? &venv.event_vtbl[3] : &venv.event_vtbl[2];
+    memcpy(event, &vptr, sizeof(vptr));
+    const uint32_t key32 = key;
+    memcpy(event + 0x18, &key32, sizeof(key32));
+    event[0x1c] = down ? 1 : 0;
+    event[0x24] = held ? 1 : 0;
+    void (*handler)(void*, const void*) = NULL;
+    memcpy(&handler, &venv.app_fn, sizeof(handler));
+    venv.on_hmi_thread = true;
+    handler(venv.app_target, event);
+    venv.on_hmi_thread = false;
+}
+
+void voiceKeyPress(MockVoiceEnv& venv) {
+    wheelKeyEvent(venv, 0x3aU, true, false);
+}
+
+void checkVoiceCalls(MockVoiceEnv& venv, bool attach) {
+    REQUIRE(venv.calls.size() == static_cast<size_t>(2U));
+    CHECK_EQ(attach, venv.calls[0].attach);
+    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+    CHECK_EQ(attach, venv.calls[1].attach);
+    CHECK_EQ(venv.a4a_target_obj, venv.calls[1].target);
+    for (size_t i = 0U; i < 2U; ++i) {
+        CHECK(venv.calls[i].adj == 0);
+        CHECK_EQ(static_cast<unsigned>(0x1cffU), venv.calls[i].group);
+        CHECK_EQ(static_cast<unsigned>(0xFFFFU), venv.calls[i].subtype);
+    }
+    venv.calls.clear();
+}
+
+void mockSpeechOnMfl() {}
+void mockA4AOnMfl() {}
+
+void* mockResolveVoiceSym(const char* name) {
+    if (g_mock_voice == NULL || name == NULL) {
+        return NULL;
+    }
+    if (strcmp(name, "_Z14getHmiProcUnitv") == 0) {
+        void* p = NULL;
+        void* (*fn)() = &mockGetHmiProcUnit;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN22CHmiMFLControllerEvent10EVENTGROUPE") == 0) {
+        return &g_mock_voice->event_group;
+    }
+    if (strcmp(name, "_ZTV22CHmiMFLControllerEvent") == 0) {
+        return g_mock_voice->missing_event_vtbl ? NULL : g_mock_voice->event_vtbl;
+    }
+    if (strcmp(name, "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent") == 0) {
+        if (g_mock_voice->missing_speech_sym) {
+            return NULL;
+        }
+        void* p = NULL;
+        void (*fn)() = &mockSpeechOnMfl;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN16TDeviceSingletonIN6Speech25CDevControllerInteractionEE11s_pInstanceE") == 0) {
+        return &g_mock_voice->speech_inst;
+    }
+    if (strcmp(name, "_ZN12CHmiProcUnit15doRegisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt") == 0) {
+        if (g_mock_voice->missing_reg_sym) {
+            return NULL;
+        }
+        void* p = NULL;
+        void (*fn)(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) = &mockProcUnitRegister;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN12CHmiProcUnit17doUnregisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt") == 0) {
+        void* p = NULL;
+        void (*fn)(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) = &mockProcUnitUnregister;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN19CDevA4AVoiceSession10onMFLEventEPK9CHmiEvent") == 0) {
+        if (g_mock_voice->a4a_missing) {
+            return NULL;
+        }
+        void* p = NULL;
+        void (*fn)() = &mockA4AOnMfl;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc") == 0) {
+        void* p = NULL;
+        void* (*fn)(const char*) = &mockCacheByName;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI19IDevA4AVoiceSessionEEvv") == 0) {
+        void* p = NULL;
+        void (*fn)(void*) = &mockRequestA4A;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI10IDevCarFESEEvv") == 0) {
+        void* p = NULL;
+        void (*fn)(void*) = &mockRequestFes;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (strcmp(name, "_ZThn28_NK10CDevCarFES16isPopupAvailableEv") == 0) {
+        if (!g_mock_voice->fes_present) {
+            return NULL;
+        }
+        void* p = NULL;
+        bool (*fn)(const void*) = &mockFesIsPopupAvailable;
+        memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    return NULL;
+}
+
+void initMockVoiceEnv(MockVoiceEnv& venv) {
+    void (*reg_fn)(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) =
+        venv.bad_vtbl_layout ? &mockProcUnitWrongSlot : &mockProcUnitRegister;
+    void (*unreg_fn)(void*, void*, uintptr_t, intptr_t, unsigned, unsigned) =
+        &mockProcUnitUnregister;
+    memcpy(&venv.proc_unit_vtbl[9], &reg_fn, sizeof(reg_fn));
+    memcpy(&venv.proc_unit_vtbl[10], &unreg_fn, sizeof(unreg_fn));
+    venv.proc_unit_obj = venv.proc_unit_vtbl;
+
+    void* (*get_entry)(void*) = &mockGetCacheEntry;
+    memcpy(&venv.cache_vtbl[2], &get_entry, sizeof(get_entry));
+    venv.cache_obj = venv.cache_vtbl;
+    venv.a4a_tls_entry.inst = venv.a4a_null_initially ? NULL : venv.a4a_target_obj;
+
+    memcpy(&venv.fes_cache_vtbl[2], &get_entry, sizeof(get_entry));
+    venv.fes_cache_obj = venv.fes_cache_vtbl;
+    bool (*avail_fn)(const void*) = &mockFesIsPopupAvailable;
+    memcpy(&venv.fes_dev_vtbl[23], &avail_fn, sizeof(avail_fn));
+    venv.fes_dev_obj = venv.fes_dev_vtbl;
+}
+
+std::string readAppLogText(const std::string& dir) {
+    std::vector<uint8_t> bytes;
+    if (plat::readFileBounded(dir + "/app.log", 65536U, bytes) != plat::kFileReadOk) {
+        return std::string();
+    }
+    return std::string(reinterpret_cast<const char*>(&bytes[0]), bytes.size());
+}
+
+void writeDaemonState(const std::string& state_file, const char* state, int overlay) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s %d %d\n", state, static_cast<int>(getpid()), overlay);
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(buf), strlen(buf)));
+}
+#endif
+
+TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
+#if !defined(_WIN32) && defined(__linux__)
+    const std::string so_path = siblingBinaryPath("libEntryCarPlay.so");
+    void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    SetApiFn set_api = NULL;
+    void* sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(sym != NULL);
+    memcpy(&set_api, &sym, sizeof(set_api));
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+
+    const std::string dir = makeTempDir("hmi_voice_listener");
+    const std::string state_file = dir + "/state";
+    const std::string version_file = dir + "/version";
+    const char ver[] = "202207190806\n";
+    REQUIRE(plat::writeFileAtomic(version_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+    MockBmwEnv mock_env;
+    g_mock_bmw = &mock_env;
+    plat::BmwFrameworkApi api;
+    initMockFrameworkApi(api, mock_env);
+
+    MockVoiceEnv venv;
+    initMockVoiceEnv(venv);
+    g_mock_voice = &venv;
+
+    plat::VoiceListenerTestApi vapi;
+    vapi.version_file = version_file.c_str();
+    vapi.resolve_sym = &mockResolveVoiceSym;
+    plat::EntryCarPlayTestOptions opts;
+    opts.voice_api = &vapi;
+    set_api(&api, dir.c_str(), "test-voice-ctrl", state_file.c_str(), &opts);
+
+    int dummy = 0;
+    void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app != NULL);
+    void** vtbl = *reinterpret_cast<void***>(app);
+    bool (*on_init_hook)(void*) = NULL;
+    void (*on_finalize_hook)(void*) = NULL;
+    memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+    memcpy(&on_finalize_hook, &vtbl[23], sizeof(on_finalize_hook));
+
+    // Only onInit runs on iDrive's CHmiAppProcUnit thread; posted tasks and RHMI callbacks do not.
+    venv.on_hmi_thread = true;
+    REQUIRE(on_init_hook(app));
+    venv.on_hmi_thread = false;
+
+    CHECK_EQ(1, venv.get_proc_unit_calls);
+    CHECK_EQ(0, venv.a4a_req_calls);
+    CHECK(readAppLogText(dir).find("voice_key: ready") != std::string::npos);
+    CHECK(readAppLogText(dir).find("listening=1") != std::string::npos);
+    // iDrive makes its A4A session only after onInit: it is still found at the first press.
+    venv.a4a_tls_entry.inst = venv.a4a_target_obj;
+
+    REQUIRE(mock_env.posted_runnables.size() >= 2U);
+    void* sub_run = mock_env.posted_runnables[0];
+    void* status_run = mock_env.posted_runnables[1];
+    invokeRunnableObj(sub_run);
+    REQUIRE(mock_env.cds_count >= 7U);
+    const plat::BmwActionDelegate* vis =
+        mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerVisible);
+    const plat::BmwActionDelegate* cp_focus =
+        mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerFocus);
+    REQUIRE(vis != NULL);
+    REQUIRE(cp_focus != NULL);
+
+    CHECK(venv.app_target != NULL);
+    CHECK_EQ(1U, venv.app_changes);
+    plat::BmwParcelStorage p_false;
+    memset(&p_false, 0, sizeof(p_false));
+    mockParcelCtorBool(&p_false, false);
+    plat::BmwParcelStorage p_true;
+    memset(&p_true, 0, sizeof(p_true));
+
+    // 1. CarPlay on screen: nothing changes until the voice key is pressed, then once.
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+    mockParcelCtorBool(&p_true, true);
+    vis->stub(vis->object, p_true);
+    mockParcelCtorBool(&p_true, true);
+    cp_focus->stub(cp_focus->object, p_true);
+    CHECK(venv.calls.empty());
+    wheelKeyEvent(venv, 0x3bU, true, false);        // another key
+    wheelKeyEvent(venv, 0x3aU, true, true);         // held
+    wheelKeyEvent(venv, 0x3aU, false, false);       // released
+    wheelKeyEvent(venv, 0x3aU, true, false, true);  // another kind of event
+    CHECK(venv.calls.empty());
+    voiceKeyPress(venv);
+    checkVoiceCalls(venv, false);
+    wheelKeyEvent(venv, 0x3aU, false, false);
+    voiceKeyPress(venv);
+    CHECK(venv.calls.empty());
+
+    // 2. A driving mode change with its popup leaves iDrive's listeners alone (2026-12-23 restart).
+    sendCds(mock_env, 6, "{\"mode\":3}");  // baseline
+    sendCds(mock_env, 6, "{\"mode\":4}");
+    sendCds(mock_env, 2, "{\"visibleContext\":1695}");
+    cp_focus->stub(cp_focus->object, p_false);
+    mockParcelCtorBool(&p_false, false);
+    invokeRunnableObj(status_run);
+    sendCds(mock_env, 6, "{\"mode\":3}");  // a second press of the switch
+    invokeRunnableObj(status_run);
+    CHECK(venv.calls.empty());
+    CHECK(readAppLogText(dir).find("drive mode 3 -> 4") != std::string::npos);
+    sendCds(mock_env, 2, "{\"visibleContext\":50004}");
+    mockParcelCtorBool(&p_true, true);
+    cp_focus->stub(cp_focus->object, p_true);
+    invokeRunnableObj(status_run);
+    CHECK(venv.calls.empty());
+
+    // 3. Every way off the screen: given back at the next press, not before; then set aside again.
+    for (int way = 0; way < 5; ++way) {
+        if (way == 0) {
+            vis->stub(vis->object, p_false);
+        } else if (way == 1) {
+            sendCds(mock_env, 0, "{\"gear\":2}");
+        } else if (way == 2) {
+            sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+        } else {
+            writeDaemonState(state_file, way == 3 ? "connected" : "idle", 0);
+            invokeRunnableObj(status_run);
+        }
+        CHECK(venv.calls.empty());
+        voiceKeyPress(venv);
+        checkVoiceCalls(venv, true);
+
+        if (way == 0) {
+            mockParcelCtorBool(&p_true, true);
+            vis->stub(vis->object, p_true);
+        } else if (way == 1) {  // out of reverse through park assist, as on the road
+            sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+            sendCds(mock_env, 0, "{\"gear\":5}");
+            sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+        } else if (way == 2) {
+            sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+        } else {
+            writeDaemonState(state_file, "connected", 1);
+        }
+        invokeRunnableObj(status_run);
+        CHECK(venv.calls.empty());
+        voiceKeyPress(venv);
+        checkVoiceCalls(venv, false);
+    }
+
+    // 4. iDrive replaced its speech object: the old one is not registered again.
+    writeDaemonState(state_file, "connected", 0);
+    invokeRunnableObj(status_run);
+    venv.speech_inst = NULL;
+    voiceKeyPress(venv);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+    CHECK(venv.calls[0].attach);
+    CHECK_EQ(venv.a4a_target_obj, venv.calls[0].target);
+    venv.calls.clear();
+    venv.speech_inst = &venv.speech_dummy;
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+    voiceKeyPress(venv);
+    checkVoiceCalls(venv, false);
+
+    // 4b. iDrive replaced its A4A session while it was set aside: the old one is not registered again,
+    // and the new one is set aside at the next press on CarPlay.
+    writeDaemonState(state_file, "connected", 0);
+    invokeRunnableObj(status_run);
+    venv.a4a_target_obj = &venv.a4a_dummy2;
+    venv.a4a_tls_entry.inst = venv.a4a_target_obj;
+    voiceKeyPress(venv);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+    CHECK(venv.calls[0].attach);
+    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+    venv.calls.clear();
+    voiceKeyPress(venv);
+    CHECK(venv.calls.empty());
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+    voiceKeyPress(venv);
+    checkVoiceCalls(venv, false);
+
+    // 4c. The A4A session is gone when the listeners are given back: nothing is registered for it.
+    writeDaemonState(state_file, "connected", 0);
+    invokeRunnableObj(status_run);
+    venv.a4a_tls_entry.inst = NULL;
+    voiceKeyPress(venv);
+    REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+    CHECK(venv.calls[0].attach);
+    CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+    venv.calls.clear();
+    venv.a4a_tls_entry.inst = venv.a4a_target_obj;
+    voiceKeyPress(venv);
+    CHECK(venv.calls.empty());
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+    voiceKeyPress(venv);
+    checkVoiceCalls(venv, false);
+
+    // 5. appOnFinalize takes the app's own listener off and gives both back; a late poll does nothing.
+    venv.on_hmi_thread = true;
+    on_finalize_hook(app);
+    venv.on_hmi_thread = false;
+    checkVoiceCalls(venv, true);
+    CHECK(venv.app_target == NULL);
+    invokeRunnableObj(status_run);
+    info->destroy(app);
+    CHECK(venv.calls.empty());
+    CHECK_EQ(2U, venv.app_changes);
+
+    // 6. destroyApp without appOnFinalize does the same, and iDrive can make the app again. The
+    // second time it is torn down on a thread whose instance cache has no A4A entry: the session
+    // cannot be checked there, so it is not registered again. The speech listener, a plain
+    // singleton, is.
+    for (int round = 0; round < 2; ++round) {
+        mock_env.posted_runnables.clear();
+        venv.get_proc_unit_calls = 0;
+        void* again = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(again != NULL);
+        void** again_vtbl = *reinterpret_cast<void***>(again);
+        memcpy(&on_init_hook, &again_vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(again));
+        venv.on_hmi_thread = false;
+        CHECK_EQ(1, venv.get_proc_unit_calls);
+        CHECK(venv.app_target != NULL);
+        REQUIRE(mock_env.posted_runnables.size() >= 2U);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        voiceKeyPress(venv);
+        checkVoiceCalls(venv, false);
+        venv.on_hmi_thread = round == 0;
+        info->destroy(again);
+        venv.on_hmi_thread = false;
+        if (round == 0) {
+            checkVoiceCalls(venv, true);
+        } else {
+            REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+            CHECK(venv.calls[0].attach);
+            CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+            venv.calls.clear();
+        }
+        CHECK(venv.app_target == NULL);
+    }
+    CHECK_EQ(0, venv.a4a_req_calls);
+
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_voice = NULL;
+    g_mock_bmw = NULL;
+    dlclose(handle);
+    removeTempDir(dir);
+#endif
+}
+
+TEST_CASE(driveModePopupReadNeverAsksIdriveForTheDevice) {
+#if !defined(_WIN32) && defined(__linux__)
+    const std::string so_path = siblingBinaryPath("libEntryCarPlay.so");
+    void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    SetApiFn set_api = NULL;
+    void* sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(sym != NULL);
+    memcpy(&set_api, &sym, sizeof(set_api));
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+
+    const std::string dir = makeTempDir("hmi_drive_mode_popup");
+    const std::string state_file = dir + "/state";
+    const std::string version_file = dir + "/version";
+    const char ver[] = "202207190806\n";
+    REQUIRE(plat::writeFileAtomic(version_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+    MockBmwEnv mock_env;
+    g_mock_bmw = &mock_env;
+    plat::BmwFrameworkApi api;
+    initMockFrameworkApi(api, mock_env);
+
+    MockVoiceEnv venv;
+    venv.fes_present = true;
+    initMockVoiceEnv(venv);
+    g_mock_voice = &venv;
+
+    plat::VoiceListenerTestApi vapi;
+    vapi.version_file = version_file.c_str();
+    vapi.resolve_sym = &mockResolveVoiceSym;
+    plat::EntryCarPlayTestOptions opts;
+    opts.voice_api = &vapi;
+    set_api(&api, dir.c_str(), "test-drive-popup", state_file.c_str(), &opts);
+
+    int dummy = 0;
+    void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app != NULL);
+    void** vtbl = *reinterpret_cast<void***>(app);
+    bool (*on_init_hook)(void*) = NULL;
+    memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+    venv.on_hmi_thread = true;
+    REQUIRE(on_init_hook(app));
+    venv.on_hmi_thread = false;
+    REQUIRE(mock_env.posted_runnables.size() >= 2U);
+    invokeRunnableObj(mock_env.posted_runnables[0]);
+    REQUIRE(mock_env.cds_count >= 7U);
+
+    // 1. iDrive has not made the device: the app does not ask for it and reads nothing.
+    sendCds(mock_env, 6, "{\"mode\":3}");  // baseline
+    sendCds(mock_env, 6, "{\"mode\":4}");
+    CHECK_EQ(0, venv.fes_req_calls);
+    CHECK_EQ(0, venv.fes_avail_calls);
+    CHECK(venv.fes_tls_entry.inst == NULL);
+    std::string log = readAppLogText(dir);
+    CHECK_EQ(static_cast<size_t>(1U), countText(log, "drive mode popup: setting=-1 forced=-1"));
+    // What a crash is read by: the change is logged before the read, its result after.
+    const size_t change_at = log.find("drive mode 3 -> 4");
+    const size_t read_at = log.find("drive mode popup: setting=-1 forced=-1");
+    const size_t room_at = log.find("drive mode 4: CarPlay makes room for iDrive's popup");
+    REQUIRE(change_at != std::string::npos);
+    REQUIRE(read_at != std::string::npos);
+    REQUIRE(room_at != std::string::npos);
+    CHECK(change_at < read_at);
+    CHECK(read_at < room_at);
+
+    // 2. iDrive made the device itself: the setting is read from it.
+    venv.fes_tls_entry.inst = &venv.fes_dev_obj;
+    sendCds(mock_env, 6, "{\"mode\":5}");
+    CHECK_EQ(1, venv.fes_avail_calls);
+    venv.fes_popup_on = true;
+    sendCds(mock_env, 6, "{\"mode\":4}");
+    CHECK_EQ(2, venv.fes_avail_calls);
+    log = readAppLogText(dir);
+    CHECK_EQ(static_cast<size_t>(1U), countText(log, "drive mode popup: setting=0 forced=-1"));
+    CHECK_EQ(static_cast<size_t>(1U), countText(log, "drive mode popup: setting=1 forced=-1"));
+
+    // 3. Another firmware's device, with something else in that slot: left alone.
+    venv.fes_dev_vtbl[23] = NULL;
+    sendCds(mock_env, 6, "{\"mode\":5}");
+    CHECK_EQ(2, venv.fes_avail_calls);
+    CHECK_EQ(static_cast<size_t>(2U),
+             countText(readAppLogText(dir), "drive mode popup: setting=-1 forced=-1"));
+    CHECK_EQ(0, venv.fes_req_calls);
+
+    info->destroy(app);
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_voice = NULL;
+    g_mock_bmw = NULL;
+    dlclose(handle);
+    removeTempDir(dir);
+#endif
+}
+
+TEST_CASE(hmiVoiceListenerLogsEachFailurePathOnce) {
+#if !defined(_WIN32) && defined(__linux__)
+    const std::string so_path = siblingBinaryPath("libEntryCarPlay.so");
+    void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    SetApiFn set_api = NULL;
+    void* sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(sym != NULL);
+    memcpy(&set_api, &sym, sizeof(set_api));
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+
+    // Subcase A: missing required symbols -> logged once with names, not repeated.
+    {
+        const std::string dir = makeTempDir("hmi_voice_fail_sym");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "202207190806\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        venv.missing_speech_sym = true;
+        venv.missing_reg_sym = true;
+        venv.missing_event_vtbl = true;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-fsym", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        writeDaemonState(state_file, "connected", 0);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U), countText(log, "voice_key: unavailable; missing symbols:"));
+        CHECK(log.find("Speech::CDevControllerInteraction::onMFLControllerEvent") != std::string::npos);
+        CHECK(log.find("CHmiProcUnit::doRegisterEvent") != std::string::npos);
+        CHECK(log.find("CHmiMFLControllerEvent vtable") != std::string::npos);
+        CHECK(venv.calls.empty());
+        CHECK_EQ(0U, venv.app_changes);
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    // Subcase B: getHmiProcUnit() returns NULL -> logged once, not repeated.
+    {
+        const std::string dir = makeTempDir("hmi_voice_fail_null");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "202207190806\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        venv.return_null_unit = true;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-fnull", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        writeDaemonState(state_file, "connected", 0);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U),
+                 countText(log, "voice_key: unavailable; getHmiProcUnit() returned null"));
+        CHECK(venv.calls.empty());
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    // Subcase C: vtable mismatch -> refuses safely, never calls slot, logged once.
+    {
+        const std::string dir = makeTempDir("hmi_voice_fail_vtbl");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "202207190806\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        venv.bad_vtbl_layout = true;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-fvtbl", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        writeDaemonState(state_file, "connected", 0);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U),
+                 countText(log, "voice_key: unavailable; proc unit vtable layout mismatch"));
+        CHECK(venv.calls.empty());
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    // Subcase D: speech singleton NULL initially -> logged once across presses, then works when non-NULL;
+    // also a4a missing -> logged in ready line, does not block speech.
+    {
+        const std::string dir = makeTempDir("hmi_voice_null_inst");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "202207190806\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        venv.speech_inst = NULL;
+        venv.a4a_missing = true;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-ninst", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        writeDaemonState(state_file, "connected", 1);
+        invokeRunnableObj(mock_env.posted_runnables[1]);
+        voiceKeyPress(venv);
+        voiceKeyPress(venv);
+        CHECK(venv.calls.empty());
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U),
+                 countText(log, "voice_key: Speech::CDevControllerInteraction singleton is null"));
+        CHECK(log.find("missing CDevA4AVoiceSession::onMFLEvent") != std::string::npos);
+
+        // Once singleton appears, speech detaches cleanly.
+        venv.speech_inst = &venv.speech_dummy;
+        voiceKeyPress(venv);
+        REQUIRE(venv.calls.size() == static_cast<size_t>(1U));
+        CHECK(!venv.calls[0].attach);
+        CHECK_EQ(venv.speech_inst, venv.calls[0].target);
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    // Subcase E: pre-2019 firmware -> logs once, never calls getHmiProcUnit.
+    {
+        const std::string dir = makeTempDir("hmi_voice_pre2019");
+        const std::string state_file = dir + "/state";
+        const std::string ver_file = dir + "/version";
+        const char ver[] = "201811150004\n";
+        REQUIRE(plat::writeFileAtomic(ver_file, reinterpret_cast<const uint8_t*>(ver), strlen(ver)));
+
+        MockBmwEnv mock_env;
+        g_mock_bmw = &mock_env;
+        plat::BmwFrameworkApi api;
+        initMockFrameworkApi(api, mock_env);
+        MockVoiceEnv venv;
+        initMockVoiceEnv(venv);
+        g_mock_voice = &venv;
+
+        plat::VoiceListenerTestApi vapi;
+        vapi.version_file = ver_file.c_str();
+        vapi.resolve_sym = &mockResolveVoiceSym;
+        plat::EntryCarPlayTestOptions opts;
+        opts.voice_api = &vapi;
+        set_api(&api, dir.c_str(), "test-voice-pre19", state_file.c_str(), &opts);
+
+        int dummy = 0;
+        void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        void** vtbl = *reinterpret_cast<void***>(app);
+        bool (*on_init_hook)(void*) = NULL;
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        venv.on_hmi_thread = true;
+        REQUIRE(on_init_hook(app));
+        venv.on_hmi_thread = false;
+
+        CHECK_EQ(0, venv.get_proc_unit_calls);
+        const std::string log = readAppLogText(dir);
+        CHECK_EQ(static_cast<size_t>(1U), countText(log, "voice_key: pre-2019 firmware (20181115)"));
+        info->destroy(app);
+        removeTempDir(dir);
+    }
+
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_voice = NULL;
+    g_mock_bmw = NULL;
+    dlclose(handle);
+#endif
 }
 
 }  // namespace

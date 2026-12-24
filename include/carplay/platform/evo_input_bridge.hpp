@@ -9,7 +9,7 @@
 //   * submit*() methods are thread-safe and may be called from EvoKnob / EvoTouch worker
 //     threads; they enqueue under a Mutex and wake the Reactor via Reactor::post().
 //   * handle*(), setOwned(), setPictureStarted(), setPhoneToIdrive(), setDisplaySize(),
-//     onSessionEnded(), attach(), detach(), and the destructor run on the Reactor thread.
+//     setKeyLog(), onSessionEnded(), attach(), detach(), and the destructor run on the Reactor thread.
 //   * Lifetime: detach() clears every EvoKnob and EvoTouch callback through their quiescent
 //     barriers, so when detach() returns no worker thread is inside or can enter any submit*()
 //     of this bridge even if EvoKnob / EvoTouch workers are still running. ~EvoInputBridge()
@@ -57,6 +57,8 @@ public:
     virtual void onVolumeStep(unsigned /*steps*/, uint8_t /*direction*/) {}
     virtual void onVolumeLevel(const VolumeLevel& /*level*/) {}
     virtual void onAudioButton() {}
+    /// The wheel's telephone key was pressed and goes to the iPhone.
+    virtual void onTelephoneKey() {}
 };
 
 class EvoInputBridge : private TimerHandler {
@@ -78,6 +80,9 @@ public:
     /// An answered CarPlay call: the wheel's telephone key hangs up instead of answering.
     void setCallAnswered(bool answered) { call_answered_ = answered; }
     void onSessionEnded();
+    /// Log every key press and what became of it (off by default; the daemon turns it on while the
+    /// log is kept). Edges only; turns are added up over kTurnLogMs.
+    void setKeyLog(bool on);
 
     // Thread-safe submission (worker threads -> Reactor::post()).
     bool submitTouch(const TouchEventOut& ev);
@@ -91,6 +96,7 @@ public:
     bool submitVolumeStep(unsigned steps, uint8_t direction);
     bool submitVolumeLevel(const VolumeLevel& level);
     bool submitAudioButton();
+    bool submitDropped(const char* name, int delta, const char* why);
 
     // Reactor-thread direct handlers.
     void handleTouch(const TouchEventOut& ev);
@@ -105,6 +111,9 @@ public:
     bool owned() const { return owned_; }
     bool touchDown() const { return touch_down_; }
     const hid::KnobState& lastKnobState() const { return last_knob_state_; }
+
+    /// When a touch or a controller press last went to the phone (CLOCK_MONOTONIC ms), 0 = never.
+    uint64_t lastPressMs() const { return last_press_ms_; }
 
     uint64_t touchReportsSent() const { return touch_reports_sent_; }
     uint64_t knobReportsSent() const { return knob_reports_sent_; }
@@ -124,6 +133,7 @@ public:
     static const uint32_t kNudgeFirstRepeatMs = 500U;
     static const uint32_t kNudgeRepeatMs = 350U;
     static const uint32_t kNudgeMaxHoldMs = 5000U;
+    static const uint32_t kTurnLogMs = 2000U;
     typedef uint64_t (*MonoMsFn)();
     void setClockForTest(MonoMsFn fn) { now_ms_ = fn; }
 
@@ -143,7 +153,8 @@ private:
             kAudioButton = 7,
             kMflSkip = 8,
             kMflRotarySteps = 9,
-            kMflRotaryPress = 10
+            kMflRotaryPress = 10,
+            kDropped = 11
         };
         Type type;
         TouchEventOut touch;
@@ -153,6 +164,8 @@ private:
         bool skip_panel;
         CcsKey key;
         const char* name;
+        const char* why;
+        int delta;
         unsigned vol_steps;
         uint8_t vol_dir;
         VolumeLevel vol_level;
@@ -164,6 +177,8 @@ private:
               skip_panel(false),
               key(kCcsKeyNone),
               name(NULL),
+              why(NULL),
+              delta(0),
               vol_steps(0U),
               vol_dir(0U) {}
     };
@@ -181,15 +196,30 @@ private:
     static void volStepThunk(unsigned steps, uint8_t dir, void* user);
     static void volLevelThunk(const VolumeLevel& level, void* user);
     static void audioBtnThunk(void* user);
+    static void droppedThunk(const char* name, int delta, const char* why, void* user);
 
     bool enqueue(const QueuedItem& item);
     void drainQueue();
     void releaseHeldInputs(bool send_hid);
     virtual void onTimer(uint32_t timer_id);
-    void sendKnobState(const hid::KnobState& state);
-    void startNudge();
+    /// False only when the report could not be sent.
+    bool sendKnobState(const hid::KnobState& state);
+    bool startNudge();
     void cancelNudge();
     void armNudgeTimer(uint32_t delay_ms);
+
+    enum TurnSource { kTurnController = 0, kTurnWheel = 1, kTurnSources = 2 };
+    struct TurnLog {
+        unsigned right;
+        unsigned left;
+        const char* outcome;  // string literal, NULL = nothing to log
+        TurnLog() : right(0U), left(0U), outcome(NULL) {}
+    };
+    void logKey(const char* what, const char* outcome);
+    void logZbe3Presses(const hid::Zbe3Event& hw, const char* knob, const char* menu,
+                        const char* media, const char* com);
+    void logTurn(TurnSource source, int delta, const char* outcome);
+    void flushTurnLog();
 
     Reactor& reactor_;
     SessionServer& server_;
@@ -204,6 +234,7 @@ private:
 
     hid::TouchSlots touch_slots_;
     bool touch_down_;
+    uint64_t last_press_ms_;
     hid::KnobState last_knob_state_;
     int32_t tilt_x_;  // direction the controller is held in, 0/0 = centred
     int32_t tilt_y_;
@@ -223,6 +254,13 @@ private:
     bool mfl_rotary_press_down_;
     uint64_t mfl_rotary_press_down_ms_;
     MonoMsFn now_ms_;
+
+    bool key_log_;
+    uint8_t logged_dirs_;  // held keys already in the log
+    uint8_t logged_buttons_;
+    bool logged_push_;
+    TurnLog turn_log_[kTurnSources];
+    uint32_t turn_log_timer_;
 
     uint64_t touch_reports_sent_;
     uint64_t knob_reports_sent_;

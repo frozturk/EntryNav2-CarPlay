@@ -13,6 +13,7 @@
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/audio_rates.hpp"
 #include "carplay/platform/safe_mode.hpp"
+#include "carplay/platform/speakers_setting.hpp"
 
 namespace {
 
@@ -622,6 +623,9 @@ TEST_CASE(parsesCallGain) {
     const std::string conf = plat::joinPath(dir, "carplay.conf");
     plat::DaemonFileConfig defaults;
     CHECK_EQ(15U, defaults.call_gain_db);
+    // #51: the car's Bluetooth is left alone unless the owner asks for the drop.
+    CHECK(!defaults.release_bt_music);
+    CHECK(!plat::CarPlayDaemonConfig().release_bt_music);
     // The file alone changes no sound: main.cpp applies the gain in "Car speakers" mode only.
     plat::CarPlayDaemonConfig d;
     plat::applyDaemonFileConfig(defaults, d);
@@ -642,12 +646,48 @@ TEST_CASE(parsesCallGain) {
         }
     }
     CHECK(defaults.echo_cancel);
-    const std::string off = "echo_cancel=0\n";
+    const std::string off = "echo_cancel=0\nrelease_bt_music=0\n";
     REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(off.data()), off.size()));
     plat::DaemonFileConfig quiet;
     std::string why;
     CHECK(plat::loadDaemonConfigFile(conf, quiet, why));
     CHECK(!quiet.echo_cancel);
+    plat::applyDaemonFileConfig(quiet, d);
+    CHECK(!d.release_bt_music);
+    const std::string on = "release_bt_music=1\n";
+    REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(on.data()), on.size()));
+    plat::DaemonFileConfig drop;
+    CHECK(plat::loadDaemonConfigFile(conf, drop, why));
+    plat::applyDaemonFileConfig(drop, d);
+    CHECK(d.release_bt_music);
+    removeTempDir(dir);
+}
+
+// A wireless dongle sends calls and music through CarPlay only: with the iPhone's sound left on
+// the car's Bluetooth a call had no sound and the other person heard a growl.
+TEST_CASE(wirelessDongleTurnsCarSpeakersOn) {
+    namespace contract = plat::contract;
+    const std::string dir = makeTempDir("speakers_setting");
+    const std::string ticked = plat::joinPath(dir, contract::kSpeakersFlagName);
+    const std::string dongle = plat::joinPath(dir, contract::kDongleFlagName);
+    const std::string refused = plat::joinPath(dir, contract::kSpeakersRefusedName);
+    CHECK_EQ(static_cast<int>(plat::kSpeakersOff), static_cast<int>(plat::carSpeakersSetting(dir)));
+    REQUIRE(plat::writeFileAtomic(dongle, NULL, 0U));
+    CHECK_EQ(static_cast<int>(plat::kSpeakersForDongle),
+             static_cast<int>(plat::carSpeakersSetting(dir)));
+    // A car that does not give its speakers away is not asked at every start.
+    REQUIRE(plat::writeFileAtomic(refused, NULL, 0U));
+    CHECK_EQ(static_cast<int>(plat::kSpeakersOff), static_cast<int>(plat::carSpeakersSetting(dir)));
+    // The driver's own tick counts whatever happened before.
+    REQUIRE(plat::writeFileAtomic(ticked, NULL, 0U));
+    CHECK_EQ(static_cast<int>(plat::kSpeakersTicked),
+             static_cast<int>(plat::carSpeakersSetting(dir)));
+    plat::removeFile(dongle);
+    plat::removeFile(refused);
+    CHECK_EQ(static_cast<int>(plat::kSpeakersTicked),
+             static_cast<int>(plat::carSpeakersSetting(dir)));
+    plat::removeFile(ticked);
+    CHECK_EQ(static_cast<int>(plat::kSpeakersOff), static_cast<int>(plat::carSpeakersSetting(dir)));
     removeTempDir(dir);
 }
 

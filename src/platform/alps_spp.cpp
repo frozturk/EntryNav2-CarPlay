@@ -287,6 +287,7 @@ bool loadDbusApi(DbusApi& out,
     ok = ok && resolveDbusSym(lib, "dbus_connection_add_filter", out.connection_add_filter);
     ok = ok && resolveDbusSym(lib, "dbus_connection_remove_filter", out.connection_remove_filter);
     ok = ok && resolveDbusSym(lib, "dbus_connection_send", out.connection_send);
+    resolveDbusSym(lib, "dbus_connection_flush", out.connection_flush);
     ok = ok && resolveDbusSym(lib, "dbus_connection_send_with_reply_and_block",
                               out.connection_send_with_reply_and_block);
     ok = ok && resolveDbusSym(lib, "dbus_connection_read_write_dispatch",

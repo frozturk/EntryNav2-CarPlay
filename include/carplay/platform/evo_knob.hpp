@@ -168,6 +168,9 @@ public:
     typedef void (*VolumeCallback)(unsigned steps, uint8_t direction, void* user);
     typedef void (*VolumeLevelCallback)(const VolumeLevel& level, void* user);
     typedef void (*AudioButtonCallback)(void* user);
+    /// For the log only: a key press (`delta` 0) or controller turn (`delta` detents) that was not
+    /// passed on, and why. `name` and `why` are string literals.
+    typedef void (*DroppedCallback)(const char* name, int delta, const char* why, void* user);
 
     EvoKnob();
     ~EvoKnob();
@@ -184,6 +187,7 @@ public:
     void setVolumeCallback(VolumeCallback cb, void* user);
     void setVolumeLevelCallback(VolumeLevelCallback cb, void* user);
     void setAudioButtonCallback(AudioButtonCallback cb, void* user);
+    void setDroppedCallback(DroppedCallback cb, void* user);
 
     void setQueryOlderImmediately(bool immediate);
     void setApiOverride(const VmostApi* api);
@@ -227,6 +231,7 @@ private:
     void readOlderProtocol();
     void releaseHeldKeys(const char* why);
     void emitZbe3(const hid::Zbe3Event& hw);
+    void noteDropped(const char* name, int delta, bool phone_key);
 
     InputMode mode_;
     bool query_older_immediately_;
@@ -243,6 +248,7 @@ private:
     detail::EvoCallbackSlot<VolumeCallback> vol_slot_;
     detail::EvoCallbackSlot<VolumeLevelCallback> level_slot_;
     detail::EvoCallbackSlot<AudioButtonCallback> audio_btn_slot_;
+    detail::EvoCallbackSlot<DroppedCallback> dropped_slot_;
 
     mutable detail::EvoStateSync state_sync_;
     bool running_;

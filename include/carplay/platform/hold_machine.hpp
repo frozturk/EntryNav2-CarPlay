@@ -280,6 +280,9 @@ static const int kMediaPopupScreen = 2026;
 static const int kIncomingCallScreen = 510;
 // iDrive's "Active calls" page. While it has the focus a controller press ends the call (issue #24).
 static const int kActiveCallsScreen = 508;
+// iDrive's "Phone not connected" warning. The wheel's telephone key raises it over CarPlay, because
+// iDrive gets the key as well and the phone is not paired with the car (F20 log of 2026-12-22).
+static const int kPhoneWarningScreen = 666;
 
 class HoldIo {
 public:
@@ -296,6 +299,12 @@ public:
         (void)seconds;
         return false;
     }
+    /// The wheel's telephone key was forwarded to the iPhone this long ago.
+    virtual bool telKeyAge(long* seconds) {
+        (void)seconds;
+        return false;
+    }
+    virtual void removeTelKey() {}
     /// Called right before a control message that may let CarPlay's picture back on screen
     /// so iDrive's touchscreen can be turned off before the picture appears.
     virtual void pictureBack() {}
@@ -379,7 +388,6 @@ public:
 private:
     enum CallStep {
         kCallIdle = 0,
-        kCallAsked,       // event 52 sent, waiting for the focus
         kCallOwnPopup,    // our own popup is open over iDrive's call screen
         kCallAskedUnder   // event 52 sent under our popup, popup closed
     };
@@ -396,9 +404,11 @@ private:
     bool steppingAside(bool overlay) const;
     void callScreenTakesOver();
     bool callUp() const {
-        return in_call_ || screen_ == kIncomingCallScreen || call_step_ != kCallIdle;
+        return in_call_ || screen_ == kIncomingCallScreen || call_step_ != kCallIdle ||
+               phone_warning_;
     }
     bool ringStaysInCarPlay() const;
+    void notePhoneWarning();
     void stepCall(bool covered, long now);
     void updatePopupPeek(bool covered, bool overlay, long now);
     void letPictureBack();
@@ -447,11 +457,12 @@ private:
     bool in_call_;
     long call_end_;
     CallStep call_step_;
-    long call_step_at_;
+    long call_step_at_;   // -1 = the step was taken between polls: the next poll starts its clock
     int call_tries_;
     int ring_tries_;
     bool ring_attempt_;   // the attempt in progress began while it rang
     bool ring_refused_;   // iDrive keeps its answer / decline popup: let the driver see it
+    bool phone_warning_;  // iDrive's phone warning, raised by a key meant for CarPlay, is being closed
     long now_;  // of the latest call that carried a time
     int gear_;
     bool reverse_held_;

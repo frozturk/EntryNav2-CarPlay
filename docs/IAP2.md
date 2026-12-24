@@ -207,7 +207,7 @@ Accessory (HU)                                          iPhone (BT RFCOMM)
 |---|---|---|
 | `1` | RouteGuidanceState: 0 none, 1 set, 2 arrived, 3 loading, 4 locating, 5 rerouting, 6 proceed to route | shown in 1, 2, 5, 6; 0, 3 and 4 also come for a moment within a route |
 | `3` | CurrentRoadName | street when the maneuver has none |
-| `7` / `8` / `9` | DistanceRemaining to the **destination**: metres / text / units | log only |
+| `7` / `8` / `9` | DistanceRemaining to the **destination**: metres / text / units; rounded to 100 m, from 10 km on to 1 km | the way driven while `10` is absent |
 | `10` / `11` / `12` | Distance to the **next maneuver**: metres / text / units | cluster distance |
 | `13` | ManeuverCurrentList (u16 each; the first is the current one) | cluster arrow and street |
 | `15` | BeingShownInApp (flag, not an index) | not used |
@@ -218,6 +218,11 @@ left-hand), `9` junction type (u8: 0 intersection, 1 roundabout), `10` angles of
 (i16 each), `11` exit angle (i16 degrees, -180..180: 0 straight on, positive to the right, 1000 none).
 Each index is normally sent once per route; a repeated one replaces the first. Index 0 is the
 start marker (type 11), so the first list of a route is `[0, 1]`.
+
+On the way to the first turn the phone may leave out `10`..`12` (car log of 2026-12-22: 30 s, until 500 m
+before it). The cluster then shows the step length less the way driven, taken from `7`; if `7` is too
+coarse for that, no distance. If the phone sends no iAP2 message for 15 s during a route the subscription
+is repeated, and after 45 s the guidance is taken off the cluster (`GuidanceWatchdog`).
 
 Sources: Apple's `accessoryd` field names (`ACCNav_RGUpdate_*`) as documented by
 `luka-dev/mib2q-carplay-rgi` and `kamgurgul/mib2q-carplay`; behaviour in cars from

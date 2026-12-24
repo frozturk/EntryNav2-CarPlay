@@ -137,8 +137,16 @@ $(BUILD_DIR)/evo_%.o: src/platform/evo/%.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/mono_%.o: third_party/monocypher/%.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(PIC_FLAG) $(DEPFLAGS) -c $< -o $@
 
-$(DAEMON_BIN): src/daemon/main.cpp $(PLATFORM_LIB) $(CORE_LIB) $(PUBLIC_HDRS) | $(BUILD_DIR)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
+# carplayd defines semctl() for the car's libasound (#51, sem_guard.hpp). A library loaded with
+# dlopen() only sees symbols of the program that are in its dynamic symbol table: this one, no other.
+ifeq ($(TARGET_OS),linux)
+DAEMON_LDFLAGS := -Wl,--dynamic-list=src/daemon/carplayd.dynlist
+else
+DAEMON_LDFLAGS :=
+endif
+
+$(DAEMON_BIN): src/daemon/main.cpp src/daemon/carplayd.dynlist $(PLATFORM_LIB) $(CORE_LIB) $(PUBLIC_HDRS) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) $(DAEMON_LDFLAGS) -o $@
 
 # Helper that holds BMW's hands-free profile during a call. carplayd runs it from its own folder and
 # uses it only when bmw-call.conf is there too. Linux only; the car's library is dlopen()ed.

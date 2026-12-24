@@ -124,6 +124,7 @@ struct MockAlsaState {
     size_t close_count;
     size_t active_open_count;
     size_t busy_open_rejections;
+    std::vector<std::string> open_calls;  // every snd_pcm_open, failed ones too
     int fail_open_err;
     int fail_open_limit;  // < 0: every open fails; N > 0: only the next N opens fail
     int fail_set_params_err;
@@ -172,6 +173,7 @@ struct MockAlsaState {
         close_count = 0;
         active_open_count = 0;
         busy_open_rejections = 0;
+        open_calls.clear();
         fail_open_err = 0;
         fail_open_limit = -1;
         fail_set_params_err = 0;
@@ -207,6 +209,17 @@ struct MockAlsaState {
             }
         }
         return NULL;
+    }
+
+    size_t openCalls(const std::string& name) {
+        plat::LockGuard lock(mu);
+        size_t count = 0;
+        for (size_t i = 0; i < open_calls.size(); ++i) {
+            if (open_calls[i] == name) {
+                ++count;
+            }
+        }
+        return count;
     }
 
     size_t countByName(const std::string& name) {
@@ -281,6 +294,7 @@ int mockOpen(void** pcm, const char* name, int stream, int mode) {
     if (pcm == NULL || name == NULL) {
         return -EINVAL;
     }
+    st.open_calls.push_back(name);
     if (st.fail_open_err < 0 &&
         (st.fail_open_device.empty() || st.fail_open_device == name)) {
         const int err = st.fail_open_err;
@@ -2403,6 +2417,27 @@ public:
     plat::AudioRouteResult remove_result;
 };
 
+/// The car takes its time: a build is answered only after grant().
+class HeldRouteRunner : public MockRouteRunner {
+public:
+    HeldRouteRunner() : granted(false) {}
+    virtual plat::AudioRouteResult run(bool build, uint16_t route, std::string& detail) {
+        for (int i = 0; build && i < 2000 && !isGranted(); ++i) {
+            sleepMillis(5);
+        }
+        return MockRouteRunner::run(build, route, detail);
+    }
+    void grant() {
+        plat::LockGuard lock(mu);
+        granted = true;
+    }
+    bool isGranted() {
+        plat::LockGuard lock(mu);
+        return granted;
+    }
+    bool granted;
+};
+
 struct RouteCountCtx {
     MockRouteRunner* runner;
     bool build;
@@ -2433,7 +2468,7 @@ TEST_CASE(vmostMediaRouteBuiltBeforeOpenAndPrimaryRetriedWhileBusy) {
         plat::LockGuard lock(mockState().mu);
         mockState().fail_open_err = -EBUSY;
         mockState().fail_open_device = "entertainment";
-        mockState().fail_open_limit = 4;  // 2 attempts (2 ch, then 1 ch each)
+        mockState().fail_open_limit = 2;  // 2 attempts
     }
     MockRouteRunner runner;
     plat::AudioRouteManager routes(&runner);
@@ -2481,6 +2516,228 @@ TEST_CASE(vmostMediaRouteBuiltBeforeOpenAndPrimaryRetriedWhileBusy) {
     sink.stop();
     CHECK(routes.shutdown(2000U));
     CHECK_EQ(2U, static_cast<unsigned>(runner.snapshot().size()));
+}
+
+namespace {
+
+struct OpenFailuresCtx {
+    plat::EvoAudioSink* sink;
+    uint64_t min_count;
+};
+
+bool hasOpenFailures(void* ctx) {
+    OpenFailuresCtx* c = static_cast<OpenFailuresCtx*>(ctx);
+    return c->sink->stats().open_failures >= c->min_count;
+}
+
+struct RouteStateCtx {
+    plat::AudioRouteManager* routes;
+    uint16_t route;
+    plat::AudioRouteState state;
+};
+
+bool hasRouteState(void* ctx) {
+    RouteStateCtx* c = static_cast<RouteStateCtx*>(ctx);
+    return c->routes->state(c->route) == c->state;
+}
+
+}  // namespace
+
+TEST_CASE(routedDeviceIsNotTouchedBeforeTheCarGrantsTheRoute) {
+    // #51: Bluetooth music plays when CarPlay starts, so BMW's player has the sound device. An
+    // open that fails makes the car's alsa-lib remove the semaphore BMW's player shares with us,
+    // and the head unit restarts. Nothing is tried before the car has given the device to us.
+    mockState().reset();
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().fail_open_err = -EBUSY;
+        mockState().fail_open_device = "entertainment";
+    }
+    HeldRouteRunner runner;
+    plat::AudioRouteManager routes(&runner);
+    REQUIRE(routes.start());
+    plat::EvoAudioConfig cfg;
+    cfg.route_open_retry_ms = 20000U;
+    cfg.route_settle_ms = 800U;
+    plat::EvoAudioSink sink(makeMockApi(), cfg);
+    sink.setRouteManager(&routes, plat::kAudioRouteMedia, 0U);
+    REQUIRE(sink.start());
+    const plat::AudioStreamId media_id(100, "media");
+    const audio::AudioFormat fmt = lpcmFormat(48000U, 2U);
+    const int16_t pcm[4] = {1, 2, 3, 4};
+    sink.onAudioStarted(media_id, fmt, 0U);
+    for (int i = 0; i < 40; ++i) {
+        sink.onAudioPcm(media_id, fmt, pcm, 4U, static_cast<uint16_t>(i), 0U);
+        sleepMillis(10);
+    }
+    CHECK_EQ(static_cast<int>(plat::kRouteBuilding),
+             static_cast<int>(routes.state(plat::kAudioRouteMedia)));
+    CHECK_EQ(0U, static_cast<unsigned>(mockState().openCalls("entertainment")));
+    CHECK_EQ(0U, static_cast<unsigned>(sink.stats().route_open_retries));
+    CHECK_EQ(0U, static_cast<unsigned>(sink.stats().open_failures));
+
+    // The car switches: BMW's player lets go, then the route is ours.
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().fail_open_err = 0;
+    }
+    runner.grant();
+    RouteStateCtx held = {&routes, plat::kAudioRouteMedia, plat::kRouteHeld};
+    REQUIRE(waitForCondition(&hasRouteState, &held));
+    // Not in the same moment: the player needs one to close the device.
+    sleepMillis(100);
+    CHECK_EQ(0U, static_cast<unsigned>(mockState().openCalls("entertainment")));
+
+    WrittenCountCtx w = {"entertainment", 2U};
+    for (int i = 0; i < 600 && !hasWrittenSamples(&w); ++i) {
+        sink.onAudioPcm(media_id, fmt, pcm, 4U, static_cast<uint16_t>(200 + i), 0U);
+        sleepMillis(5);
+    }
+    CHECK(hasWrittenSamples(&w));
+    CHECK_EQ(1U, static_cast<unsigned>(mockState().openCalls("entertainment")));
+    CHECK_EQ(1U, static_cast<unsigned>(sink.stats().streams_opened));
+    CHECK_EQ(0U, static_cast<unsigned>(sink.stats().open_failures));
+    sink.stop();
+    CHECK(routes.shutdown(2000U));
+}
+
+TEST_CASE(routedDeviceIsLeftAloneWhenTheRouteIsNotGranted) {
+    const plat::AudioStreamId media_id(100, "media");
+    const audio::AudioFormat fmt = lpcmFormat(48000U, 2U);
+    const int16_t pcm[4] = {1, 2, 3, 4};
+
+    // a) "Car speakers": the car refuses the route and there is no other device. The stream
+    //    fails without one open of the device another source is playing on.
+    {
+        mockState().reset();
+        MockRouteRunner runner;
+        runner.build_result = plat::kAudioRouteRefused;
+        plat::AudioRouteManager routes(&runner);
+        REQUIRE(routes.start());
+        plat::EvoAudioConfig cfg;
+        cfg.media_fallback_devices.clear();
+        cfg.route_open_retry_ms = 45000U;
+        plat::EvoAudioSink sink(makeMockApi(), cfg);
+        sink.setRouteManager(&routes, plat::kAudioRouteMedia, 0U);
+        REQUIRE(sink.start());
+        sink.onAudioStarted(media_id, fmt, 0U);
+        sink.onAudioPcm(media_id, fmt, pcm, 4U, 1U, 0U);
+        OpenFailuresCtx f = {&sink, 1U};
+        CHECK(waitForCondition(&hasOpenFailures, &f));
+        CHECK_EQ(0U, static_cast<unsigned>(mockState().openCalls("entertainment")));
+        CHECK_EQ(0U, static_cast<unsigned>(sink.stats().streams_opened));
+        sink.stop();
+        CHECK(routes.shutdown(2000U));
+    }
+    // b) The car does not answer in time: only the other devices are tried.
+    {
+        mockState().reset();
+        HeldRouteRunner runner;
+        plat::AudioRouteManager routes(&runner);
+        REQUIRE(routes.start());
+        plat::EvoAudioConfig cfg;
+        cfg.route_open_retry_ms = 200U;
+        plat::EvoAudioSink sink(makeMockApi(), cfg);
+        sink.setRouteManager(&routes, plat::kAudioRouteMedia, 0U);
+        REQUIRE(sink.start());
+        sink.onAudioStarted(media_id, fmt, 0U);
+        WrittenCountCtx w = {"plug:7ch", 2U};
+        for (int i = 0; i < 400 && !hasWrittenSamples(&w); ++i) {
+            sink.onAudioPcm(media_id, fmt, pcm, 4U, static_cast<uint16_t>(i), 0U);
+            sleepMillis(5);
+        }
+        CHECK(hasWrittenSamples(&w));
+        CHECK_EQ(0U, static_cast<unsigned>(mockState().openCalls("entertainment")));
+        runner.grant();
+        sink.stop();
+        CHECK(routes.shutdown(2000U));
+    }
+}
+
+TEST_CASE(busyDeviceIsTriedOncePerAttempt) {
+    // The route is ours, the device not yet. One open per attempt: a second one with fewer
+    // channels fails the same way (and, in the car, does the same damage).
+    mockState().reset();
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().fail_open_err = -EBUSY;
+        mockState().fail_open_device = "entertainment";
+        mockState().fail_open_limit = 1;
+    }
+    MockRouteRunner runner;
+    plat::AudioRouteManager routes(&runner);
+    REQUIRE(routes.start());
+    plat::EvoAudioConfig cfg;
+    cfg.route_open_retry_ms = 20000U;
+    cfg.route_settle_ms = 0U;
+    plat::EvoAudioSink sink(makeMockApi(), cfg);
+    sink.setRouteManager(&routes, plat::kAudioRouteMedia, 0U);
+    REQUIRE(sink.start());
+    const plat::AudioStreamId media_id(100, "media");
+    const audio::AudioFormat fmt = lpcmFormat(48000U, 2U);
+    const int16_t pcm[4] = {1, 2, 3, 4};
+    sink.onAudioStarted(media_id, fmt, 0U);
+    WrittenCountCtx w = {"entertainment", 2U};
+    for (int i = 0; i < 400 && !hasWrittenSamples(&w); ++i) {
+        sink.onAudioPcm(media_id, fmt, pcm, 4U, static_cast<uint16_t>(i), 0U);
+        sleepMillis(5);
+    }
+    REQUIRE(hasWrittenSamples(&w));
+    CHECK_EQ(2U, static_cast<unsigned>(mockState().openCalls("entertainment")));
+    CHECK_EQ(1U, static_cast<unsigned>(sink.stats().route_open_retries));
+    {
+        plat::LockGuard lock(mockState().mu);
+        REQUIRE(mockState().handles.size() == 1U);
+        CHECK_EQ(2U, mockState().handles[0]->channels);  // not the mono of a second try
+    }
+    sink.stop();
+    CHECK(routes.shutdown(2000U));
+}
+
+TEST_CASE(deviceIsOpenedAMomentAfterTheCarGivesTheSourceBack) {
+    // The driver chose the radio and then CarPlay again: BMW's player closes the device around
+    // the moment the car tells us, not before.
+    mockState().reset();
+    MockRouteRunner runner;
+    plat::AudioRouteManager routes(&runner);
+    REQUIRE(routes.start());
+    plat::EvoAudioConfig cfg;
+    cfg.route_settle_ms = 800U;
+    plat::EvoAudioSink sink(makeMockApi(), cfg);
+    sink.setRouteManager(&routes, plat::kAudioRouteMedia, 0U);
+    REQUIRE(sink.start());
+    const plat::AudioStreamId id(100, "media");
+    const audio::AudioFormat fmt = lpcmFormat(44100U, 2U);
+    const int16_t loud[4] = {900, 900, 900, 900};
+    sink.onAudioStarted(id, fmt, 0U);
+    WrittenCountCtx w = {"entertainment", 4U};
+    for (int i = 0; i < 600 && !hasWrittenSamples(&w); ++i) {
+        sink.onAudioPcm(id, fmt, loud, 4U, 1U, 0U);
+        sleepMillis(5);
+    }
+    REQUIRE(hasWrittenSamples(&w));
+    routes.onTaken(plat::kAudioRouteMedia);
+    sink.onRouteTaken(plat::kAudioRouteMedia);
+    REQUIRE(waitForCondition(&hasActiveOpensZero, NULL));
+    const size_t calls_before = mockState().openCalls("entertainment");
+
+    routes.onBack(plat::kAudioRouteMedia);
+    sink.onRouteBack(plat::kAudioRouteMedia);
+    for (int i = 0; i < 10; ++i) {
+        sink.onAudioPcm(id, fmt, loud, 4U, 3U, 0U);
+        sleepMillis(10);
+    }
+    CHECK_EQ(static_cast<unsigned>(calls_before),
+             static_cast<unsigned>(mockState().openCalls("entertainment")));
+    for (int i = 0; i < 600 && hasActiveOpensZero(NULL); ++i) {
+        sink.onAudioPcm(id, fmt, loud, 4U, 4U, 0U);
+        sleepMillis(5);
+    }
+    CHECK(!hasActiveOpensZero(NULL));
+    CHECK_EQ(static_cast<unsigned>(calls_before + 1U),
+             static_cast<unsigned>(mockState().openCalls("entertainment")));
+    sink.stop();
+    CHECK(routes.shutdown(2000U));
 }
 
 TEST_CASE(vmostRouteWaitExpiresOrRefusedThenFallbackChainRuns) {

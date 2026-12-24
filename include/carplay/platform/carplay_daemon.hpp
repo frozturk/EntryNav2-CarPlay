@@ -26,6 +26,7 @@
 #include "carplay/pairing.hpp"
 #include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/audio_source_helper.hpp"
+#include "carplay/platform/bt_music_release.hpp"
 #include "carplay/platform/carplay_connectivity.hpp"
 #include "carplay/platform/ddp_handoff.hpp"
 #include "carplay/platform/evo_audio.hpp"
@@ -126,6 +127,7 @@ struct CarPlayDaemonConfig {
     int64_t log_max_bytes;
     /// How often the longest reactor callback is considered for an INFO line (only if over 20 ms).
     int64_t stall_report_interval_ms;
+    int64_t request_ui_settle_ms;      // "requestUI" is ignored until the screen stream is open this long
 
     StorageOptions storage_options;
     EvoVideoConfig video_config;
@@ -140,6 +142,10 @@ struct CarPlayDaemonConfig {
     /// Menu "Car speakers": be the audio source 24.70 ourselves (audio_source_helper.hpp) and play
     /// calls and Siri on the media route too. Needs audio_over_bluetooth = false.
     bool own_audio_source;
+    /// Issue #47 (conf `release_bt_music`, default 0): with own_audio_source, drop every Bluetooth
+    /// link of the car once per session when the iPhone asks for it (bt_music_release.hpp). Off
+    /// since #51 is handled where it happens (sem_guard.hpp, evo_audio.hpp route_settle_ms).
+    bool release_bt_music;
     std::string settings_restart_file;
     EvoMicConfig mic_config;
     ButtonMap buttons;  // from buttons.conf at start; built-in key behaviour without it
@@ -195,12 +201,14 @@ struct CarPlayDaemonConfig {
           ram_log_path(contract::kServiceLog),
           log_max_bytes(512 * 1024),
           stall_report_interval_ms(60000),
+          request_ui_settle_ms(3000),
           storage_options(),
           video_config(),
           audio_config(),
           audio_over_bluetooth(false),
           vmost_audio_route(true),
           own_audio_source(false),
+          release_bt_music(false),
           settings_restart_file(contract::kSettingsRestartFile),
           mic_config(),
           knob_config(),
@@ -257,6 +265,19 @@ public:
     bool isPictureShown() const { return picture_shown_; }
     float pictureOpacity() const { return picture_opacity_; }
 
+    /// Whether a "requestUI" from the phone is a driver leaving CarPlay. Dongles send one by
+    /// themselves right after the first picture (issue #12), so it counts only once the screen
+    /// stream has been open for `settle_ms`, or right after a touch or controller press went to
+    /// the phone. `stream_started_ms` 0 = no stream, `last_press_ms` 0 = never.
+    static bool requestUiCounts(int64_t now_ms,
+                                int64_t stream_started_ms,
+                                int64_t last_press_ms,
+                                int64_t settle_ms) {
+        return (last_press_ms > 0 && now_ms - last_press_ms <= kRequestUiPressMs) ||
+               (stream_started_ms > 0 && now_ms - stream_started_ms >= settle_ms);
+    }
+    static const int64_t kRequestUiPressMs = 1500;
+
     /// Evaluates one visibility/peek/ownership/state-file turn immediately on the Reactor thread.
     void stepVisibility();
     // Visit 9: <data_dir>/last_run.txt survives a head-unit reset, so an unexpected reboot can be
@@ -303,6 +324,8 @@ public:
     /// Test hook: inject a non-owning vMOST route runner before start() (instead of the
     /// `carplayd --audio-route` helper subprocess).
     void setAudioRouteRunnerForTest(AudioRouteRunner* runner) { audio_route_runner_override_ = runner; }
+    /// Test hook: a fake D-Bus table for the car's Bluetooth stack.
+    void setBtMusicDbusForTest(const DbusApi* api) { bt_music_.setApiForTest(api); }
     /// alpha.9: the vMOST route manager (NULL unless audio_output=carplay + vmost_audio_route).
     AudioRouteManager* audioRoutes() { return audio_routes_; }
     bool hasStartupFailure() const { return startup_failure_; }
@@ -350,6 +373,7 @@ public:
 
     // ---- EvoInputListener (Reactor thread) ----
     virtual void onUiKey(CcsKey key, bool pressed, const char* name);
+    virtual void onTelephoneKey();
     virtual void onVolumeStep(unsigned steps, uint8_t direction);
     virtual void onVolumeLevel(const VolumeLevel& level);
     virtual void onAudioButton();
@@ -406,6 +430,8 @@ private:
     I2cMfiAuthProvider* mfi_auth_;
     SessionServer* server_;
     CarPlayConnectivity connectivity_;
+    BtMusicRelease bt_music_;
+    bool bt_music_asked_;  // in this session
 
     EvoKnob knob_;
     EvoTouch touch_;
@@ -421,6 +447,8 @@ private:
     bool guidance_seen_;              // the phone sent route guidance in this session
     unsigned guidance_asks_;          // subscriptions repeated in this session
     int64_t guidance_next_ask_ms_;
+    void stepGuidanceWatch(int64_t now_ms);
+    iap2::GuidanceWatchdog guidance_watch_;
     int64_t last_log_trim_ms_;
     int64_t last_stall_report_ms_;
 
@@ -456,6 +484,7 @@ private:
     bool peer_on_screen_;
     int64_t peer_check_ms_;
     int64_t stream_started_ms_;
+    std::string last_modes_text_;  ///< the last modesChanged logged in this session
     int64_t last_keyframe_req_ms_;
     bool ddp_down_;
     bool ddp_reacquiring_;

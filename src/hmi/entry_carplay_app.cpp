@@ -45,6 +45,7 @@
 #include "carplay/platform/peek_timing.hpp"
 #include "carplay/platform/role_swap.hpp"
 #include "carplay/platform/service_contract.hpp"
+#include "carplay/platform/speakers_setting.hpp"
 #include "carplay/platform/update_flow.hpp"
 #include "carplay/platform/vehicle_coding.hpp"
 
@@ -89,6 +90,8 @@ const char* g_settings_restart_file = contract::kSettingsRestartFile;
 const char* g_car_source_file = contract::kCarSourceFile;
 const char* g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
 const char* g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
+const char* g_voice_version_file = "/etc/version";
+void* (*g_voice_resolve_sym)(const char*) = NULL;
 const char* g_stop_file = contract::kServiceStop;
 const char* g_service_bin = contract::kService;
 const char* g_supervisor_bin = contract::kSupervisor;
@@ -143,8 +146,10 @@ typedef void* (*HmiStrCopyCtorFn)(void* dst, const void* src);
 HmiStrCopyCtorFn g_hmi_str_copy_ctor = NULL;
 bool g_home_svc_registered = false;
 volatile sig_atomic_t g_home_bar_clicked = 0;
-// Snapshot the delay once per init. Menu edits apply on the next startup.
-long g_autostart_delay_sec = autostart::kPresets[autostart::kDefault].seconds;
+// An autostarted carplayd that gives up during the busy boot (issue #12: the MFi chip did not
+// answer in time) is started again this long after it ended, then not any more.
+static const unsigned kAutostartRelaunches = 2U;
+static const long kAutostartRelaunchMs[kAutostartRelaunches] = {5000L, 15000L};
 
 long g_init_time = 0;
 long g_autostart_at = 0;
@@ -152,6 +157,12 @@ bool g_stable_marked = false;
 bool g_load_lived = false;
 bool g_autostart_lived = false;
 bool g_autostart_done = false;
+// Snapshot of the menu setting, taken once per init: menu edits apply on the next startup.
+long g_autostart_delay_sec = autostart::kPresets[autostart::kDefault].seconds;
+long g_autostart_delay_test = -1L;   // tests: used instead of the setting, -1 = not set
+long g_autostart_relaunch_ms[kAutostartRelaunches] = {5000L, 15000L};
+uint64_t g_autostart_gen = 0ULL;     // g_child_gen of the autostarted child, 0 = not watched
+unsigned g_autostart_relaunches = 0U;
 
 #ifndef CARPLAY_START_ON_OPEN
 #define CARPLAY_START_ON_OPEN 0
@@ -204,12 +215,15 @@ long g_copy_until_sec = 0L;
 UpdateFlow g_update_flow;
 unsigned g_update_text = rhmi::kTextUpdate;
 bool g_call_line[2] = {false, false};
+int g_call_state[2] = {-1000, -1000};
 int g_last_gear = kGearUnknown;
 int g_last_pdc = kPdcUnknown;
 int g_last_screen = -1000;
 const int kMediaScreen = 20;     // visibleContext of Media/Radio
 bool g_from_media = false;  // the Media/Radio screen was the last one before our menu
 int g_last_day_night = -1000;
+char g_ignition_text[2][160] = {"", ""};
+unsigned g_ignition_lines = 0U;
 int g_last_drive_mode[2] = {-1000, -1000};
 long g_drive_mode_sub_at = -1;
 int g_reset_drive_mode = -1;  // a change taken for the car's own, until the popup proves otherwise
@@ -229,6 +243,8 @@ pthread_mutex_t g_child_mu = PTHREAD_MUTEX_INITIALIZER;
 pid_t g_child_pid = 0;
 bool g_child_is_supervisor = false;
 uint64_t g_child_gen = 0ULL;
+uint64_t g_failed_gen = 0ULL;  // the last child that failed (childFailed()), once cleaned up after
+int64_t g_failed_ms = 0;
 pid_t g_copy_pid = 0;
 pid_t g_update_pid = 0;
 #endif
@@ -319,6 +335,8 @@ void resetPluginConfigToDefaults() {
     g_car_source_file = contract::kCarSourceFile;
     g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
     g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
+    g_voice_version_file = "/etc/version";
+    g_voice_resolve_sym = NULL;
     g_stop_file = contract::kServiceStop;
     g_service_bin = contract::kService;
     g_supervisor_bin = contract::kSupervisor;
@@ -327,6 +345,10 @@ void resetPluginConfigToDefaults() {
     g_stop_kill_ms = kDefaultStopKillMs;
     g_stop_giveup_ms = kDefaultStopGiveupMs;
     g_launch_debounce_ms = kDefaultLaunchDebounceMs;
+    g_autostart_delay_test = -1L;
+    for (unsigned i = 0U; i < kAutostartRelaunches; ++i) {
+        g_autostart_relaunch_ms[i] = kAutostartRelaunchMs[i];
+    }
 }
 
 void clearPendingStop() {
@@ -340,8 +362,11 @@ void clearPendingStop() {
     g_stop_child_gen = 0ULL;
 }
 
+void resetVoiceListenerStateForTest();
+
 void resetSessionRuntimeState() {
     clearPendingStop();
+    resetVoiceListenerStateForTest();
     g_restart_after_stop = false;
     g_settings_restart = false;
     g_menu_return_posted = false;
@@ -352,6 +377,8 @@ void resetSessionRuntimeState() {
     g_load_lived = false;
     g_autostart_lived = false;
     g_autostart_done = false;
+    g_autostart_gen = 0ULL;
+    g_autostart_relaunches = 0U;
 #if CARPLAY_START_ON_OPEN
     g_menu_focused = false;
     g_menu_stopped = false;
@@ -385,6 +412,11 @@ void resetSessionRuntimeState() {
 #endif
     g_call_line[0] = false;
     g_call_line[1] = false;
+    g_call_state[0] = -1000;
+    g_call_state[1] = -1000;
+    g_ignition_text[0][0] = '\0';
+    g_ignition_text[1][0] = '\0';
+    g_ignition_lines = 0U;
     g_last_gear = kGearUnknown;
     g_last_pdc = kPdcUnknown;
     g_media_retry_posted = false;
@@ -755,6 +787,16 @@ void runFirewallCleanupAfter(pid_t dead_pid) {
                    : (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? "ok" : "failed");
 }
 
+/// Whether starting again can help: carplayd refuses with 75/78 (crash-loop guard, settings, kill
+/// switch) and 127 means it could not be executed at all.
+bool childFailed(int status) {
+    if (!WIFEXITED(status)) {
+        return false;
+    }
+    const int code = WEXITSTATUS(status);
+    return code != 0 && code != 75 && code != 78 && code != 127;
+}
+
 // The daemon/supervisor is our child: without a waitpid() it stays a zombie after it exits,
 // and kill(pid, 0) on a zombie still succeeds, so the menu would keep showing a dead service
 // as running until HmiMain3D restarts.
@@ -769,6 +811,7 @@ void* reapDaemonChild(void* arg) {
         if (r == pid) {
             pthread_mutex_lock(&g_child_mu);
             const bool was_supervisor = (g_child_pid == pid) && g_child_is_supervisor;
+            const uint64_t gen = (g_child_pid == pid) ? g_child_gen : 0ULL;
             if (g_child_pid == pid) {
                 g_child_pid = 0;
                 g_child_is_supervisor = false;
@@ -795,6 +838,13 @@ void* reapDaemonChild(void* arg) {
                                       WEXITSTATUS(status) == 78 || WEXITSTATUS(status) == 127);
             if (!clean_exit && !was_supervisor) {
                 runFirewallCleanupAfter(pid);
+            }
+            // Only now: the cleanup would take a new carplayd's firewall rules away.
+            if (gen != 0ULL && childFailed(status)) {
+                pthread_mutex_lock(&g_child_mu);
+                g_failed_gen = gen;
+                g_failed_ms = monotonicMillis();
+                pthread_mutex_unlock(&g_child_mu);
             }
         }
     } catch (...) {
@@ -931,6 +981,75 @@ void launchDaemonProcess() {
     posix_spawn_file_actions_destroy(&fa);
     close(in_fd);
     close(out_fd);
+#endif
+}
+
+uint64_t childGen() {
+#ifndef _WIN32
+    pthread_mutex_lock(&g_child_mu);
+    const uint64_t gen = g_child_gen;
+    pthread_mutex_unlock(&g_child_mu);
+    return gen;
+#else
+    return 0ULL;
+#endif
+}
+
+/// Starts carplayd without the driver asking, and watches that child for stepAutostartRelaunch().
+void launchAutostart(long up_sec) {
+    const uint64_t before = childGen();
+    g_autostart_at = up_sec;
+    g_autostart_lived = false;
+    launchDaemonProcess();
+    const uint64_t after = childGen();
+    g_autostart_gen = (after != before) ? after : 0ULL;
+}
+
+/// Starts an autostarted carplayd that failed again, up to kAutostartRelaunches times. Any stop
+/// request ends this (beginDaemonStop()), and so does any other start.
+void stepAutostartRelaunch(long now_sec, long up_sec) {
+#ifndef _WIN32
+    if (g_autostart_gen == 0ULL) {
+        return;
+    }
+    pthread_mutex_lock(&g_child_mu);
+    const uint64_t gen = g_child_gen;
+    const uint64_t failed_gen = g_failed_gen;
+    const int64_t failed_ms = g_failed_ms;
+    pthread_mutex_unlock(&g_child_mu);
+    if (gen != g_autostart_gen) {
+        g_autostart_gen = 0ULL;  // started by hand since
+        return;
+    }
+    if (failed_gen != gen) {
+        return;
+    }
+    if (g_autostart_relaunches >= kAutostartRelaunches) {
+        appLog("autostart: failed again after %u more starts; use Start Apple CarPlay",
+               g_autostart_relaunches);
+        g_autostart_gen = 0ULL;
+        return;
+    }
+    if (monotonicMillis() - failed_ms < g_autostart_relaunch_ms[g_autostart_relaunches] ||
+        g_stop_pending || g_restart_after_stop || g_update_flow.blocksCarPlayStart()) {
+        return;
+    }
+    if (!pathExists(std::string(g_data_dir) + "/autostart") || readCurrentServiceState().pid != 0) {
+        g_autostart_gen = 0ULL;
+        return;
+    }
+    if (!bootGuardAllowsInDir(g_data_dir, now_sec)) {
+        appLog("autostart: not started again: blocked by the boot guard");
+        g_autostart_gen = 0ULL;
+        return;
+    }
+    ++g_autostart_relaunches;
+    appLog("autostart: CarPlay failed to start; starting it again (%u of %u)",
+           g_autostart_relaunches, kAutostartRelaunches);
+    launchAutostart(up_sec);
+#else
+    (void)now_sec;
+    (void)up_sec;
 #endif
 }
 
@@ -1095,6 +1214,12 @@ public:
     virtual bool hardKeyAge(long* seconds) {
         return fileAgeSec(g_hard_key_file, seconds);
     }
+    virtual bool telKeyAge(long* seconds) {
+        return fileAgeSec(contract::kTelKeyFile, seconds);
+    }
+    virtual void removeTelKey() {
+        removeFile(contract::kTelKeyFile);
+    }
     virtual void pictureBack() {
         touchPictureBack();
     }
@@ -1142,7 +1267,7 @@ void syncSettingsModels(void* app) {
                            pathExists(std::string(g_data_dir) + "/keep_logs"));
     g_fw.update_model_bool(app, rhmi::kDongleModel, pathExists(dataPath(contract::kDongleFlagName)));
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
-                           pathExists(dataPath(contract::kSpeakersFlagName)));
+                           carSpeakersSetting(g_data_dir) != kSpeakersOff);
     g_fw.update_model_bool(app, rhmi::kBmwMicModel, pathExists(dataPath(contract::kBmwMicFlag)));
     g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
 }
@@ -1922,6 +2047,7 @@ void touchPictureBack() {
 // ---- RHMI Action & State Handlers ----
 
 void beginDaemonStop(const char* reason_tag) {
+    g_autostart_gen = 0ULL;
 #ifndef _WIN32
     createStopFile(g_stop_file);
 #endif
@@ -2107,6 +2233,7 @@ bool onDongleToggle(void*, const BmwParcelStorage&) {
             writeFileAtomic(dataPath("usb"), NULL, 0U);
             removeFile(dataPath(role_swap::kDisabledFile));
             removeFile(dataPath(role_swap::kResetFile));
+            removeFile(dataPath(contract::kSpeakersRefusedName));
         }
         syncSettingsModels(g_run_app);
         return true;
@@ -2133,7 +2260,12 @@ bool onSpeakersToggle(void*, const BmwParcelStorage&) {
         if (guardedByOverlay()) {
             return true;
         }
-        toggleFlag(contract::kSpeakersFlagName);
+        if (carSpeakersSetting(g_data_dir) == kSpeakersForDongle) {
+            // Unticked it would leave calls without sound: the tick stays.
+            appLog("setting %s: stays on with a wireless dongle", contract::kSpeakersFlagName);
+        } else if (toggleFlag(contract::kSpeakersFlagName)) {
+            removeFile(dataPath(contract::kSpeakersRefusedName));
+        }
         syncSettingsModels(g_run_app);
         return true;
     } catch (...) {
@@ -2408,6 +2540,12 @@ bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
 #if CARPLAY_START_ON_OPEN
         notePageFocus(focused);
 #endif
+        if (focused) {
+            // iDrive often returns focus to state 13 without emitting visibleContext=50002;
+            // clear the dedup cache so the same popup (e.g. active-call screen 508) is not
+            // dropped on the next call (#24).
+            g_last_screen = -1000;
+        }
         g_hold.carPlayFocus(focused);
         return true;
     } catch (...) {
@@ -2416,23 +2554,73 @@ bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
     }
 }
 
+// ---- iDrive's own use of the wheel's voice key, set aside while CarPlay is on screen (#32) ----
+// iDrive's voice dialog and its phone voice control listen to CHmiMFLControllerEvent on iDrive's proc
+// unit. They are taken off and given back only inside a press of the voice key, by a listener of our
+// own, so always on iDrive's thread and inside its dispatcher, which puts a removal off until the
+// event is over (EntryNav2-Android-Auto, hmiapp/voice_key.hpp, tried on software 202402191339). Both
+// ignore a short press and act on its release or on the long press that follows. Never change the
+// list from our callbacks or the status poll: that waits for iDrive's dispatcher lock on another
+// thread. Suspected, not proven, in iDrive's restart after a driving mode change on 2026-12-23.
+
+/// Whether CarPlay's picture has the screen. Written by any callback, read at a press.
+volatile bool g_voice_carplay_on_top = false;
+
+typedef void (*ProcUnitEventFn)(void* unit,
+                                void* target,
+                                uintptr_t fn_ptr,
+                                intptr_t adj,
+                                unsigned group,
+                                unsigned subtype);
+
 struct VoiceListenerState {
     bool probed;
     bool available;
     bool speech_detached;
     bool a4a_detached;
-    void* (*get_proc_unit)();
+    bool listening;  // our own listener is registered
+    bool logged_speech_null;
+    bool logged_call_fail;
+    void* proc_unit;
+    ProcUnitEventFn reg_fn;
+    ProcUnitEventFn unreg_fn;
+    const void* event_vptr;  // what the first word of a CHmiMFLControllerEvent holds
     const uint16_t* event_group;
     void* speech_fn;
     void** speech_inst_ptr;
+    void* speech_detached_inst;
     void* a4a_fn;
-    void* (*by_name)(const char*);
+    void* a4a_cache_fn;  // hmiplugin::getInstanceCacheByIdentifier
+    void* a4a_detached_inst;
 };
 
-VoiceListenerState g_voice = {false, false, false, false, NULL, NULL, NULL, NULL, NULL, NULL};
+VoiceListenerState g_voice = {
+    false, false, false, false, false, false, false,
+    NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL,  NULL
+};
+char g_voice_listener_target;  // only its address is used, as our listener's object
+
+void resetVoiceListenerStateForTest() {
+    g_voice_carplay_on_top = false;
+    memset(&g_voice, 0, sizeof(g_voice));
+}
+
+void onWheelKeyEvent(void* target, const void* event);
+
+void* voiceResolveSym(const char* name) {
+#ifdef _WIN32
+    (void)name;
+    return NULL;
+#else
+    if (g_voice_resolve_sym != NULL) {
+        return g_voice_resolve_sym(name);
+    }
+    return dlsym(RTLD_DEFAULT, name);
+#endif
+}
 
 bool isFirmwareAfter2018() {
-    FILE* f = fopen("/etc/version", "r");
+    FILE* f = fopen(g_voice_version_file, "r");
     if (f == NULL) {
         appLog("voice_key: /etc/version unreadable; keeping iDrive voice listener");
         return false;
@@ -2456,37 +2644,47 @@ bool isFirmwareAfter2018() {
     return true;
 }
 
-void initVoiceListenerApi() {
-    if (g_voice.probed) {
-        return;
-    }
-    g_voice.probed = true;
+/// The IDevA4AVoiceSession that the calling thread's instance cache holds now, or NULL.
+/// Only looks: CPluginInstanceCacheTLS::request<T>() can wait on a semaphore and can reach abort(),
+/// so it is never called, and an instance that iDrive has not made yet stays absent. The cache entry
+/// belongs to the calling thread, so neither it nor the instance is kept: each use looks again, on
+/// the thread it runs on. `reason`, if given, says why there is none.
+void* currentA4AVoiceSession(const char** reason) {
+    const char* why = "";
+    void* found = NULL;
 #ifndef _WIN32
-    if (g_fw_injected) {
-        return;
+    if (g_voice.a4a_fn == NULL) {
+        why = " (missing CDevA4AVoiceSession::onMFLEvent)";
+    } else if (g_voice.a4a_cache_fn == NULL) {
+        why = " (missing getInstanceCacheByIdentifier)";
+    } else {
+        typedef void* (*CacheByNameFn)(const char* name);
+        typedef void* (*CacheEntryFn)(void* cache);
+        CacheByNameFn by_name = NULL;
+        memcpy(&by_name, &g_voice.a4a_cache_fn, sizeof(by_name));
+        void* const cache = by_name("IDevA4AVoiceSession");
+        void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
+        if (cache_vtbl == NULL || cache_vtbl[2] == NULL) {
+            why = " (IDevA4AVoiceSession cache unavailable)";
+        } else {
+            CacheEntryFn get_entry = NULL;
+            memcpy(&get_entry, &cache_vtbl[2], sizeof(get_entry));
+            void* const entry = get_entry(cache);
+            if (entry == NULL) {
+                why = " (IDevA4AVoiceSession TLS entry null)";
+            } else {
+                found = *reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
+                if (found == NULL) {
+                    why = " (IDevA4AVoiceSession not made yet; looked for at each voice key press)";
+                }
+            }
+        }
     }
-    if (!isFirmwareAfter2018()) {
-        return;
-    }
-    void* s_pu = dlsym(RTLD_DEFAULT, "_Z14getHmiProcUnitv");
-    void* s_eg = dlsym(RTLD_DEFAULT, "_ZN22CHmiMFLControllerEvent10EVENTGROUPE");
-    void* s_sp_fn = dlsym(RTLD_DEFAULT, "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent");
-    void* s_sp_in = dlsym(RTLD_DEFAULT, "_ZN16TDeviceSingletonIN6Speech25CDevControllerInteractionEE11s_pInstanceE");
-    void* s_a4_fn = dlsym(RTLD_DEFAULT, "_ZN19CDevA4AVoiceSession10onMFLEventEPK9CHmiEvent");
-    void* s_bn = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
-    if (!s_pu || !s_eg || !s_sp_fn || !s_sp_in) {
-        return;
-    }
-    memcpy(&g_voice.get_proc_unit, &s_pu, sizeof(g_voice.get_proc_unit));
-    g_voice.event_group = static_cast<const uint16_t*>(s_eg);
-    g_voice.speech_fn = s_sp_fn;
-    g_voice.speech_inst_ptr = static_cast<void**>(s_sp_in);
-    g_voice.a4a_fn = s_a4_fn;
-    if (s_bn != NULL) {
-        memcpy(&g_voice.by_name, &s_bn, sizeof(g_voice.by_name));
-    }
-    g_voice.available = true;
 #endif
+    if (reason != NULL) {
+        *reason = why;
+    }
+    return found;
 }
 
 bool callProcUnitEvent(bool attach, void* target, void* fn_ptr) {
@@ -2496,78 +2694,225 @@ bool callProcUnitEvent(bool attach, void* target, void* fn_ptr) {
     (void)fn_ptr;
     return false;
 #else
-    if (!g_voice.available || !target || !fn_ptr || !g_voice.get_proc_unit || !g_voice.event_group) {
+    ProcUnitEventFn call_fn = attach ? g_voice.reg_fn : g_voice.unreg_fn;
+    if (!g_voice.available || !g_voice.proc_unit || !target || !fn_ptr || !call_fn ||
+        !g_voice.event_group) {
+        if (!g_voice.logged_call_fail) {
+            g_voice.logged_call_fail = true;
+            appLog("voice_key: proc unit call skipped (avail=%d unit=%p target=%p fn=%p call=%d "
+                   "group=%p)",
+                   g_voice.available ? 1 : 0, g_voice.proc_unit, target, fn_ptr,
+                   call_fn != NULL ? 1 : 0, static_cast<const void*>(g_voice.event_group));
+        }
         return false;
     }
-    void* const unit = g_voice.get_proc_unit();
-    void** const vtbl = unit ? *reinterpret_cast<void***>(unit) : NULL;
-    const size_t slot = attach ? 9U : 10U;
-    if (vtbl == NULL || vtbl[slot] == NULL) {
-        return false;
-    }
-    struct BmwMemberFn {
-        uintptr_t ptr;
-        ptrdiff_t adj;
-    };
-    typedef void (*ProcUnitEventFn)(void* unit, void* target, BmwMemberFn fn,
-                                    uint16_t group, uint16_t subtype);
-    ProcUnitEventFn call_fn = NULL;
-    memcpy(&call_fn, &vtbl[slot], sizeof(call_fn));
-    BmwMemberFn mfn;
-    mfn.ptr = reinterpret_cast<uintptr_t>(fn_ptr);
-    mfn.adj = 0;
-    call_fn(unit, target, mfn, *g_voice.event_group, 0xFFFFU);
+    call_fn(g_voice.proc_unit, target, reinterpret_cast<uintptr_t>(fn_ptr), 0,
+            static_cast<unsigned>(*g_voice.event_group), 0xFFFFU);
     return true;
 #endif
 }
 
-void* resolveA4AVoiceSession() {
-#ifdef _WIN32
-    return NULL;
-#else
-    if (!g_voice.by_name) {
-        return NULL;
+/// Probes and caches iDrive's proc unit and voice-listener pointers, and registers our listener.
+/// Must be called from appOnInit() on HmiMain3D's CHmiAppProcUnit thread: getHmiProcUnit()
+/// and CPluginInstanceCacheTLS are thread-local and return null in posted tasks / RHMI callbacks.
+void initVoiceListenerApi() {
+    if (g_voice.probed) {
+        return;
     }
-    typedef void* (*CacheEntryFn)(void* cache);
-    void* const cache = g_voice.by_name("IDevA4AVoiceSession");
-    void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
-    if (cache_vtbl == NULL || cache_vtbl[2] == NULL) {
-        return NULL;
+    g_voice.probed = true;
+#ifndef _WIN32
+    if (g_fw_injected && g_voice_resolve_sym == NULL) {
+        return;
     }
-    CacheEntryFn get_entry = NULL;
-    memcpy(&get_entry, &cache_vtbl[2], sizeof(get_entry));
-    void* const entry = get_entry(cache);
-    if (entry == NULL) {
-        return NULL;
+    if (!isFirmwareAfter2018()) {
+        return;
     }
-    void** const inst = reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
-    return *inst;
+    void* s_pu = voiceResolveSym("_Z14getHmiProcUnitv");
+    void* s_eg = voiceResolveSym("_ZN22CHmiMFLControllerEvent10EVENTGROUPE");
+    void* s_ev_vt = voiceResolveSym("_ZTV22CHmiMFLControllerEvent");
+    void* s_sp_fn = voiceResolveSym(
+        "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent");
+    void* s_sp_in = voiceResolveSym(
+        "_ZN16TDeviceSingletonIN6Speech25CDevControllerInteractionEE11s_pInstanceE");
+    void* s_reg = voiceResolveSym(
+        "_ZN12CHmiProcUnit15doRegisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt");
+    void* s_unreg = voiceResolveSym(
+        "_ZN12CHmiProcUnit17doUnregisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt");
+    void* s_a4_fn = voiceResolveSym("_ZN19CDevA4AVoiceSession10onMFLEventEPK9CHmiEvent");
+    void* s_bn = voiceResolveSym("_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
+
+    if (!s_pu || !s_eg || !s_ev_vt || !s_sp_fn || !s_sp_in || !s_reg || !s_unreg) {
+        char missing[256];
+        size_t pos = 0U;
+        missing[0] = '\0';
+        const struct {
+            void* sym;
+            const char* name;
+        } req_syms[] = {
+            {s_pu, "getHmiProcUnit"},
+            {s_eg, "CHmiMFLControllerEvent::EVENTGROUP"},
+            {s_ev_vt, "CHmiMFLControllerEvent vtable"},
+            {s_sp_fn, "Speech::CDevControllerInteraction::onMFLControllerEvent"},
+            {s_sp_in, "TDeviceSingleton<Speech::CDevControllerInteraction>::s_pInstance"},
+            {s_reg, "CHmiProcUnit::doRegisterEvent"},
+            {s_unreg, "CHmiProcUnit::doUnregisterEvent"},
+        };
+        for (size_t i = 0U; i < sizeof(req_syms) / sizeof(req_syms[0]); ++i) {
+            if (req_syms[i].sym == NULL) {
+                const int n = snprintf(missing + pos, sizeof(missing) - pos, "%s%s",
+                                       pos > 0U ? ", " : "", req_syms[i].name);
+                if (n > 0 && static_cast<size_t>(n) < sizeof(missing) - pos) {
+                    pos += static_cast<size_t>(n);
+                }
+            }
+        }
+        appLog("voice_key: unavailable; missing symbols: %s", missing);
+        return;
+    }
+
+    typedef void* (*GetProcUnitFn)();
+    GetProcUnitFn get_proc_unit = NULL;
+    memcpy(&get_proc_unit, &s_pu, sizeof(get_proc_unit));
+    void* const unit = get_proc_unit();
+    if (unit == NULL) {
+        appLog("voice_key: unavailable; getHmiProcUnit() returned null");
+        return;
+    }
+    const uint16_t* const event_group = static_cast<const uint16_t*>(s_eg);
+    if (*event_group == 0U) {
+        appLog("voice_key: unavailable; CHmiMFLControllerEvent::EVENTGROUP is 0");
+        return;
+    }
+    void** const vtbl = *reinterpret_cast<void***>(unit);
+    if (vtbl == NULL) {
+        appLog("voice_key: unavailable; proc unit %p vtable is null", unit);
+        return;
+    }
+    if (vtbl[9] != s_reg || vtbl[10] != s_unreg) {
+        appLog("voice_key: unavailable; proc unit vtable layout mismatch "
+               "(slot9=%p exp=%p, slot10=%p exp=%p)",
+               vtbl[9], s_reg, vtbl[10], s_unreg);
+        return;
+    }
+
+    g_voice.proc_unit = unit;
+    memcpy(&g_voice.reg_fn, &vtbl[9], sizeof(g_voice.reg_fn));
+    memcpy(&g_voice.unreg_fn, &vtbl[10], sizeof(g_voice.unreg_fn));
+    g_voice.event_vptr = static_cast<void**>(s_ev_vt) + 2;  // past offset to top and type info
+    g_voice.event_group = event_group;
+    g_voice.speech_fn = s_sp_fn;
+    g_voice.speech_inst_ptr = static_cast<void**>(s_sp_in);
+    g_voice.a4a_fn = s_a4_fn;
+    g_voice.a4a_cache_fn = s_bn;
+
+    g_voice.available = true;
+    g_voice.listening =
+        callProcUnitEvent(true, &g_voice_listener_target, reinterpret_cast<void*>(&onWheelKeyEvent));
+    // Both instances are only what this thread sees now; a press reads them again.
+    const char* a4a_reason = "";
+    void* const a4a_now = currentA4AVoiceSession(&a4a_reason);
+    appLog("voice_key: ready (unit=%p group=0x%x speech_inst=%p a4a_inst=%p%s listening=%d)",
+           g_voice.proc_unit,
+           static_cast<unsigned>(*g_voice.event_group),
+           *g_voice.speech_inst_ptr,
+           a4a_now,
+           a4a_reason,
+           g_voice.listening ? 1 : 0);
 #endif
 }
 
-void syncVoiceListeners(bool want_speech_detached, bool want_a4a_detached) {
-    initVoiceListenerApi();
-    if (!g_voice.available) {
-        return;
-    }
-    if (want_speech_detached != g_voice.speech_detached &&
-        g_voice.speech_inst_ptr != NULL && *g_voice.speech_inst_ptr != NULL) {
-        if (callProcUnitEvent(!want_speech_detached, *g_voice.speech_inst_ptr, g_voice.speech_fn)) {
-            g_voice.speech_detached = want_speech_detached;
-            appLog("voice_key: speech listener %s", want_speech_detached ? "detached" : "attached");
-        }
-    }
-    if (want_a4a_detached != g_voice.a4a_detached && g_voice.a4a_fn != NULL) {
-        void* const a4a_inst = resolveA4AVoiceSession();
-        if (a4a_inst != NULL) {
-            if (callProcUnitEvent(!want_a4a_detached, a4a_inst, g_voice.a4a_fn)) {
-                g_voice.a4a_detached = want_a4a_detached;
-                appLog("voice_key: a4a listener %s", want_a4a_detached ? "detached" : "attached");
+/// Takes iDrive's two listeners off or gives them back. Only inside a press of the voice key, or once
+/// our own listener is off.
+void setIdriveVoiceAside(bool aside) {
+    if (aside != g_voice.speech_detached) {
+        void* const cur_inst = *g_voice.speech_inst_ptr;
+        if (aside) {
+            if (cur_inst != NULL) {
+                if (callProcUnitEvent(false, cur_inst, g_voice.speech_fn)) {
+                    g_voice.speech_detached = true;
+                    g_voice.speech_detached_inst = cur_inst;
+                    appLog("voice_key: speech listener detached");
+                }
+            } else if (!g_voice.logged_speech_null) {
+                g_voice.logged_speech_null = true;
+                appLog("voice_key: Speech::CDevControllerInteraction singleton is null; "
+                       "keeping iDrive voice listener");
             }
-        } else if (!want_a4a_detached) {
-            g_voice.a4a_detached = false;
+        } else {
+            // Another object since then registered itself: the old one must not come back.
+            if (cur_inst != NULL && cur_inst == g_voice.speech_detached_inst &&
+                callProcUnitEvent(true, cur_inst, g_voice.speech_fn)) {
+                appLog("voice_key: speech listener attached");
+            }
+            g_voice.speech_detached = false;
+            g_voice.speech_detached_inst = NULL;
         }
     }
+    if (aside != g_voice.a4a_detached && g_voice.a4a_fn != NULL) {
+        void* const cur_a4a = currentA4AVoiceSession(NULL);
+        if (aside) {
+            if (cur_a4a != NULL && callProcUnitEvent(false, cur_a4a, g_voice.a4a_fn)) {
+                g_voice.a4a_detached = true;
+                g_voice.a4a_detached_inst = cur_a4a;
+                appLog("voice_key: a4a listener detached");
+            }
+        } else {
+            // Gone, replaced, or not to be seen from this thread: the old one must not come back.
+            if (cur_a4a != NULL && cur_a4a == g_voice.a4a_detached_inst &&
+                callProcUnitEvent(true, cur_a4a, g_voice.a4a_fn)) {
+                appLog("voice_key: a4a listener attached");
+            } else {
+                appLog("voice_key: a4a listener not given back (session %p, set aside %p)", cur_a4a,
+                       g_voice.a4a_detached_inst);
+            }
+            g_voice.a4a_detached = false;
+            g_voice.a4a_detached_inst = NULL;
+        }
+    }
+}
+
+/// A short press of the voice key: CHmiMFLControllerEvent holds the key at +0x18, pressed at +0x1c and
+/// long at +0x24 (read there by CDevControllerInteraction::onMFLControllerEvent, 0x30253fc, and
+/// CDevA4AVoiceSession::onMFLEvent, 0x36a0146).
+bool isVoiceKeyPress(const void* event) {
+    static const uint32_t kVoiceKey = 0x3aU;
+    if (event == NULL || g_voice.event_vptr == NULL) {
+        return false;
+    }
+    const char* const e = static_cast<const char*>(event);
+    const void* vptr = NULL;
+    uint32_t key = 0U;
+    memcpy(&vptr, e, sizeof(vptr));
+    if (vptr != g_voice.event_vptr) {
+        return false;
+    }
+    memcpy(&key, e + 0x18, sizeof(key));
+    return key == kVoiceKey && e[0x1c] != 0 && e[0x24] == 0;
+}
+
+/// Our own listener: called by iDrive's dispatcher, on iDrive's thread, with each wheel key.
+void onWheelKeyEvent(void*, const void* event) {
+    try {
+        if (isVoiceKeyPress(event)) {
+            const bool aside = g_voice_carplay_on_top;
+            if (aside != g_voice.speech_detached) {
+                appLog("voice_key: press, CarPlay %s", aside ? "on screen" : "not on screen");
+            }
+            setIdriveVoiceAside(aside);
+        }
+    } catch (...) {
+        appLog("onWheelKeyEvent: caught unexpected exception");
+    }
+}
+
+void teardownVoiceListeners() {
+    if (g_voice.listening) {
+        // Once this returns, our listener is neither running nor called again.
+        callProcUnitEvent(false, &g_voice_listener_target,
+                          reinterpret_cast<void*>(&onWheelKeyEvent));
+        setIdriveVoiceAside(false);
+    }
+    memset(&g_voice, 0, sizeof(g_voice));  // iDrive may make the app again
 }
 
 bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
@@ -2579,7 +2924,7 @@ bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
             g_page_visible = visible;
             logTouchAction(g_touch.shown(visible, g_hold.pictureKeptAside(), &touchPortKeptOnce));
         }
-        syncVoiceListeners(visible && !g_hold.pictureKeptAside(), g_voice.a4a_detached);
+        g_voice_carplay_on_top = visible && g_hold.pictureOnTop(readCurrentServiceState());
         return true;
     } catch (...) {
         appLog("onCarPlayVisible: caught unexpected exception");
@@ -2598,7 +2943,7 @@ DriveModePopupSetting readDriveModePopup() {
     out.setting = -1;
     out.forced = -1;
 #ifndef _WIN32
-    if (g_fw_injected) {
+    if (g_fw_injected && g_voice_resolve_sym == NULL) {
         return out;
     }
     typedef uintptr_t (*GetUsageFn)();
@@ -2606,20 +2951,19 @@ DriveModePopupSetting readDriveModePopup() {
     typedef bool (*IsVariantSetFn)(void* server, unsigned id);
     typedef void* (*CacheByNameFn)(const char* name);
     typedef void* (*CacheEntryFn)(void* cache);
-    typedef void (*RequestFn)(void* entry);
     typedef bool (*IsPopupAvailableFn)(const void* device);
 
     // 1. Driving mode popup user setting: IDevCarFES::isPopupAvailable() (vtable slot 23).
-    // Only invoked if the live device's vtable slot holds this exact thunk symbol.
+    // Only invoked if the live device's vtable slot holds this exact thunk symbol, and only on a
+    // device that this thread's instance cache already holds: CPluginInstanceCacheTLS::request<T>()
+    // can wait on a semaphore and can reach abort(), so it is never called. Without the device the
+    // setting stays unread and the popup is expected.
     {
         CacheByNameFn by_name = NULL;
-        RequestFn req_fes = NULL;
-        void* sym_by_name = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
-        void* sym_req = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI10IDevCarFESEEvv");
-        void* sym_avail = dlsym(RTLD_DEFAULT, "_ZThn28_NK10CDevCarFES16isPopupAvailableEv");
-        if (sym_by_name != NULL && sym_req != NULL && sym_avail != NULL) {
+        void* sym_by_name = voiceResolveSym("_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
+        void* sym_avail = voiceResolveSym("_ZThn28_NK10CDevCarFES16isPopupAvailableEv");
+        if (sym_by_name != NULL && sym_avail != NULL) {
             memcpy(&by_name, &sym_by_name, sizeof(by_name));
-            memcpy(&req_fes, &sym_req, sizeof(req_fes));
             void* const cache = by_name("IDevCarFES");
             void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
             if (cache_vtbl != NULL && cache_vtbl[2] != NULL) {
@@ -2629,9 +2973,6 @@ DriveModePopupSetting readDriveModePopup() {
                 if (entry != NULL) {
                     void** const inst =
                         reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
-                    if (*inst == NULL) {
-                        req_fes(entry);
-                    }
                     void* const dev = *inst;
                     void** const vtbl = dev ? *static_cast<void***>(dev) : NULL;
                     if (vtbl != NULL && vtbl[23] == sym_avail) {
@@ -2646,10 +2987,10 @@ DriveModePopupSetting readDriveModePopup() {
 
     // 2. Forced-popup coding variant 0x519d via IHmiVariantServer::isVariantSet (vtable slot 3).
     {
-        void* sym_get = dlsym(
-            RTLD_DEFAULT, "_ZN9hmiplugin3getI17IHmiVariantServerEENS_25CPluginInstanceCacheUsageIT_EEv");
-        void* sym_use = dlsym(
-            RTLD_DEFAULT, "_ZNK9hmiplugin25CPluginInstanceCacheUsageI17IHmiVariantServerE3getEv");
+        void* sym_get = voiceResolveSym(
+            "_ZN9hmiplugin3getI17IHmiVariantServerEENS_25CPluginInstanceCacheUsageIT_EEv");
+        void* sym_use = voiceResolveSym(
+            "_ZNK9hmiplugin25CPluginInstanceCacheUsageI17IHmiVariantServerE3getEv");
         if (sym_get != NULL && sym_use != NULL) {
             GetUsageFn get_usage = NULL;
             UsageGetFn usage_get = NULL;
@@ -2683,6 +3024,9 @@ bool onGearChanged(void*, const BmwBasicStringU16& value) {
                 snprintf(msg, sizeof(msg), "gear %d", gear);
                 sendControl(g_control_name, msg);
             }
+            if (g_hold.pictureKeptAside()) {
+                g_voice_carplay_on_top = false;
+            }
         }
         return true;
     } catch (...) {
@@ -2700,6 +3044,9 @@ bool onPdcChanged(void*, const BmwBasicStringU16& value) {
             appLog("CDS sensors.PDCStatus = '%s' -> park assist %d", text, pdc);
             g_last_pdc = pdc;
             g_hold.pdcChanged(pdc);
+            if (g_hold.pictureKeptAside()) {
+                g_voice_carplay_on_top = false;
+            }
         }
         return true;
     } catch (...) {
@@ -2715,6 +3062,7 @@ void announceDriveMode(int mode) {
     snprintf(msg, sizeof(msg), "drivemode %d", mode);
     sendControl(g_control_name, msg);
     g_hold.driveModeChanged(monoSeconds());
+    appLog("drive mode %d: CarPlay makes room for iDrive's popup", mode);
 }
 
 bool onScreenChanged(void*, const BmwBasicStringU16& value) {
@@ -2749,6 +3097,12 @@ bool onCallStatusLine(int line, const BmwBasicStringU16& value) {
     const bool active = cdsCallActive(text);
     const bool was = callActive();
     g_call_line[line] = active;
+    const int state = cdsIntField(text, "state", -1);
+    if (state != g_call_state[line]) {
+        // Only the number: whatever else the car sends about a call stays out of the log.
+        appLog("CDS communication.callStatus%d: state %d -> %d", line, g_call_state[line], state);
+        g_call_state[line] = state;
+    }
     g_hold.callChanged(callActive(), monoSeconds());
     if (was != callActive()) {
         sendControl(g_control_name, callActive() ? "call 1" : "call 0");
@@ -2814,7 +3168,9 @@ bool onDriveModeProp(int prop, const BmwBasicStringU16& value) {
     if (!change) {
         return true;
     }
+    appLog("drive mode %d -> %d", was, v);
     const DriveModePopupSetting popup = readDriveModePopup();
+    appLog("drive mode popup: setting=%d forced=%d", popup.setting, popup.forced);
     if (!driveModePopupExpected(popup.setting, popup.forced)) {
         appLog("drive mode change: iDrive driving mode popup is off; CarPlay stays on screen");
         return true;
@@ -2848,6 +3204,40 @@ bool onDriveMode1(void*, const BmwBasicStringU16& v) {
     }
 }
 
+/// Issue #12: which value tells that the ignition is off? Only logged, nothing acts on it yet.
+/// Seen on an EntryNav2: keyPosition terminalStatus 10/13, vehicleConditionStatus 5/7/11,
+/// terminalStatus30b 13; engine.status 0 -> 1 -> 2 when the engine starts.
+void logIgnitionValue(int prop, const char* name, const BmwBasicStringU16& value) {
+    static const unsigned kMaxLines = 100U;
+    char text[sizeof(g_ignition_text[0])];
+    narrowU16(value, text, sizeof(text));
+    if (strcmp(text, g_ignition_text[prop]) == 0 || g_ignition_lines >= kMaxLines) {
+        return;
+    }
+    ++g_ignition_lines;
+    memcpy(g_ignition_text[prop], text, sizeof(text));
+    appLog("CDS %s = '%s'%s", name, text,
+           g_ignition_lines == kMaxLines ? " (further changes are not logged)" : "");
+}
+
+bool onKeyPosition(void*, const BmwBasicStringU16& v) {
+    try {
+        logIgnitionValue(0, "driving.keyPosition", v);
+    } catch (...) {
+        appLog("onKeyPosition: caught unexpected exception");
+    }
+    return true;
+}
+
+bool onEngineStatus(void*, const BmwBasicStringU16& v) {
+    try {
+        logIgnitionValue(1, "engine.status", v);
+    } catch (...) {
+        appLog("onEngineStatus: caught unexpected exception");
+    }
+    return true;
+}
+
 void subscribeRun(void*) {
     try {
         if (g_run_app == NULL) {
@@ -2862,6 +3252,8 @@ void subscribeRun(void*) {
         g_drive_mode_sub_at = monoSeconds();
         addCdsProperty(g_run_app, "driving.mode", &onDriveMode0);
         addCdsProperty(g_run_app, "driving.mode35up", &onDriveMode1);
+        addCdsProperty(g_run_app, "driving.keyPosition", &onKeyPosition);
+        addCdsProperty(g_run_app, "engine.status", &onEngineStatus);
     } catch (...) {
         appLog("subscribeRun: caught unexpected exception");
     }
@@ -2905,11 +3297,11 @@ void statusRun(void*) {
             if (pathExists(std::string(g_data_dir) + "/autostart")) {
                 const ServiceState d0 = readCurrentServiceState();
                 if (d0.pid == 0 && bootGuardAllowsInDir(g_data_dir, now_sec)) {
-                    g_autostart_at = up_sec;
-                    launchDaemonProcess();
+                    launchAutostart(up_sec);
                 }
             }
         }
+        stepAutostartRelaunch(now_sec, up_sec);
 
         const ServiceState d = readCurrentServiceState();
         pollCopyLogsHelper(up_sec);
@@ -2981,10 +3373,11 @@ void statusRun(void*) {
 
         g_hold.poll(d, monoSeconds(), monotonicMillis());
         postMediaRetry();
-        syncVoiceListeners(g_hold.pictureOnTop(d), connected);
+        const bool on_top = g_hold.pictureOnTop(d);
+        g_voice_carplay_on_top = on_top;
         {
             TouchLock lock;
-            logTouchAction(g_touch.poll(g_page_visible, g_hold.pictureOnTop(d), &touchPortKeptOnce));
+            logTouchAction(g_touch.poll(g_page_visible, on_top, &touchPortKeptOnce));
         }
         if (g_fw.post_runnable != NULL) {
             g_fw.post_runnable(g_run_app, &g_status_runnable, kStatusPollMs);
@@ -3040,7 +3433,9 @@ bool appOnInit(void* self) {
         }
         autostart::Setting delay;
         delay.load(dataPath("carplay.conf"));
-        g_autostart_delay_sec = autostart::kPresets[delay.index].seconds;
+        g_autostart_delay_sec = g_autostart_delay_test >= 0L
+                                    ? g_autostart_delay_test
+                                    : autostart::kPresets[delay.index].seconds;
         g_init_time = monoSeconds();
         if (g_init_time <= 0) {
             g_init_time = 1;  // 0 means "not initialised" to the guard reset
@@ -3048,6 +3443,7 @@ bool appOnInit(void* self) {
         const bool ok = (g_fw.on_init != NULL) ? g_fw.on_init(self) : true;
         g_run_app = self;
         writeVehicleCodingFiles();
+        initVoiceListenerApi();
         syncSettingsModels(self);
         updateTextModel(self, rhmi::kStartupDelayModel, autostart::kPresets[delay.index].text_id);
         makeRunnable(g_spin_runnable, &spinRun);
@@ -3080,7 +3476,7 @@ void appOnError(void*, unsigned code, const BmwBasicStringChar& text) {
 
 void appOnFinalize(void* self) {
     try {
-        syncVoiceListeners(false, false);
+        teardownVoiceListeners();
         setHomeCarPlayBarVisible(false);
         g_run_app = NULL;
         {
@@ -3158,6 +3554,7 @@ void destroyApp(void* app) {
         if (!app) {
             return;
         }
+        teardownVoiceListeners();
         void** vt = *reinterpret_cast<void***>(app);
         if (vt != NULL && vt[1] != NULL) {
             void (*deleting_dtor)(void*) = NULL;
@@ -3277,6 +3674,14 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
                              test_opts->settings_restart_file, g_settings_restart_file);
             copyPathOverride(g_ddp_needs_reboot_file_buf, sizeof(g_ddp_needs_reboot_file_buf),
                              test_opts->ddp_needs_reboot_file, g_ddp_needs_reboot_file);
+            g_voice_version_file = "/etc/version";
+            g_voice_resolve_sym = NULL;
+            if (test_opts->voice_api != NULL) {
+                if (test_opts->voice_api->version_file != NULL) {
+                    g_voice_version_file = test_opts->voice_api->version_file;
+                }
+                g_voice_resolve_sym = test_opts->voice_api->resolve_sym;
+            }
             if (test_opts->stop_term_ms > 0L) {
                 g_stop_term_ms = test_opts->stop_term_ms;
             }
@@ -3288,6 +3693,14 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
             }
             if (test_opts->launch_debounce_ms >= 0L) {
                 g_launch_debounce_ms = test_opts->launch_debounce_ms;
+            }
+            if (test_opts->autostart_delay_sec >= 0L) {
+                g_autostart_delay_test = test_opts->autostart_delay_sec;
+            }
+            for (unsigned i = 0U; i < kAutostartRelaunches; ++i) {
+                if (test_opts->autostart_relaunch_ms[i] >= 0L) {
+                    g_autostart_relaunch_ms[i] = test_opts->autostart_relaunch_ms[i];
+                }
             }
         }
     } catch (...) {

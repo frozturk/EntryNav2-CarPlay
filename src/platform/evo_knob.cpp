@@ -296,6 +296,11 @@ void EvoKnob::setAudioButtonCallback(AudioButtonCallback cb, void* user) {
     audio_btn_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
 }
 
+void EvoKnob::setDroppedCallback(DroppedCallback cb, void* user) {
+    detail::EvoStateLock lock(state_sync_);
+    dropped_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
+}
+
 void EvoKnob::setQueryOlderImmediately(bool immediate) {
     query_older_immediately_ = immediate;
     protocol_.setQueryOlderImmediately(immediate);
@@ -444,6 +449,32 @@ void EvoKnob::emitZbe3(const hid::Zbe3Event& hw) {
         cb(hw, user);
         detail::EvoStateLock lock(state_sync_);
         zbe3_slot_.exitLocked(tid, gen, state_sync_);
+    }
+}
+
+void EvoKnob::noteDropped(const char* name, int delta, bool phone_key) {
+    DroppedCallback cb = NULL;
+    void* user = NULL;
+    uint64_t gen = 0U;
+    const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
+    const char* why = "dropped: not a CarPlay key";
+    bool entered = false;
+    {
+        detail::EvoStateLock lock(state_sync_);
+        if (mode_ != kInputForward) {
+            return;
+        }
+        if (!owned_) {
+            why = "dropped: CarPlay does not have the screen";
+        } else if (phone_key && phone_to_idrive_) {
+            why = "dropped: call, the key stays with iDrive";
+        }
+        entered = dropped_slot_.tryEnterLocked(tid, cb, user, gen);
+    }
+    if (entered) {
+        cb(name, delta, why, user);
+        detail::EvoStateLock lock(state_sync_);
+        dropped_slot_.exitLocked(tid, gen, state_sync_);
     }
 }
 
@@ -611,6 +642,8 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                 cb(true, user);
                 detail::EvoStateLock lock(state_sync_);
                 mfl_tel_slot_.exitLocked(tid, gen, state_sync_);
+            } else {
+                noteDropped("wheel TEL", 0, true);
             }
             return;
         } else if (tel == 0 && tel_down_) {
@@ -654,6 +687,8 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                 cb(true, user);
                 detail::EvoStateLock lock(state_sync_);
                 mfl_ptt_slot_.exitLocked(tid, gen, state_sync_);
+            } else {
+                noteDropped("wheel VOICE", 0, false);
             }
         } else if (ptt == 0 && ptt_down_) {
             ptt_down_ = false;
@@ -891,6 +926,8 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                 if (e_entered) {
                     event_slot_.exitLocked(tid, egen, state_sync_);
                 }
+            } else {
+                noteDropped(ev[i].name, ev[i].delta, false);
             }
             continue;
         }
@@ -1062,6 +1099,9 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
             if (e_entered) {
                 event_slot_.exitLocked(tid, egen, state_sync_);
             }
+        }
+        if (ev[i].down && !emit_zbe3) {
+            noteDropped(ev[i].name, 0, ev[i].key == kCcsKeyCom);
         }
     }
 }

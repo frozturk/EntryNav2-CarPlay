@@ -145,6 +145,8 @@ private:
     bool handleGuidanceUpdate(const ParameterList& params);
     bool handleManeuverUpdate(const ParameterList& params);
     void rebuildSnapshot();
+    /// The distance to `turn` while the phone sends only the length of the step that ends there.
+    void stepDistance(const RouteGuidanceManeuver& turn, std::string& text, std::string& unit);
     const RouteGuidanceManeuver* findManeuver(uint16_t index) const;
 
     CsmFramer framer_;
@@ -160,8 +162,42 @@ private:
     bool has_distance_raw_;
     uint8_t distance_units_;
     bool has_distance_units_;
+    uint32_t total_m_;        // distance to the destination
+    bool has_total_;
+    uint32_t step_base_m_;    // total_m_ when the step in step_index_ was first shown
+    bool has_step_base_;
+    uint16_t step_index_;
     std::map<uint16_t, RouteGuidanceManeuver> maneuvers_;
     RouteGuidanceSnapshot current_;
+};
+
+/// Notices that the phone went silent while a route is shown: the cluster would keep the last arrow
+/// and distance for good. Any iAP2 message counts as a sign of life, not only route guidance: a phone
+/// may have nothing new to say about the route.
+class GuidanceWatchdog {
+public:
+    enum Action {
+        kNothing,
+        kAskAgain,  ///< Subscribe to route guidance again.
+        kHide       ///< Take the old guidance off the cluster (and ask again).
+    };
+
+    GuidanceWatchdog();
+
+    void reset();
+
+    /// A message arrived. Returns true if the guidance was hidden and has to be drawn again.
+    bool onMessage(int64_t now_ms, bool guidance);
+
+    /// Call regularly; `active` is whether a route is being shown.
+    Action step(int64_t now_ms, bool active);
+
+    bool hidden() const { return hidden_; }
+
+private:
+    int64_t last_ms_;
+    int64_t next_ask_ms_;
+    bool hidden_;
 };
 
 }  // namespace iap2

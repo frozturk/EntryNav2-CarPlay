@@ -53,6 +53,7 @@ enum StreamRole {
 const int64_t kTakenPauseMs = 1500;
 const uint32_t kTelephonyRouteHoldMs = 1500U;
 const int64_t kCallAltOpenMs = 3000;  // then the call goes back to the main source
+const int64_t kRoutePollMs = 50;     // how often a stream looks whether its route is granted
 // A prebuffering stream fed in real time needs about media_prebuffer_ms to fill, so the "play what
 // is queued" deadline is that plus this margin: it only cuts short a sound that never reaches the
 // threshold (shorter than the prebuffer), not a healthy one that is a little slow.
@@ -432,6 +433,7 @@ EvoAudioConfig::EvoAudioConfig()
       media_fallback_devices(1U, std::string("plug:7ch")),
       alt_fallback_devices(),
       route_open_retry_ms(6000U),
+      route_settle_ms(200U),
       alt_route_hold_ms(2000U),
       media_route_hold_ms(0U) {}
 
@@ -783,6 +785,7 @@ struct EvoAudioSink::Impl {
         int64_t retry_at_ms;        // 0 = open now
         int64_t route_deadline_ms;  // 0 = not started
         unsigned route_retries;
+        bool route_wait_logged;     // "waits for the car" was logged for this open
         bool taken;                 // kTaken, or parked while taken
         int64_t last_loud_ms;       // kTaken: when the phone last sent sound
         bool on_alt;                // telephony moved to the alt route, the main one is paused
@@ -830,6 +833,7 @@ struct EvoAudioSink::Impl {
               retry_at_ms(0),
               route_deadline_ms(0),
               route_retries(0U),
+              route_wait_logged(false),
               taken(false),
               last_loud_ms(0),
               on_alt(false),
@@ -1156,6 +1160,7 @@ struct EvoAudioSink::Impl {
         e->retry_at_ms = 0;
         e->route_deadline_ms = 0;
         e->route_retries = 0U;
+        e->route_wait_logged = false;
     }
 
     void parkDeviceOwnersLocked(const std::string& dev) {
@@ -1197,6 +1202,7 @@ struct EvoAudioSink::Impl {
             best->retry_at_ms = 0;
             best->route_deadline_ms = 0;
             best->route_retries = 0U;
+            best->route_wait_logged = false;
             const int32_t resume_gain =
                 (best->role == kRoleMedia && isMediaDuckedLocked()) ? config.duck_gain_q15
                                                                     : kUnityGainQ15;
@@ -1477,6 +1483,10 @@ struct EvoAudioSink::Impl {
         std::vector<void*> to_close_pcms;
         std::vector<int16_t> pop_buf;
         std::vector<int16_t> out_buf;
+        // When the worker first saw each route granted (0 = not granted now): the main device is
+        // opened route_settle_ms later.
+        int64_t media_granted_ms = 0;
+        int64_t alt_granted_ms = 0;
 
         for (;;) {
             StreamEntry* to_open = NULL;
@@ -1486,6 +1496,7 @@ struct EvoAudioSink::Impl {
             unsigned int open_rate = 0;
             int64_t open_deadline_ms = 0;
             unsigned open_retries = 0U;
+            bool open_wait_logged = false;
 
             std::vector<uint16_t> give_back;
             const char* give_back_why = "";
@@ -1560,6 +1571,7 @@ struct EvoAudioSink::Impl {
                             }
                             open_deadline_ms = e->route_deadline_ms;
                             open_retries = e->route_retries;
+                            open_wait_logged = e->route_wait_logged;
                             break;
                         }
                     }
@@ -1631,14 +1643,18 @@ struct EvoAudioSink::Impl {
             if (to_open != NULL) {
                 void* pcm = NULL;
                 int err = -1;
-                // alpha.9: ask the car for the role's vMOST route before the first open. While
-                // it is being built (and not refused), only the primary PCM is tried: `auxbt`
-                // releases 01ch once the car has switched source.
+                // alpha.9: ask the car for the role's vMOST route before the first open.
+                // #51: the device is not opened before the car has granted the route. Until then
+                // another source may have it (`auxbt` on 01ch), and an open that fails makes the
+                // car's alsa-lib remove the semaphore all of its dshare devices share: BMW's
+                // player then aborts and the head unit restarts.
                 const uint16_t route = routeForRole(open_role);
                 bool route_wait = false;
+                bool waits_for_car = false;  // no open in this pass
+                int64_t wait_until_ms = 0;
                 AudioRouteState route_state = kRouteIdle;
                 if (route != 0U) {
-                    if (open_retries == 0U) {
+                    if (open_retries == 0U && !open_wait_logged) {
                         CARPLAY_LOG_INFO(kTag, "audio route: %s stream needs vMOST route 0x%x before "
                                          "ALSA %s", open_role == kRoleAlt ? "alt" : "main",
                                          static_cast<unsigned>(route), open_dev.c_str());
@@ -1650,11 +1666,33 @@ struct EvoAudioSink::Impl {
                         media_used_route = open_role == kRoleMedia;
                     }
                     route_state = routes->state(route);
-                    route_wait = monotonicMillis() < open_deadline_ms &&
+                    const int64_t now_ms = monotonicMillis();
+                    route_wait = now_ms < open_deadline_ms &&
                                  route_state != kRouteRefused && route_state != kRouteFailed;
+                    const bool main_route = open_role != kRoleAlt;
+                    int64_t& granted_ms = main_route ? media_granted_ms : alt_granted_ms;
+                    if (route_state != kRouteHeld) {
+                        granted_ms = 0;
+                    } else if (granted_ms == 0) {
+                        granted_ms = now_ms;
+                    }
+                    // BMW's player has the main device only; nobody else plays on the other one.
+                    const int64_t settle_ms =
+                        main_route ? static_cast<int64_t>(config.route_settle_ms) : 0;
+                    if (route_wait && route_state != kRouteHeld) {
+                        waits_for_car = true;
+                        wait_until_ms = now_ms + kRoutePollMs;
+                    } else if (route_wait && now_ms - granted_ms < settle_ms) {
+                        waits_for_car = true;
+                        wait_until_ms = granted_ms + settle_ms;
+                    }
                 }
                 // Visit 10: primary device, then the role's fallback chain; 2ch then 1ch.
-                std::vector<std::string> candidates(1U, open_dev);
+                // Without the route the primary device is somebody else's: only the others.
+                std::vector<std::string> candidates;
+                if (route == 0U || route_state == kRouteHeld) {
+                    candidates.push_back(open_dev);
+                }
                 const std::vector<std::string>* extra =
                     route_wait                ? NULL
                     : (open_role == kRoleMedia) ? &config.media_fallback_devices
@@ -1667,12 +1705,13 @@ struct EvoAudioSink::Impl {
                         }
                     }
                 }
-                for (size_t c = 0; c < candidates.size() && pcm == NULL; ++c) {
+                for (size_t c = 0; !waits_for_car && c < candidates.size() && pcm == NULL; ++c) {
                     const unsigned int tries = (open_ch == 2U) ? 2U : 1U;
                     for (unsigned int t = 0; t < tries && pcm == NULL; ++t) {
                         const unsigned int ch = (t == 0U) ? open_ch : 1U;
                         err = api.snd_pcm_open(&pcm, candidates[c].c_str(), alsa::kStreamPlayback,
                                                alsa::kOpenBlock);
+                        const bool opened = err >= 0;
                         if (err >= 0) {
                             err = api.snd_pcm_set_params(pcm, alsa::kFormatS16Le,
                                                          alsa::kAccessRwInterleaved, ch, open_rate,
@@ -1702,6 +1741,9 @@ struct EvoAudioSink::Impl {
                                              candidates[c].c_str(), open_rate, ch,
                                              api.snd_strerror(err));
                         }
+                        if (!opened) {
+                            break;  // not ours to open: fewer channels change nothing about that
+                        }
                     }
                 }
 
@@ -1720,8 +1762,33 @@ struct EvoAudioSink::Impl {
                     } else if (err < 0) {
                         stats.open_failures += 1;
                     }
+                } else if (waits_for_car) {
+                    // Nothing was opened. Looked at again shortly; a grant does not wake us.
+                    to_open->state = kNeedOpen;
+                    to_open->retry_at_ms = wait_until_ms;
+                    if (!to_open->route_wait_logged) {
+                        to_open->route_wait_logged = true;
+                        CARPLAY_LOG_INFO(kTag, "audio route: ALSA %s stays closed until the car has "
+                                         "granted vMOST route 0x%x (%s now)", open_dev.c_str(),
+                                         static_cast<unsigned>(route),
+                                         audioRouteStateName(route_state));
+                    }
+                } else if (candidates.empty()) {
+                    CARPLAY_LOG_ERROR(kTag, "audio route: vMOST route 0x%x is %s: ALSA %s left "
+                                      "alone, no other device for the %s stream",
+                                      static_cast<unsigned>(route),
+                                      audioRouteStateName(route_state), open_dev.c_str(),
+                                      open_role == kRoleAlt ? "alt" : "main");
+                    stats.open_failures += 1;
+                    if (to_open->on_alt) {
+                        moveTelephonyLocked(to_open, false);
+                    } else {
+                        to_open->state = kFailed;
+                        to_open->ring.clear();
+                        promoteParkedOwnerLocked(to_open->device_name);
+                    }
                 } else if ((err < 0 || pcm == NULL) && route_wait) {
-                    // Retry the primary PCM while the car builds the route (bounded by
+                    // The route is ours, the device not yet: retry the primary PCM (bounded by
                     // route_open_retry_ms, then the fallback chain runs once).
                     to_open->state = kNeedOpen;
                     to_open->route_retries += 1U;
@@ -1920,6 +1987,11 @@ void EvoAudioSink::onRouteBack(uint16_t route) {
         }
         if (e->state == Impl::kTaken) {
             impl_->reopenTakenLocked(e);
+            if (Impl::outputRole(e) != kRoleAlt) {
+                // #51: BMW's player closes the device around now, not before.
+                e->retry_at_ms =
+                    monotonicMillis() + static_cast<int64_t>(impl_->config.route_settle_ms);
+            }
         }
         e->taken = false;
     }

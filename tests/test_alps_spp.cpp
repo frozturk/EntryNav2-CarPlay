@@ -15,6 +15,7 @@
 
 #include "carplay/iap2_link.hpp"
 #include "carplay/platform/alps_spp.hpp"
+#include "carplay/platform/bt_music_release.hpp"
 #include "carplay/platform/bt_rfcomm.hpp"
 #include "carplay/platform/bt_transport.hpp"
 #include "carplay/platform/elf_symbols.hpp"
@@ -766,13 +767,30 @@ struct FakeDbusWorld {
     std::vector<std::vector<uint8_t> > sent_uuid_reqs;
     uint8_t stored_cfg[kAlpsMaxInstances];
     int data_req_count;
+    std::vector<FakeDbusMsg> sent_link_reqs;  // BtApplDevice(Dis)connectReq, ...DisconnectAllReq
+    bool fail_dispatch;
+    int fail_bus_get_count;
+    int bus_get_count;
+    bool pause_in_err_free;
+    bool in_err_free;
+    bool resume_err_free;
+    size_t flushed_link_reqs;
+    size_t flushed_before_close;
 
     FakeDbusWorld()
         : filter_fn(NULL),
           filter_user_data(NULL),
           closed(false),
           fc_paused(false),
-          data_req_count(0) {
+          data_req_count(0),
+          fail_dispatch(false),
+          fail_bus_get_count(0),
+          bus_get_count(0),
+          pause_in_err_free(false),
+          in_err_free(false),
+          resume_err_free(false),
+          flushed_link_reqs(0U),
+          flushed_before_close(0U) {
         for (unsigned i = 0; i < kAlpsMaxInstances; ++i) {
             stored_cfg[i] = (i <= 1U) ? 1U : 0U;
         }
@@ -802,6 +820,15 @@ struct FakeDbusWorld {
         }
         sent_data_reqs.clear();
         sent_uuid_reqs.clear();
+        sent_link_reqs.clear();
+        fail_dispatch = false;
+        fail_bus_get_count = 0;
+        bus_get_count = 0;
+        pause_in_err_free = false;
+        in_err_free = false;
+        resume_err_free = false;
+        flushed_link_reqs = 0U;
+        flushed_before_close = 0U;
         for (unsigned i = 0; i < kAlpsMaxInstances; ++i) {
             stored_cfg[i] = (i <= 1U) ? 1U : 0U;
         }
@@ -830,16 +857,49 @@ void fakeErrFree(DbusErrorRaw* e) {
     if (e != NULL) {
         memset(e, 0, sizeof(*e));
     }
+    FakeDbusWorld& w = FakeDbusWorld::instance();
+    bool pause = false;
+    {
+        LockGuard g(w.mu);
+        if (w.pause_in_err_free) {
+            w.pause_in_err_free = false;
+            w.in_err_free = true;
+            pause = true;
+        }
+    }
+    while (pause) {
+        {
+            LockGuard g(w.mu);
+            if (w.resume_err_free) {
+                break;
+            }
+        }
+        ::usleep(5000);
+    }
 }
 
 DbusConnection* fakeBusGetPrivate(int, DbusErrorRaw*) {
-    return reinterpret_cast<DbusConnection*>(&FakeDbusWorld::instance());
+    FakeDbusWorld& w = FakeDbusWorld::instance();
+    LockGuard g(w.mu);
+    ++w.bus_get_count;
+    if (w.fail_bus_get_count > 0) {
+        --w.fail_bus_get_count;
+        return NULL;
+    }
+    return reinterpret_cast<DbusConnection*>(&w);
 }
 void fakeBusAddMatch(DbusConnection*, const char*, DbusErrorRaw*) {}
 void fakeConnExitOnDisc(DbusConnection*, dbus_bool_raw) {}
 void fakeConnClose(DbusConnection*) {
-    LockGuard g(FakeDbusWorld::instance().mu);
-    FakeDbusWorld::instance().closed = true;
+    FakeDbusWorld& w = FakeDbusWorld::instance();
+    LockGuard g(w.mu);
+    w.flushed_before_close = w.flushed_link_reqs;
+    w.closed = true;
+}
+void fakeConnFlush(DbusConnection*) {
+    FakeDbusWorld& w = FakeDbusWorld::instance();
+    LockGuard g(w.mu);
+    w.flushed_link_reqs = w.sent_link_reqs.size();
 }
 void fakeConnUnref(DbusConnection*) {}
 dbus_bool_raw fakeConnAddFilter(DbusConnection*,
@@ -871,6 +931,11 @@ FakeDbusMsg* makeFakeSignal(const char* iface, const char* member, const char* s
 dbus_bool_raw fakeConnSend(DbusConnection*, DbusMessage* dm, uint32_t*) {
     FakeDbusMsg* m = asMsg(dm);
     FakeDbusWorld& w = FakeDbusWorld::instance();
+    if (m->iface == kAlpsDbusDmInterface && m->member.compare(0, 12, "BtApplDevice") == 0) {
+        LockGuard g(w.mu);
+        w.sent_link_reqs.push_back(*m);
+        return 1U;
+    }
     if (m->iface == kAlpsDbusSppInterface && m->member == "BtApplSppSetUuidReq") {
         if (m->args.size() >= 3U) {
             const uint8_t inst = m->args[0].u8;
@@ -961,6 +1026,12 @@ dbus_bool_raw fakeConnSend(DbusConnection*, DbusMessage* dm, uint32_t*) {
 
 DbusMessage* fakeSendWithReply(DbusConnection*, DbusMessage* q, int, DbusErrorRaw*) {
     FakeDbusMsg* req = asMsg(q);
+    if (req->iface == kAlpsDbusDmInterface && req->member.compare(0, 9, "BtApplDev") == 0) {
+        FakeDbusWorld& w = FakeDbusWorld::instance();
+        LockGuard g(w.mu);
+        w.sent_link_reqs.push_back(*req);
+        w.flushed_link_reqs = w.sent_link_reqs.size();  // waiting for the reply flushes
+    }
     FakeDbusMsg* rsp = new FakeDbusMsg;
     rsp->msg_type = 2;
     if (req->member == "GetNameOwner") {
@@ -979,7 +1050,7 @@ dbus_bool_raw fakeReadWriteDispatch(DbusConnection* conn, int /*timeout_ms*/) {
     void* ud = NULL;
     {
         LockGuard g(w.mu);
-        if (w.closed) {
+        if (w.closed || w.fail_dispatch) {
             return 0U;
         }
         if (!w.incoming_signals.empty()) {
@@ -1151,6 +1222,7 @@ DbusApi buildFakeDbusApi() {
     api.connection_add_filter = &fakeConnAddFilter;
     api.connection_remove_filter = &fakeConnRemoveFilter;
     api.connection_send = &fakeConnSend;
+    api.connection_flush = &fakeConnFlush;
     api.connection_send_with_reply_and_block = &fakeSendWithReply;
     api.connection_read_write_dispatch = &fakeReadWriteDispatch;
     api.message_new_method_call = &fakeNewMethodCall;
@@ -1760,6 +1832,77 @@ TEST_CASE(dbusAlpsSppLinkWithFakeDbusTable) {
     CHECK(!link.isRunning());
 #endif
 }
+
+#ifndef _WIN32
+size_t waitLinkReqs(size_t n) {
+    for (int i = 0; i < 200; ++i) {
+        {
+            LockGuard g(FakeDbusWorld::instance().mu);
+            if (FakeDbusWorld::instance().sent_link_reqs.size() >= n) {
+                break;
+            }
+        }
+        ::usleep(10000);
+    }
+    LockGuard g(FakeDbusWorld::instance().mu);
+    return FakeDbusWorld::instance().sent_link_reqs.size();
+}
+
+TEST_CASE(btMusicReleaseDropsBluetoothOncePerSession) {
+    // The car refuses BtApplDeviceDisconnectReq for music (function 4), so all links are dropped.
+    FakeDbusWorld& w = FakeDbusWorld::instance();
+    w.reset();
+    const DbusApi api = buildFakeDbusApi();
+    carplay::platform::BtMusicRelease music(&api);
+    music.stop();  // no session yet: no thread, no request
+    CHECK_EQ(0U, w.sent_link_reqs.size());
+    for (size_t session = 1U; session <= 2U; ++session) {
+        music.release();
+        music.stop();
+        REQUIRE(w.sent_link_reqs.size() == session);  // once, and nothing to give back
+        CHECK_EQ(std::string("BtApplDevDisconnectAllReq"), w.sent_link_reqs[session - 1U].member);
+        CHECK(w.sent_link_reqs[session - 1U].args.empty());
+        CHECK_EQ(session, w.flushed_before_close);
+        CHECK(w.closed);
+        w.closed = false;
+    }
+}
+
+TEST_CASE(btMusicReleaseKeepsARequestMadeWhileAnotherFails) {
+    FakeDbusWorld& w = FakeDbusWorld::instance();
+    const DbusApi api = buildFakeDbusApi();
+    w.reset();
+    {
+        LockGuard g(w.mu);
+        w.fail_bus_get_count = 1;
+        w.pause_in_err_free = true;
+    }
+    {
+        carplay::platform::BtMusicRelease music(&api);
+        music.release();
+        for (int i = 0; i < 200; ++i) {
+            {
+                LockGuard g(w.mu);
+                if (w.in_err_free) {
+                    break;
+                }
+            }
+            ::usleep(5000);
+        }
+        {
+            LockGuard g(w.mu);
+            REQUIRE(w.in_err_free);
+        }
+        music.release();
+        {
+            LockGuard g(w.mu);
+            w.resume_err_free = true;
+        }
+        CHECK_EQ(1U, waitLinkReqs(1U));
+        music.stop();
+    }
+}
+#endif
 
 TEST_CASE(btTransportSelectionAndByteSink) {
     // 1. Both ALPS and RFCOMM capable -> ALPS preferred!

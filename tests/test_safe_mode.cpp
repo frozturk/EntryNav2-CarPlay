@@ -554,7 +554,9 @@ TEST_CASE(parsesCallGain) {
     const std::string conf = plat::joinPath(dir, "carplay.conf");
     plat::DaemonFileConfig defaults;
     CHECK_EQ(15U, defaults.call_gain_db);
-    CHECK(defaults.release_bt_music);
+    // #51: the car's Bluetooth is left alone unless the owner asks for the drop.
+    CHECK(!defaults.release_bt_music);
+    CHECK(!plat::CarPlayDaemonConfig().release_bt_music);
     // The file alone changes no sound: main.cpp applies the gain in "Car speakers" mode only.
     plat::CarPlayDaemonConfig d;
     plat::applyDaemonFileConfig(defaults, d);
@@ -583,6 +585,12 @@ TEST_CASE(parsesCallGain) {
     CHECK(!quiet.echo_cancel);
     plat::applyDaemonFileConfig(quiet, d);
     CHECK(!d.release_bt_music);
+    const std::string on = "release_bt_music=1\n";
+    REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(on.data()), on.size()));
+    plat::DaemonFileConfig drop;
+    CHECK(plat::loadDaemonConfigFile(conf, drop, why));
+    plat::applyDaemonFileConfig(drop, d);
+    CHECK(d.release_bt_music);
     removeTempDir(dir);
 }
 

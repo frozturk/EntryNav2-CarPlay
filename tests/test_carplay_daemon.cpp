@@ -4449,9 +4449,25 @@ TEST_CASE(daemonDropsBluetoothUnlessTheCarRefusedItsSpeakers) {
         CHECK_EQ(refuse != 0, plat::pathExists(cfg.settings_restart_file));
 
         carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+        // The iPhone says it again later, when Bluetooth has come back: once per session is
+        // enough, or the car's Bluetooth would be dropped again and again.
+        for (int again = 0; again < 3; ++again) {
+            daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
+            const int64_t sent_by = plat::monotonicMillis() + 150;
+            while (plat::monotonicMillis() < sent_by) {
+                daemon.reactor().runOnce(10);
+            }
+        }
+        {
+            plat::LockGuard g(st.mu);
+            CHECK_EQ(refuse != 0 ? 0U : 1U, static_cast<unsigned>(st.requests.size()));
+        }
+        // The next session asks again.
+        daemon.onSessionEnded(*fake_sess);
+        daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
         daemon.onCommand(*fake_sess, "disableBluetooth", carplay::bplist::Value::makeDict());
         daemon.stop();  // joins the worker
-        REQUIRE(st.requests.size() == (refuse != 0 ? 0U : 1U));
+        REQUIRE(st.requests.size() == (refuse != 0 ? 0U : 2U));
         if (refuse == 0) {
             CHECK_EQ(std::string("BtApplDevDisconnectAllReq"), st.requests[0]);
         }

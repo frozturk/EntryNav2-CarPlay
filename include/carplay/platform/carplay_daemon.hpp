@@ -142,8 +142,9 @@ struct CarPlayDaemonConfig {
     /// Menu "Car speakers": be the audio source 24.70 ourselves (audio_source_helper.hpp) and play
     /// calls and Siri on the media route too. Needs audio_over_bluetooth = false.
     bool own_audio_source;
-    /// Issue #47 (conf `release_bt_music`, default 1): with own_audio_source, drop the
-    /// phone's Bluetooth once when the iPhone asks for it (bt_music_release.hpp).
+    /// Issue #47 (conf `release_bt_music`, default 0): with own_audio_source, drop every Bluetooth
+    /// link of the car once per session when the iPhone asks for it (bt_music_release.hpp). Off
+    /// since #51 is handled where it happens (sem_guard.hpp, evo_audio.hpp route_settle_ms).
     bool release_bt_music;
     std::string settings_restart_file;
     EvoMicConfig mic_config;
@@ -206,7 +207,7 @@ struct CarPlayDaemonConfig {
           audio_over_bluetooth(false),
           vmost_audio_route(true),
           own_audio_source(false),
-          release_bt_music(true),
+          release_bt_music(false),
           settings_restart_file(contract::kSettingsRestartFile),
           mic_config(),
           knob_config(),
@@ -429,6 +430,7 @@ private:
     SessionServer* server_;
     CarPlayConnectivity connectivity_;
     BtMusicRelease bt_music_;
+    bool bt_music_asked_;  // in this session
 
     EvoKnob knob_;
     EvoTouch touch_;

@@ -188,6 +188,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       server_(NULL),
       connectivity_(reactor_, rng_),
       bt_music_(),
+      bt_music_asked_(false),
       knob_(),
       touch_(),
       input_bridge_(NULL),
@@ -1571,8 +1572,10 @@ void CarPlayDaemon::onCommand(session::Session& /*session*/,
     } else if (type == "disableBluetooth") {
         CARPLAY_LOG_INFO("airplay", "disableBluetooth %s", commandText(params).c_str());
         // Our own wireless session has its iAP2 link on the same Bluetooth stack: not dropped there.
+        // Once per session: the iPhone may say it again when Bluetooth has come back.
         if (config_.own_audio_source && config_.release_bt_music && !speakers_off_ &&
-            connectivity_.activeTransport() != kActiveWireless) {
+            !bt_music_asked_ && connectivity_.activeTransport() != kActiveWireless) {
+            bt_music_asked_ = true;
             bt_music_.release();
         }
     }
@@ -1594,6 +1597,7 @@ void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     route_guidance_.reset();
     kombi_hud_.onSessionEnded();
     session_focus_initialized_ = false;
+    bt_music_asked_ = false;
     last_modes_text_.clear();
     stream_started_ms_ = 0;
     last_keyframe_req_ms_ = 0;

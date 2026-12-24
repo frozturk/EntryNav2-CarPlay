@@ -28,9 +28,9 @@ func main() {
 	}
 	err = wails.Run(&options.App{
 		Title:       "EntryNav2 CarPlay Installer",
-		Width:       1040,
-		Height:      760,
-		MinWidth:    820,
+		Width:       1200,
+		Height:      720,
+		MinWidth:    880,
 		MinHeight:   600,
 		AssetServer: &assetserver.Options{Assets: dist},
 		OnStartup:   app.startup,

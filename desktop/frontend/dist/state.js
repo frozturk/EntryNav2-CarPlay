@@ -2,10 +2,8 @@
 import { I18N } from './i18n.js';
 import { sameVersion } from './lib.js';
 
-export var VIEWS = ['connect', 'compat', 'versions', 'logs', 'about'];
-
 export var S = {
-  lang: 'en', view: 'connect', version: '',
+  lang: 'en', version: '',
   discovery: null, discovering: false,
   host: '', hostTyped: false, port: '22', password: '', defaultPassword: '', passwordTyped: false, showPassword: false,
   connecting: false, connectError: null, formError: null,
@@ -32,9 +30,6 @@ export function t(key, args) {
 export function running() { return !!(S.op && S.op.running); }
 export function busy() { return running() || S.connecting || S.restartBusy; }
 
-// The running or finished operation takes the place of the view it was started from.
-export function opOnScreen() { return !!S.op && S.op.home === S.view; }
-
 // True when a job may still be running in the car.
 export function changesCar(op) { return op.locked && !/^The job did not start/.test(op.error ? op.error.detail : ''); }
 
@@ -59,7 +54,7 @@ export function versionText(v) {
   return /^\d/.test(v) ? 'v' + v : v;
 }
 
-// Where the connection stands. The rail drawing and the connection view both use it.
+// Where the connection stands. The top bar drawing and the connection section both use it.
 export function linkState() {
   if (S.unit) return 'connected';
   if (S.connecting) return 'connecting';

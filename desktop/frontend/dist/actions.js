@@ -1,9 +1,9 @@
 // Everything that talks to the backend.
-import { parseError, installAction } from './lib.js';
+import { REPO, parseError, installAction } from './lib.js';
 import {
-  S, VIEWS, busy, changesCar, defaultTag, errorTitle, findRelease, has, linkText, lostResult, running, save, t, verdict, versionText
+  S, busy, changesCar, defaultTag, errorTitle, findRelease, has, linkText, lostResult, running, save, t, verdict, versionText
 } from './state.js';
-import { $, h, openDialog, para, say } from './ui.js';
+import { $, button, check, details, errorBody, h, link, markdown, message, openDialog, para, say } from './ui.js';
 import { drawOpActions, drawOpSteps, render } from './views.js';
 
 function app() { return window.go.main.App; }
@@ -16,25 +16,13 @@ var STEPS = {
   logs: ['logs'],
   appupdate: ['appupdate']
 };
-// The view each operation belongs to.
-var HOME = { download: 'versions', install: 'versions', uninstall: 'versions', compat: 'compat', logs: 'logs', appupdate: 'about' };
 // The job in the car starts with the backup. From then on it cannot be cancelled.
 var LOCKING = ['backup', 'install', 'restore', 'verify'];
 
-// ---------------------------------------------------------------- moving around
-
-export function go(view) {
-  if (VIEWS.indexOf(view) < 0) return;
-  S.view = view;
-  S.note = '';
-  render();
-  $('main').scrollTop = 0;
+function focusEl(id) {
+  var el = $(id);
+  if (el) el.focus({ preventScroll: true });
 }
-export function goAndFocus(view) {
-  go(view);
-  focusTitle();
-}
-function focusTitle() { if ($('title')) $('title').focus({ preventScroll: true }); }
 
 export function setLang(lang) {
   save('lang', lang);
@@ -69,12 +57,11 @@ export function connect(acceptNewHostKey) {
   if (busy() || S.unit) return;
   var host = S.host.trim(), port = Number(S.port);
   S.formError = !host ? 'connect.ipMissing' : !(Number.isInteger(port) && port > 0 && port < 65536) ? 'connect.portBad' : null;
-  if (S.view !== 'connect') S.view = 'connect';
   if (S.formError) {
     if (host) S.open.adv = true;
     render();
     say(t(S.formError));
-    $(host ? 'port' : 'host').focus();
+    focusEl(host ? 'port' : 'host');
     return;
   }
   S.connecting = true;
@@ -91,33 +78,30 @@ export function connect(acceptNewHostKey) {
     .then(function () {
       S.connecting = false;
       render();
-      $('main').scrollTop = 0;
       say(linkText().title);
-      if (S.view === 'connect') {
-        if (S.connectError && S.connectError.code === 'auth_failed') $('password').focus({ preventScroll: true });
-        else focusTitle();
-      }
+      if (S.connectError && S.connectError.code === 'auth_failed') focusEl('password');
+      else focusEl('conn-title');
       watchJob();
     });
 }
 
 function dropUnit() {
   S.unit = null;
-  S.discovery = null; // old by now
+  S.discovery = null;
   S.reports = {};
   S.logsPath = '';
 }
 
 export function disconnect() {
   if (busy()) return;
-  S.connecting = true; // blocks other steps until the backend is done
+  S.connecting = true;
   app().Disconnect().catch(function () {}).then(function () {
     S.connecting = false;
     dropUnit();
     S.lost = null;
     S.needsRestart = false;
     render();
-    focusTitle();
+    focusEl('conn-title');
     say(t('wire.idle'));
   });
 }
@@ -132,7 +116,6 @@ export function refreshUnit() {
   }).then(function () { refreshing = false; render(); });
 }
 
-// While another job runs in the car, ask again every few seconds.
 var jobTimer = 0;
 export function watchJob() {
   clearTimeout(jobTimer);
@@ -161,30 +144,27 @@ function setReleases(l) {
   S.list = { offline: !!(l && l.offline), releases: (l && l.releases) || [] };
   if (!findRelease(S.compatTag)) S.compatTag = defaultTag();
 }
-// Updates the "downloaded" marks without showing a loading state.
 function quietReleases() {
   app().Releases().then(function (l) { if (l && l.releases) { setReleases(l); render(); } }, function () {});
 }
 
 // ---------------------------------------------------------------- long operations
 
-// Runs one long operation. call() returns the promise of the backend method.
 function runOp(kind, tag, call, onDone) {
   if (busy()) return;
+  var left = $('col-left');
   var op = {
-    kind: kind, tag: tag, home: HOME[kind], running: true, locked: false, cancelling: false, error: null, result: null,
+    kind: kind, tag: tag, running: true, locked: false, cancelling: false, error: null, result: null,
     steps: STEPS[kind].map(function (id) { return { id: id, state: 'wait', percent: -1 }; }),
     log: h('pre', { 'class': 'log', tabindex: '0', lang: 'en', 'aria-label': t('op.log') }), lines: 0,
-    scroll: $('main').scrollTop,
-    // An installation needs the ticked boxes again, so it has no short way back.
+    scroll: left ? left.scrollTop : 0,
     again: kind === 'install' || kind === 'uninstall' ? null : function () { S.op = null; runOp(kind, tag, call, onDone); }
   };
   S.op = op;
   S.note = '';
-  S.view = op.home;
   render();
-  $('main').scrollTop = 0;
-  focusTitle();
+  if (left) left.scrollTop = 0;
+  focusEl('title');
   say(t('op.' + kind, { tag: tag }));
   call().then(function (result) {
     op.running = false;
@@ -197,14 +177,10 @@ function runOp(kind, tag, call, onDone) {
     op.steps.forEach(function (s) { if (s.state === 'running') s.state = 'failed'; });
     failed(op);
   }).then(function () {
-    var here = S.view === op.home;
     render();
-    if (here) {
-      $('main').scrollTop = S.op ? 0 : op.scroll;
-      focusTitle();
-    }
+    if (left) left.scrollTop = S.op ? 0 : op.scroll;
+    focusEl('title');
     if (kind !== 'logs' && kind !== 'appupdate') quietReleases();
-    // After a failure the car may be in a new state, or still be working.
     if (op.error && op.locked) refreshUnit().then(watchJob);
   });
 }
@@ -226,7 +202,7 @@ export function closeOp() {
   if (running()) return;
   S.op = null;
   render();
-  focusTitle();
+  focusEl('title');
 }
 
 export function cancelOp() {
@@ -245,7 +221,6 @@ export function onProgress(p) {
   var step = op.steps[i], before = step.state;
   step.state = p.state === 'done' || p.state === 'failed' ? p.state : 'running';
   step.percent = typeof p.percent === 'number' ? Math.min(100, p.percent) : -1;
-  // A step that was skipped, such as a download that is already there, sends no event.
   for (var k = 0; k < i; k++) if (op.steps[k].state !== 'failed') op.steps[k].state = 'done';
   if (LOCKING.indexOf(p.step) >= 0 && !op.locked && (op.kind === 'install' || op.kind === 'uninstall')) {
     op.locked = true;
@@ -348,7 +323,6 @@ export function doRestart() {
   render();
   app().Restart().then(function () { return null; }, parseError).then(function (e) {
     S.restartBusy = false;
-    // The connection may drop before the answer arrives: that is the restart itself.
     if (e && e.code !== 'connection_lost') {
       S.restartError = e;
       say(errorTitle(e));
@@ -360,7 +334,8 @@ export function doRestart() {
     S.lost = null;
     S.op = null;
     dropUnit();
-    goAndFocus('connect');
+    render();
+    focusEl('conn-title');
     say(t('restart.doingTitle') + '. ' + t('restart.doingText'));
     app().Disconnect().catch(function () {});
   });
@@ -374,7 +349,7 @@ export function checkAppUpdate(silent) {
   S.appError = null;
   S.appChecking = true;
   render();
-  app().CheckAppUpdate(S.appPre).then(function (u) {
+  return app().CheckAppUpdate(S.appPre).then(function (u) {
     if (ask !== updateAsk) return;
     S.appUpdate = u && u.available ? u : null;
     S.appChecked = true;
@@ -395,3 +370,30 @@ export function installAppUpdate() {
   runOp('appupdate', '', function () { return app().InstallAppUpdate(); }, function () { say(t('op.appupdateDone')); });
 }
 
+export function openAboutDialog() {
+  var u = S.appUpdate;
+  openDialog({
+    title: u ? t('about.available', { version: versionText(u.version) }) : t('about.title'),
+    body: [
+      !u && para(t('about.text'), 'lead'),
+      h('dl', { 'class': 'facts' }, h('dt', null, t('about.version')), h('dd', null, S.version || '?')),
+      S.appError && message('stop', [h('p', { 'class': 'strong' }, errorTitle(S.appError)), errorBody(S.appError, 'app-detail')]),
+      !u && S.appChecked && !S.appError && para(t('about.current')),
+      u && u.prerelease && h('p', { 'class': 'warn-text' }, t('versions.pre')),
+      u && u.notes && details('app-notes', t('versions.notes'), markdown(u.notes), true),
+      check('app-pre', t('about.pre'), S.appPre, function (on) {
+        S.appPre = on;
+        save('appPrerelease', on ? '1' : '0');
+        checkAppUpdate(false);
+      }, running()),
+      para(t('about.disclaimer'), 'hint'),
+      h('p', null, link('repo-dlg', t('common.openRepo'), REPO))
+    ],
+    confirm: u ? t('about.install') : t(S.appChecking ? 'about.checking' : 'about.check'),
+    cancel: t('common.close'),
+    onConfirm: function () {
+      if (S.appUpdate) installAppUpdate();
+      else checkAppUpdate(false).then(openAboutDialog);
+    }
+  });
+}

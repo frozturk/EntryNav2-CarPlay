@@ -77,6 +77,32 @@ extern "C" int semctl(int semid, int semnum, int cmd, ...) {
 
 namespace {
 
+#ifdef __linux__
+/// iDrive menu "BMW call microphone", off by default: calls use it only with the ALSA overlay and the
+/// bmw_voice helper beside this program. ALSA reads the variable when the first device is opened, so
+/// this runs before the daemon starts. An ALSA configuration that is already set is left alone.
+void setUpBmwCallMic(const std::string& data_dir) {
+    unsetenv("ENTRYNAV2_FACTORY_CALL");
+    if (!carplay::platform::pathExists(
+            carplay::platform::joinPath(data_dir, carplay::platform::contract::kBmwMicFlag))) {
+        return;
+    }
+    char exe[1024];
+    const ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe));
+    if (getenv("ALSA_CONFIG_PATH") == NULL && len > 0 && len < static_cast<ssize_t>(sizeof(exe))) {
+        const std::string path(exe, static_cast<size_t>(len));
+        const std::string dir = path.substr(0, path.rfind('/') + 1);
+        const std::string overlay = dir + "bmw-call.conf";
+        if (access((dir + "bmw_voice").c_str(), X_OK) == 0 && access(overlay.c_str(), R_OK) == 0 &&
+            setenv("ALSA_CONFIG_PATH", overlay.c_str(), 0) == 0) {
+            setenv("ENTRYNAV2_FACTORY_CALL", "mic", 1);
+        }
+    }
+    CARPLAY_LOG_INFO("daemon", "BMW call microphone is on: %s",
+                     getenv("ENTRYNAV2_FACTORY_CALL") != NULL ? "ready" : "its files are missing");
+}
+#endif
+
 #ifndef _WIN32
 /// True when a library that is loaded with dlopen() gets carplayd's semctl().
 bool semGuardIsBound() {
@@ -796,6 +822,9 @@ int main(int argc, char** argv) {
                              usb_flag.c_str());
         }
     }
+#ifdef __linux__
+    setUpBmwCallMic(cfg.data_dir);
+#endif
     // iDrive menu "Car speakers": CarPlay's own sound, played by the car itself.
     const carplay::platform::SpeakersSetting speakers =
         carplay::platform::carSpeakersSetting(cfg.data_dir);

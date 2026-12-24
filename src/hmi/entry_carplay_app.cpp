@@ -1248,6 +1248,7 @@ void syncSettingsModels(void* app) {
     g_fw.update_model_bool(app, rhmi::kDongleModel, pathExists(dataPath(contract::kDongleFlagName)));
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
                            carSpeakersSetting(g_data_dir) != kSpeakersOff);
+    g_fw.update_model_bool(app, rhmi::kBmwMicModel, pathExists(dataPath(contract::kBmwMicFlag)));
     g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
 }
 
@@ -2205,6 +2206,18 @@ bool onDongleToggle(void*, const BmwParcelStorage&) {
         appLog("onDongleToggle: caught unexpected exception");
         return true;
     }
+}
+
+bool onBmwMicToggle(void*, const BmwParcelStorage&) {
+    try {
+        if (!guardedByOverlay()) {
+            toggleFlag(contract::kBmwMicFlag);
+            syncSettingsModels(g_run_app);
+        }
+    } catch (...) {
+        appLog("onBmwMicToggle: caught unexpected exception");
+    }
+    return true;
 }
 
 bool onSpeakersToggle(void*, const BmwParcelStorage&) {
@@ -3345,6 +3358,8 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActDongle, d);
             d.stub = &onSpeakersToggle;
             g_fw.add_action_handler(self, rhmi::kActSpeakers, d);
+            d.stub = &onBmwMicToggle;
+            g_fw.add_action_handler(self, rhmi::kActBmwMic, d);
             d.stub = &onKombiToggle;
             g_fw.add_action_handler(self, rhmi::kActKombi, d);
         }

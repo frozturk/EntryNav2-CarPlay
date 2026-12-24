@@ -106,7 +106,7 @@ def ed25519_sign(seed32, message):
 
 
 ALLOWED_DIRS = ("opt/carplay", "opt/hmi/data/ro/Plugins/EntryCarPlay")
-EXEC_NAMES = ("carplayd", "EntryCarPlay", "libEntryCarPlay.so")
+EXEC_NAMES = ("carplayd", "bmw_voice", "EntryCarPlay", "libEntryCarPlay.so")
 
 
 def collect_payload_files(stage_dir):

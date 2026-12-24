@@ -48,12 +48,13 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 
 ## Experimental settings
 
-Both are in the CarPlay menu and off by default. If CarPlay is running, it restarts by itself when you change one. During a call or in reverse it waits until that is over.
+These are in the CarPlay menu and off by default. If CarPlay is running, it restarts by itself when you change one. During a call or in reverse it waits until that is over.
 
 | Setting | What it does |
 |---|---|
 | **Wireless dongle** | For 2-in-1 wireless CarPlay USB dongles. Also turns on *USB cable instead of wireless* and *Car speakers*: a dongle sends calls and music through CarPlay only, so with Bluetooth sound a call stays silent. Worked briefly in one car; some dongles do not work yet ([#10](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/10)). Leave it off if you use a cable |
 | **Car speakers** | Plays CarPlay sound directly on the car's speakers instead of over Bluetooth. No FSC code needed. A test sound worked in two cars, but music, calls and Siri have not been tried yet ([#13](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/13)). If the car refuses, CarPlay goes back to Bluetooth by itself |
+| **BMW call microphone** | With *Car speakers* on, uses BMW's own hands-free processing for calls, so the other person does not hear an echo. Tested in one car. If BMW's microphone does not start or stops sending sound, CarPlay uses the normal one for that call |
 
 Try these while parked first.
 

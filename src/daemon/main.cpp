@@ -7,6 +7,11 @@
 #include <string.h>
 
 #ifndef _WIN32
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <sys/ipc.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -18,6 +23,7 @@
 #include "carplay/platform/audio_source_helper.hpp"
 #include "carplay/platform/carplay_daemon.hpp"
 #include "carplay/platform/compat_check.hpp"
+#include "carplay/platform/evo_audio.hpp"
 #include "carplay/platform/evo_wlan.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/kept_log.hpp"
@@ -30,9 +36,190 @@
 #include "carplay/platform/wired_firewall.hpp"
 #include "carplay/platform/safe_mode.hpp"
 #include "carplay/platform/sched_policy.hpp"
+#include "carplay/platform/sem_guard.hpp"
 #include "carplay/platform/service_contract.hpp"
 
+#ifndef _WIN32
+// Issue #51 (sem_guard.hpp): carplayd's own semctl(). The linker puts it into the dynamic symbol
+// table (src/daemon/carplayd.dynlist), so the car's libasound, loaded later with dlopen(), calls
+// this one and not libc's. Everything but a harmful removal goes to libc unchanged.
+extern "C" int semctl(int semid, int semnum, int cmd, ...) {
+    typedef int (*SemctlFn)(int, int, int, ...);
+    static SemctlFn libc_semctl = NULL;
+    if (libc_semctl == NULL) {
+        void* const sym = dlsym(RTLD_NEXT, "semctl");
+        if (sym == NULL) {
+            errno = ENOSYS;
+            return -1;
+        }
+        memcpy(&libc_semctl, &sym, sizeof(libc_semctl));
+    }
+    // The fourth argument is a union of an int and three pointers: one machine word.
+    va_list ap;
+    va_start(ap, cmd);
+    void* const arg = va_arg(ap, void*);
+    va_end(ap);
+    if (cmd == IPC_RMID) {
+        long key = 0L;
+        unsigned long users = 0UL;
+        const bool keep = carplay::platform::semRemovalHarmsOthers(
+            semid, carplay::platform::systemSemGuardOps(), key, users);
+        carplay::platform::semGuardNote(keep, semid, key, users);
+        if (keep) {
+            errno = EBUSY;
+            return -1;
+        }
+    }
+    return libc_semctl(semid, semnum, cmd, arg);
+}
+#endif
+
 namespace {
+
+#ifndef _WIN32
+/// True when a library that is loaded with dlopen() gets carplayd's semctl().
+bool semGuardIsBound() {
+    void* const seen = dlsym(RTLD_DEFAULT, "semctl");
+    int (*const mine)(int, int, int, ...) = &semctl;
+    void* mine_ptr = NULL;
+    memcpy(&mine_ptr, &mine, sizeof(mine_ptr));
+    return seen != NULL && seen == mine_ptr;
+}
+
+/// `carplayd --sem-guard-check`: tries the guard on a semaphore and a segment of its own.
+/// Prints one line and returns 0 when a removal is refused while a second process is attached
+/// and goes through once that process has let go.
+int semGuardCheckMain() {
+    const key_t key = static_cast<key_t>(0x43500000L | (static_cast<long>(getpid()) & 0xffffL));
+    const int semid = semget(key, 1, IPC_CREAT | IPC_EXCL | 0600);
+    const int shmid = semid >= 0 ? shmget(key, 64, IPC_CREAT | IPC_EXCL | 0600) : -1;
+    void* const mem = shmid >= 0 ? shmat(shmid, NULL, 0) : reinterpret_cast<void*>(-1);
+    const char* fail = NULL;
+    if (semid < 0 || shmid < 0 || mem == reinterpret_cast<void*>(-1)) {
+        fail = "cannot make the test objects";
+    } else if (!semGuardIsBound()) {
+        fail = "semctl is not carplayd's own";
+    } else {
+        // "Another user" of the device: the same segment, attached once more.
+        void* const other = shmat(shmid, NULL, 0);
+        shmdt(mem);  // as alsa-lib does before it removes the semaphore
+        errno = 0;
+        if (other == reinterpret_cast<void*>(-1)) {
+            fail = "cannot attach twice";
+        } else if (semctl(semid, 0, IPC_RMID, NULL) == 0 || errno != EBUSY) {
+            fail = "removed the semaphore of another user";
+        } else if (semctl(semid, 0, GETVAL, NULL) != 0) {
+            fail = "the semaphore is gone";
+        }
+        if (other != reinterpret_cast<void*>(-1)) {
+            shmdt(other);
+        }
+        shmctl(shmid, IPC_RMID, NULL);
+        if (fail == NULL && semctl(semid, 0, IPC_RMID, NULL) != 0) {
+            fail = "kept a semaphore nobody else uses";
+        }
+    }
+    if (fail != NULL) {
+        if (mem != reinterpret_cast<void*>(-1)) {
+            shmdt(mem);
+        }
+        if (shmid >= 0) {
+            shmctl(shmid, IPC_RMID, NULL);
+        }
+        if (semid >= 0) {
+            semctl(semid, 0, IPC_RMID, NULL);
+        }
+        printf("@fail|sem_guard|%s\n", fail);
+        return 1;
+    }
+    const carplay::platform::SemGuardStats st = carplay::platform::semGuardStats();
+    printf("@ok|sem_guard|kept=%lu removed=%lu\n", st.kept, st.removed);
+    return 0;
+}
+
+/// `carplayd --sem-guard-check alsa`: the same with the sound library itself. A `dshare` device of
+/// our own (its own key, a sound card that does not exist) cannot be opened; the library then
+/// wants to remove the semaphore while a second user is attached. Touches none of the car's
+/// devices.
+int semGuardAlsaCheckMain(const char* library) {
+    // The library adds the slave's card number, shifted by 12 bits, to the key (seen with the car's
+    // libasound: key 1024 stays 1024 for card 0). Card 31 does not exist.
+    const long conf_key = 0x43500000L | (static_cast<long>(getpid()) & 0xfffL);
+    const key_t key = static_cast<key_t>(conf_key + (31L << 12));
+    char conf_path[96];
+    snprintf(conf_path, sizeof(conf_path), "/tmp/carplayd-semguard-%ld.conf",
+             static_cast<long>(getpid()));
+    char conf[320];
+    snprintf(conf, sizeof(conf),
+             "pcm.semguard {\n\ttype dshare\n\tipc_key %ld\n\tipc_perm 0600\n"
+             "\tslave {\n\t\tpcm {\n\t\t\ttype hw\n\t\t\tcard 31\n\t\t}\n\t\tchannels 2\n\t}\n"
+             "\tbindings.0 0\n\tbindings.1 1\n}\n",
+             conf_key);
+    if (!carplay::platform::writeFileAtomic(conf_path, reinterpret_cast<const uint8_t*>(conf),
+                                            strlen(conf))) {
+        printf("@fail|sem_guard_alsa|cannot write %s\n", conf_path);
+        return 1;
+    }
+    setenv("ALSA_CONFIG_PATH", conf_path, 1);
+    // The "other user": attached to the segment the library will find under this key.
+    const int shmid = shmget(key, 4096, IPC_CREAT | IPC_EXCL | 0600);
+    void* const other = shmid >= 0 ? shmat(shmid, NULL, 0) : reinterpret_cast<void*>(-1);
+    std::string detail;
+    bool ok = false;
+    if (other == reinterpret_cast<void*>(-1)) {
+        detail = "cannot make the test segment";
+    } else if (!semGuardIsBound()) {
+        detail = "semctl is not carplayd's own";
+    } else {
+        carplay::platform::AlsaLoader loader;
+        std::string err;
+        if (!loader.load(library, &err)) {
+            detail = err;
+        } else {
+            const carplay::platform::SemGuardStats before = carplay::platform::semGuardStats();
+            void* pcm = NULL;
+            const int rc = loader.api().snd_pcm_open(
+                &pcm, "semguard", carplay::platform::alsa::kStreamPlayback,
+                carplay::platform::alsa::kOpenBlock);
+            const carplay::platform::SemGuardStats after = carplay::platform::semGuardStats();
+            const bool sem_there = semget(key, 0, 0) >= 0;
+            unsigned long users_now = 0UL;
+            const bool seg_there =
+                carplay::platform::systemSemGuardOps().shmUsers(static_cast<long>(key), users_now);
+            char line[240];
+            snprintf(line, sizeof(line), "open=%d kept=%lu removed=%lu semaphore=%s "
+                     "(key %ld; the guard saw key %ld with %lu user(s); segment %s, %lu user(s))",
+                     rc, after.kept - before.kept, after.removed - before.removed,
+                     sem_there ? "there" : "gone", static_cast<long>(key), after.last_key,
+                     after.last_users, seg_there ? "there" : "gone", users_now);
+            detail = line;
+            if (rc >= 0 && pcm != NULL) {
+                loader.api().snd_pcm_close(pcm);
+                detail += " (the test device opened: nothing was tried)";
+            } else {
+                ok = after.kept == before.kept + 1UL && after.removed == before.removed && sem_there;
+            }
+        }
+    }
+    if (other != reinterpret_cast<void*>(-1)) {
+        shmdt(other);
+    }
+    if (shmid >= 0) {
+        shmctl(shmid, IPC_RMID, NULL);
+    }
+    const int semid = semget(key, 0, 0);
+    if (semid >= 0) {
+        semctl(semid, 0, IPC_RMID, NULL);
+    }
+    const int conf_semid = semget(static_cast<key_t>(conf_key), 0, 0);
+    if (conf_semid >= 0) {
+        semctl(conf_semid, 0, IPC_RMID, NULL);  // had the library not moved the key
+    }
+    carplay::platform::removeFile(conf_path);
+    printf("@%s|sem_guard_alsa|%s\n", ok ? "ok" : "fail", detail.c_str());
+    return ok ? 0 : 1;
+}
+#endif
 
 // Only async-signal-safe work in the handler: the daemon tick polls this flag.
 volatile sig_atomic_t g_stop_requested = 0;
@@ -105,6 +292,8 @@ void printUsage(const char* argv0) {
         "  --copy-logs            Copy diagnostic logs to a mounted USB stick and exit\n"
         "  --check-update         Verify a signed USB update archive without modifying / and exit\n"
         "  --install-update       Verify and atomically install a signed USB update archive, then reboot\n"
+        "  --sem-guard-check [alsa [LIB]]  Try the guard for the sound devices' semaphore (#51) and exit;\n"
+        "                         with alsa: on a failing open by the sound library itself\n"
         "  --firewall-cleanup     Remove the wired CarPlay ip6tables/iptables ACCEPT hole (ENTRYCARPLAY_IN/OUT) and exit\n"
         "  --service              Supervisor compatibility flag (default mode)\n"
         "  --version              Show version information and exit\n"
@@ -227,6 +416,16 @@ int main(int argc, char** argv) {
     if (argc == 3 && strcmp(argv[1], carplay::platform::audio_source::kHelperFlag) == 0) {
         return carplay::platform::audioSourceHelperMain(argv[2]);
     }
+#ifndef _WIN32
+    if (argc == 2 && strcmp(argv[1], "--sem-guard-check") == 0) {
+        return semGuardCheckMain();
+    }
+    if (argc >= 3 && argc <= 4 && strcmp(argv[1], "--sem-guard-check") == 0 &&
+        strcmp(argv[2], "alsa") == 0) {
+        return semGuardAlsaCheckMain(argc == 4 ? argv[3]
+                                               : carplay::platform::AlsaLoader::kDefaultLibrary);
+    }
+#endif
     CliOverrides cli;
 
     for (int i = 1; i < argc; ++i) {
@@ -690,6 +889,15 @@ int main(int argc, char** argv) {
         cfg.tick_interval_ms = 100;  // the tick is what observes stop_flag
     }
 
+#ifndef _WIN32
+    if (semGuardIsBound()) {
+        CARPLAY_LOG_INFO("sem_guard", "active: a failed open of a sound device leaves the "
+                         "car's semaphore alone (#51)");
+    } else {
+        CARPLAY_LOG_WARN("sem_guard", "NOT active: the car's library does not see carplayd's "
+                         "semctl(); a failed open of a sound device can restart the head unit");
+    }
+#endif
     carplay::platform::CarPlayDaemon daemon(cfg);
     if (!daemon.start()) {
         return 1;

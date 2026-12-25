@@ -12,10 +12,14 @@
 
 #include "carplay/platform/evo_mic.hpp"
 
+#include <errno.h>
+#include <time.h>
+
 #include <string>
 #include <vector>
 
 #include "carplay/platform/log.hpp"
+#include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/thread.hpp"
 
 namespace carplay {
@@ -24,6 +28,9 @@ namespace platform {
 namespace {
 
 static const char* const kTag = "evo_mic";
+
+/// How often one capture request tries to open a device that is busy (-EBUSY).
+static const unsigned int kOpenAttempts = 5U;
 
 struct MicSyncLockCond {
 #ifdef _WIN32
@@ -37,6 +44,7 @@ struct MicSyncLockCond {
     void lock() { EnterCriticalSection(&cs); }
     void unlock() { LeaveCriticalSection(&cs); }
     void wait() { SleepConditionVariableCS(&cv, &cs, INFINITE); }
+    void waitMs(uint32_t ms) { SleepConditionVariableCS(&cv, &cs, ms); }
     void signal() { WakeConditionVariable(&cv); }
     void broadcast() { WakeAllConditionVariable(&cv); }
 #else
@@ -44,7 +52,13 @@ struct MicSyncLockCond {
     pthread_cond_t cv;
     MicSyncLockCond() {
         pthread_mutex_init(&mu, NULL);
-        pthread_cond_init(&cv, NULL);
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+#ifdef __linux__
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+        pthread_cond_init(&cv, &attr);
+        pthread_condattr_destroy(&attr);
     }
     ~MicSyncLockCond() {
         pthread_cond_destroy(&cv);
@@ -53,6 +67,21 @@ struct MicSyncLockCond {
     void lock() { pthread_mutex_lock(&mu); }
     void unlock() { pthread_mutex_unlock(&mu); }
     void wait() { pthread_cond_wait(&cv, &mu); }
+    void waitMs(uint32_t ms) {
+        struct timespec ts;
+#ifdef __linux__
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+        clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+        ts.tv_sec += static_cast<time_t>(ms / 1000U);
+        ts.tv_nsec += static_cast<long>(ms % 1000U) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&cv, &mu, &ts);
+    }
     void signal() { pthread_cond_signal(&cv); }
     void broadcast() { pthread_cond_broadcast(&cv); }
 #endif
@@ -79,7 +108,8 @@ private:
 // =================================================================================================
 
 EvoMicConfig::EvoMicConfig()
-    : mic_device("mic1"), latency_us(100000U), soft_resample(1), echo_device(), speex() {}
+    : mic_device("mic1"), latency_us(100000U), soft_resample(1), busy_retry_ms(500U),
+      echo_device(), speex() {}
 
 struct EvoMic::Impl {
     EvoMicConfig config;
@@ -190,9 +220,32 @@ struct EvoMic::Impl {
         return err;
     }
 
+    /// Waits before the next try to open a busy device. False: the capture `gen` is no longer
+    /// wanted (stopped, replaced by a new one, or the thread has to end).
+    bool waitBusy(uint64_t gen) {
+        MicScopedLock lock(sync);
+        const int64_t until = monotonicMillis() + static_cast<int64_t>(config.busy_retry_ms);
+        while (!quit && want_capture && capture_gen == gen) {
+            const int64_t now = monotonicMillis();
+            if (now >= until) {
+                stats.busy_retries += 1;
+                return true;
+            }
+            sync.waitMs(static_cast<uint32_t>(until - now));
+        }
+        return false;
+    }
+
+    void logEchoOpenFailure(int err) {
+        CARPLAY_LOG_WARN(kTag, "call without echo canceller: cannot open ALSA capture %s: %s",
+                         config.echo_device.c_str(), api.snd_strerror(err));
+    }
+
     /// The canceller of a new call, or NULL (with the reason in the log): the call then goes on
-    /// with the microphone as it is.
-    EchoCanceller* openEcho(uint32_t rate, void*& pcm) {
+    /// with the microphone as it is. `busy`: its device is busy; this is not logged here, because
+    /// it may be tried again.
+    EchoCanceller* openEcho(uint32_t rate, void*& pcm, bool& busy) {
+        busy = false;
         std::string why;
         if (!config.speex.isComplete() && !loadSpeexApi(config.speex, &why)) {
             CARPLAY_LOG_WARN(kTag, "call without echo canceller: %s", why.c_str());
@@ -206,8 +259,10 @@ struct EvoMic::Impl {
             if (err >= 0 && pcm != NULL) {
                 return echo;
             }
-            CARPLAY_LOG_WARN(kTag, "call without echo canceller: cannot open ALSA capture %s: %s",
-                             config.echo_device.c_str(), api.snd_strerror(err));
+            busy = err == -EBUSY;
+            if (!busy) {
+                logEchoOpenFailure(err);
+            }
         }
         delete echo;
         return NULL;
@@ -249,11 +304,35 @@ struct EvoMic::Impl {
             void* pcm = NULL;
             int err = 0;
             EchoCanceller* echo = NULL;
-            if (call && ch == 1U && !config.echo_device.empty()) {
-                echo = openEcho(rate, pcm);
-            }
-            if (echo == NULL) {
+            // The canceller is tried again only when its device was busy, like the microphone.
+            bool try_echo = call && ch == 1U && !config.echo_device.empty();
+            bool cancelled = false;
+            unsigned int attempt = 1U;
+            for (;;) {
+                if (try_echo) {
+                    echo = openEcho(rate, pcm, try_echo);
+                }
+                if (echo != NULL) {
+                    err = 0;
+                    break;
+                }
                 err = openCapture(config.mic_device, ch, rate, pcm);
+                if (err != -EBUSY || attempt >= kOpenAttempts) {
+                    break;
+                }
+                if (!waitBusy(my_gen)) {
+                    cancelled = true;
+                    break;
+                }
+                attempt += 1U;
+                CARPLAY_LOG_INFO(kTag, "microphone busy, trying again (%u of %u)", attempt,
+                                 kOpenAttempts);
+            }
+            if (cancelled) {
+                continue;
+            }
+            if (try_echo && echo == NULL) {
+                logEchoOpenFailure(-EBUSY);
             }
             const std::string& device = echo != NULL ? config.echo_device : config.mic_device;
             const uint32_t read_ch = echo != NULL ? 2U : ch;
@@ -286,6 +365,9 @@ struct EvoMic::Impl {
                 stats.capturing = true;
             }
 
+            if (attempt > 1U) {
+                CARPLAY_LOG_INFO(kTag, "microphone opened on attempt %u", attempt);
+            }
             CARPLAY_LOG_INFO(kTag, "capturing %s (%u Hz, %u ch, %u frames/read)%s",
                              device.c_str(), rate, read_ch, fpr,
                              echo != NULL ? ", echo canceller on" : "");

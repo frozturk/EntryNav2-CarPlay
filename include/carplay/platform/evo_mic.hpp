@@ -24,6 +24,8 @@ struct EvoMicConfig {
     std::string mic_device;   // default "mic1"
     unsigned int latency_us;  // default 100000 (100 ms)
     int soft_resample;        // default 1
+    /// Wait between two tries to open a busy device (-EBUSY, #32). Default 500; tests shorten it.
+    unsigned int busy_retry_ms;
     /// Microphone + loudspeaker reference (2 channels) for the echo canceller of a call.
     /// Default "" = calls use mic_device as it is.
     std::string echo_device;
@@ -39,7 +41,8 @@ public:
     struct Stats {
         uint64_t captures_started;
         uint64_t captures_stopped;
-        uint64_t open_failures;
+        uint64_t open_failures;  // captures given up, not single tries
+        uint64_t busy_retries;   // further tries because the device was busy
         uint64_t frames_captured;
         uint64_t xrun_recoveries;
         uint64_t read_errors;
@@ -49,6 +52,7 @@ public:
             : captures_started(0),
               captures_stopped(0),
               open_failures(0),
+              busy_retries(0),
               frames_captured(0),
               xrun_recoveries(0),
               read_errors(0),

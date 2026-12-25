@@ -1735,6 +1735,222 @@ TEST_CASE(evoMicRestartWithoutStopClosesBeforeReopen) {
     }
 }
 
+namespace {
+
+/// Keeps the log of the microphone, one "level message" per line.
+struct MicLog {
+    plat::Mutex mu;
+    std::vector<std::string> lines;
+
+    MicLog() { plat::setLogSink(&MicLog::add, this); }
+    ~MicLog() { plat::setLogSink(NULL, NULL); }
+    static void add(void* ctx, plat::LogLevel level, const char* tag, const char* message) {
+        MicLog* self = static_cast<MicLog*>(ctx);
+        if (strcmp(tag, "evo_mic") == 0) {
+            plat::LockGuard lock(self->mu);
+            self->lines.push_back(std::string(1U, plat::logLevelChar(level)) + " " + message);
+        }
+    }
+    size_t count(const std::string& start) {
+        plat::LockGuard lock(mu);
+        size_t n = 0;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].compare(0, start.size(), start) == 0) {
+                ++n;
+            }
+        }
+        return n;
+    }
+};
+
+audio::MicStreamParams micParams(uint32_t rate) {
+    audio::MicStreamParams p;
+    p.supported = true;
+    p.format.codec = audio::kCodecLpcm;
+    p.format.sample_rate = rate;
+    p.format.channels = 1U;
+    return p;
+}
+
+void failOpens(const char* device, int err, int limit) {
+    plat::LockGuard lock(mockState().mu);
+    mockState().fail_open_device = device;
+    mockState().fail_open_err = err;
+    mockState().fail_open_limit = limit;
+}
+
+bool hasMicOpenCall(void*) { return mockState().openCalls("mic1") >= 1U; }
+
+plat::EvoMicConfig busyConfig(unsigned int retry_ms) {
+    plat::EvoMicConfig cfg;
+    cfg.busy_retry_ms = retry_ms;
+    return cfg;
+}
+
+}  // namespace
+
+TEST_CASE(evoMicBusyTwiceThenOpens) {
+    CHECK_EQ(500U, plat::EvoMicConfig().busy_retry_ms);
+    mockState().reset();
+    failOpens("mic1", -EBUSY, 2);
+    MicLog log;
+    plat::EvoMic mic(makeMockApi(), busyConfig(20U));
+    MicCaptureRecorder rec;
+    REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+    const int64_t begin = plat::monotonicMillis();
+    REQUIRE(mic.startCapture(micParams(16000U)));
+    MicTargetCtx target = {&rec, 640U};
+    REQUIRE(waitForCondition(&hasCapturedSamples, &target));
+    CHECK(plat::monotonicMillis() - begin >= 40);
+    mic.stop();
+    CHECK_EQ(3U, static_cast<unsigned>(mockState().openCalls("mic1")));
+    CHECK_EQ(0U, static_cast<unsigned>(mic.stats().open_failures));
+    CHECK_EQ(2U, static_cast<unsigned>(mic.stats().busy_retries));
+    CHECK_EQ(1U, static_cast<unsigned>(mic.stats().captures_started));
+    CHECK_EQ(1U, static_cast<unsigned>(log.count("I microphone busy, trying again (2 of 5)")));
+    CHECK_EQ(1U, static_cast<unsigned>(log.count("I microphone busy, trying again (3 of 5)")));
+    CHECK_EQ(1U, static_cast<unsigned>(log.count("I microphone opened on attempt 3")));
+    CHECK_EQ(0U, static_cast<unsigned>(log.count("E ")));
+    CHECK(hasActiveOpensZero(NULL));
+}
+
+TEST_CASE(evoMicBusyGivesUpAfterFiveAttempts) {
+    // Busy at the open itself, then busy when the open device is configured (it must be closed).
+    for (int round = 0; round < 2; ++round) {
+        mockState().reset();
+        if (round == 0) {
+            failOpens("mic1", -EBUSY, -1);
+        } else {
+            plat::LockGuard lock(mockState().mu);
+            mockState().fail_set_params_err = -EBUSY;
+        }
+        MicLog log;
+        plat::EvoMic mic(makeMockApi(), busyConfig(5U));
+        MicCaptureRecorder rec;
+        REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+        REQUIRE(mic.startCapture(micParams(16000U)));
+        REQUIRE(waitForCondition(&micHasOpenFailure, &mic));
+        sleepMillis(50);  // ten more delays: nothing is tried any more
+        CHECK_EQ(5U, static_cast<unsigned>(mockState().openCalls("mic1")));
+        CHECK_EQ(1U, static_cast<unsigned>(mic.stats().open_failures));
+        CHECK_EQ(4U, static_cast<unsigned>(mic.stats().busy_retries));
+        CHECK_EQ(4U, static_cast<unsigned>(log.count("I microphone busy, trying again")));
+        CHECK_EQ(1U, static_cast<unsigned>(log.count("E cannot open ALSA capture mic1")));
+        CHECK_EQ(0U, static_cast<unsigned>(log.count("I microphone opened")));
+        CHECK(hasActiveOpensZero(NULL));
+        const int64_t begin = plat::monotonicMillis();
+        mic.stop();
+        CHECK(plat::monotonicMillis() - begin < 1000);
+    }
+}
+
+TEST_CASE(evoMicOtherOpenErrorIsNotTriedAgain) {
+    mockState().reset();
+    failOpens("mic1", -ENODEV, -1);
+    MicLog log;
+    plat::EvoMic mic(makeMockApi(), busyConfig(1U));
+    MicCaptureRecorder rec;
+    REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+    REQUIRE(mic.startCapture(micParams(16000U)));
+    REQUIRE(waitForCondition(&micHasOpenFailure, &mic));
+    sleepMillis(30);
+    CHECK_EQ(1U, static_cast<unsigned>(mockState().openCalls("mic1")));
+    CHECK_EQ(1U, static_cast<unsigned>(mic.stats().open_failures));
+    CHECK_EQ(0U, static_cast<unsigned>(mic.stats().busy_retries));
+    CHECK_EQ(1U, static_cast<unsigned>(log.count("E cannot open ALSA capture mic1")));
+    mic.stop();
+}
+
+TEST_CASE(evoMicBusyWaitEndsWhenCancelled) {
+    // The delay is far longer than the test may take: only an interrupted wait passes.
+    MicCaptureRecorder rec;
+    for (int round = 0; round < 3; ++round) {
+        mockState().reset();
+        failOpens("mic1", -EBUSY, 1);
+        MicLog log;
+        plat::EvoMic mic(makeMockApi(), busyConfig(60000U));
+        REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+        REQUIRE(mic.startCapture(micParams(16000U)));
+        REQUIRE(waitForCondition(&hasMicOpenCall, NULL));
+        sleepMillis(20);  // into the wait
+        const int64_t begin = plat::monotonicMillis();
+        if (round == 0) {
+            mic.stopCapture();
+            sleepMillis(20);
+        } else if (round == 1) {
+            // A new request opens at once and does not sit out the wait of the old one.
+            REQUIRE(mic.startCapture(micParams(24000U)));
+            std::pair<plat::EvoMic*, uint64_t> started(&mic, 1ULL);
+            REQUIRE(waitForCondition(&micHasStartedCount, &started));
+        }
+        mic.stop();
+        CHECK(plat::monotonicMillis() - begin < 5000);
+        CHECK_EQ(round == 1 ? 2U : 1U, static_cast<unsigned>(mockState().openCalls("mic1")));
+        CHECK_EQ(0U, static_cast<unsigned>(mic.stats().open_failures));
+        CHECK_EQ(0U, static_cast<unsigned>(mic.stats().busy_retries));
+        CHECK_EQ(0U, static_cast<unsigned>(log.count("E ")));
+        CHECK_EQ(0U, static_cast<unsigned>(log.count("I microphone")));
+        CHECK(hasActiveOpensZero(NULL));
+    }
+}
+
+TEST_CASE(evoMicBusyInCallWithEchoCanceller) {
+    plat::EvoMicConfig cfg = busyConfig(5U);
+    cfg.echo_device = "barge_in";
+    cfg.speex = fakeSpeex();
+    MicCaptureRecorder rec;
+    std::pair<plat::EvoMic*, uint64_t> started(static_cast<plat::EvoMic*>(NULL), 1ULL);
+    {
+        // Both devices busy once: the second attempt gets the canceller.
+        mockState().reset();
+        failOpens("", -EBUSY, 2);
+        MicLog log;
+        plat::EvoMic mic(makeMockApi(), cfg);
+        REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+        REQUIRE(mic.startCapture(micParams(32000U), true));
+        started.first = &mic;
+        REQUIRE(waitForCondition(&micHasStartedCount, &started));
+        mic.stop();
+        CHECK_EQ(2U, static_cast<unsigned>(mockState().openCalls("barge_in")));
+        CHECK_EQ(1U, static_cast<unsigned>(mockState().openCalls("mic1")));
+        CHECK_EQ(1U, static_cast<unsigned>(log.count("I microphone opened on attempt 2")));
+        CHECK_EQ(0U, static_cast<unsigned>(log.count("W ")));
+        CHECK_EQ(0U, static_cast<unsigned>(log.count("E ")));
+    }
+    {
+        // Only the device of the canceller is busy: the call goes on without it, at once.
+        mockState().reset();
+        failOpens("barge_in", -EBUSY, -1);
+        MicLog log;
+        plat::EvoMic mic(makeMockApi(), cfg);
+        REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+        REQUIRE(mic.startCapture(micParams(32000U), true));
+        started.first = &mic;
+        REQUIRE(waitForCondition(&micHasStartedCount, &started));
+        mic.stop();
+        CHECK_EQ(1U, static_cast<unsigned>(mockState().openCalls("barge_in")));
+        CHECK_EQ(1U, static_cast<unsigned>(mockState().openCalls("mic1")));
+        CHECK_EQ(1U, static_cast<unsigned>(log.count("W call without echo canceller")));
+    }
+    {
+        // Both stay busy: five attempts, one warning, one error.
+        mockState().reset();
+        failOpens("", -EBUSY, -1);
+        MicLog log;
+        plat::EvoMic mic(makeMockApi(), cfg);
+        REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+        REQUIRE(mic.startCapture(micParams(32000U), true));
+        REQUIRE(waitForCondition(&micHasOpenFailure, &mic));
+        mic.stop();
+        CHECK_EQ(5U, static_cast<unsigned>(mockState().openCalls("barge_in")));
+        CHECK_EQ(5U, static_cast<unsigned>(mockState().openCalls("mic1")));
+        CHECK_EQ(1U, static_cast<unsigned>(mic.stats().open_failures));
+        CHECK_EQ(1U, static_cast<unsigned>(log.count("W call without echo canceller")));
+        CHECK_EQ(1U, static_cast<unsigned>(log.count("E cannot open ALSA capture mic1")));
+    }
+    CHECK_EQ(0, g_speex_live);
+}
+
 TEST_CASE(sameDeviceOwnershipParkingAntiPingPongAndResume) {
     mockState().reset();
     plat::EvoAudioSink sink(makeMockApi());

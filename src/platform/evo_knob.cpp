@@ -24,6 +24,7 @@ const uint16_t kOlderCcsFunctions[] = {0xC10U, 0xC20U};
 const uint32_t kLogBurstMs = 1000U;
 const unsigned kControllerLogBurst = 10U;  // enough to see a swipe
 const unsigned kKeyLogBurst = 5U;
+const unsigned kRollerLogBurst = 5U;
 const size_t kLogPayloadMax = 16U;
 
 /// The functions of the radio panel and the steering wheel that are read, and the highest first
@@ -272,7 +273,8 @@ EvoKnob::EvoKnob()
       peer_(NULL),
       log_clock_(&monoMs32),
       controller_log_("controller messages not handled", kControllerLogBurst),
-      key_log_("keys not known", kKeyLogBurst) {
+      key_log_("keys not known", kKeyLogBurst),
+      roller_log_("wheel roller lines", kRollerLogBurst) {
     memset(registered_, 0, sizeof(registered_));
     memset(vol_registered_, 0, sizeof(vol_registered_));
     memset(push_prev_, 0, sizeof(push_prev_));
@@ -545,6 +547,7 @@ void EvoKnob::closeLogBurst(LogBurst& burst, bool now) {
 void EvoKnob::closeLogBursts(bool now) {
     closeLogBurst(controller_log_, now);
     closeLogBurst(key_log_, now);
+    closeLogBurst(roller_log_, now);
 }
 
 bool EvoKnob::mayLog(LogBurst& burst) {
@@ -595,6 +598,23 @@ void EvoKnob::logUnknownKey(const VmostMsgView& m) {
     CARPLAY_LOG_INFO("knob", "%s key not known: 15.%02x fkt 0x%03x %s, %s",
                      m.inst == kVolumeCsInstance ? "panel" : "wheel", m.inst, m.fkt, state,
                      payload.text);
+}
+
+/// For the log only: the raw value of the steering wheel roller and what is made of it (#49).
+void EvoKnob::logWheelRoller(const VmostMsgView& m) {
+    if (m.inst != kVolumeMflInstance || m.fkt != kMflRotaryStepsFkt || m.op != kMostOpStatus ||
+        !mayLog(roller_log_)) {
+        return;
+    }
+    const PayloadText payload(m);
+    unsigned steps = 0U;
+    uint8_t dir = 0U;
+    if (decodeMflRotarySteps(m, &steps, &dir)) {
+        CARPLAY_LOG_INFO("knob", "wheel roller raw: %s, read as %u step(s) %s", payload.text, steps,
+                         dir == 1U ? "up" : "down");
+    } else {
+        CARPLAY_LOG_INFO("knob", "wheel roller raw: %s, read as nothing", payload.text);
+    }
 }
 
 void EvoKnob::releaseHeldKeys(const char* why) {
@@ -705,6 +725,7 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
 
     if (m.fblock == kVolumeFblock) {
         logUnknownKey(m);
+        logWheelRoller(m);
         unsigned steps = 0U;
         uint8_t dir = 0U;
         if (decodeVolumeButton(m, &steps, &dir)) {

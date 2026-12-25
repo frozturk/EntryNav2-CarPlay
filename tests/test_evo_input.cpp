@@ -3989,6 +3989,46 @@ TEST_CASE(knobUnhandledControllerLogIsLimited) {
     plat::setLogSink(NULL, NULL);
 }
 
+// Issue #49: a roller turned down was read as "up" in one car. The raw byte has to be in the log
+// next to what was made of it, a few lines a second at most.
+TEST_CASE(knobLogsWheelRollerRawValue) {
+    plat::EvoKnob knob;
+    knob.setClockForTest(&knobLogClock);
+    knob.attachForTest(plat::kInputForward, NULL, NULL);
+    knob.setOwned(true);
+    KnobLog log;
+    plat::setLogSink(&KnobLog::sink, &log);
+
+    const uint8_t up1[1] = {0x7EU};
+    const uint8_t down2[2] = {0x81U, 0x05U};
+    const uint8_t rest[1] = {0x7FU};
+    knob.onMessage(msgView(0x15U, 0x02U, plat::kMflRotaryStepsFkt, plat::kMostOpStatus, up1, 1U));
+    knob.onMessage(msgView(0x15U, 0x02U, plat::kMflRotaryStepsFkt, plat::kMostOpStatus, down2, 2U));
+    knob.onMessage(msgView(0x15U, 0x02U, plat::kMflRotaryStepsFkt, plat::kMostOpStatus, rest, 1U));
+    CHECK_EQ(3U, log.lines.size());
+    if (log.lines.size() == 3U) {
+        CHECK_EQ(std::string("wheel roller raw: 1 bytes: 7e, read as 1 step(s) up"), log.lines[0]);
+        CHECK_EQ(std::string("wheel roller raw: 2 bytes: 81 05, read as 2 step(s) down"),
+                 log.lines[1]);
+        CHECK_EQ(std::string("wheel roller raw: 1 bytes: 7f, read as nothing"), log.lines[2]);
+    }
+
+    // A roller that is spun does not flood the log.
+    log.lines.clear();
+    g_knob_log_ms += 1000U;
+    for (int i = 0; i < 40; ++i) {
+        knob.onMessage(msgView(0x15U, 0x02U, plat::kMflRotaryStepsFkt, plat::kMostOpStatus, up1, 1U));
+    }
+    CHECK_EQ(5U, log.lines.size());
+    g_knob_log_ms += 1000U;
+    knob.onMessage(msgView(0x15U, 0x02U, plat::kMflRotaryStepsFkt, plat::kMostOpStatus, up1, 1U));
+    CHECK_EQ(7U, log.lines.size());
+    if (log.lines.size() == 7U) {
+        CHECK_EQ(std::string("wheel roller lines: 35 more not shown"), log.lines[5]);
+    }
+    plat::setLogSink(NULL, NULL);
+}
+
 // Issue #47: keys of the panel and the wheel with a code that is not in the table.
 TEST_CASE(knobLogsUnknownPanelAndWheelKeys) {
     KnobRecord rec;
@@ -4039,7 +4079,12 @@ TEST_CASE(knobLogsUnknownPanelAndWheelKeys) {
         knob.onMessage(msgView(0x15U, 0x02U, kWheel[i], plat::kMostOpStatus, v1, 4U));
         knob.onMessage(msgView(0x15U, 0x02U, kWheel[i], plat::kMostOpStatus, v0, 4U));
     }
-    CHECK_EQ(0U, log.lines.size());
+    // Only the roller (0xc30) has lines of its own.
+    CHECK_EQ(2U, log.lines.size());
+    for (size_t i = 0; i < log.lines.size(); ++i) {
+        CHECK_EQ(0U, log.lines[i].find("wheel roller raw: "));
+    }
+    log.lines.clear();
 
     // Five lines a second, then the number left out. The controller's limit is its own.
     for (int i = 0; i < 40; ++i) {

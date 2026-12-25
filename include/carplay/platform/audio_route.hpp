@@ -38,6 +38,7 @@ namespace platform {
 
 static const uint16_t kAudioRouteMedia = 0x315U;  // CarPlay main media -> pcm.entertainment
 static const uint16_t kAudioRouteAlt = 0x31AU;    // CarPlay alt audio  -> pcm.carplay_alt
+static const uint16_t kAudioRouteCall = 0x317U;   // CarPlay call      -> pcm.proxy_voip (hands-free)
 static const uint8_t kConnectionMasterFblock = 0x03U;
 static const uint8_t kConnectionMasterInst = 0x00U;
 static const uint16_t kFktBuildHighSyncConnection = 0x053U;

@@ -5845,6 +5845,17 @@ TEST_CASE(schedPolicyNeverRealtime) {
     CHECK(plat::formatSchedPolicyReport(fake).find("reset to SCHED_OTHER") != std::string::npos);
 }
 
+TEST_CASE(callsAre32KhzOnlyWithBmwsProcessing) {
+    for (int bmw = 0; bmw < 2; ++bmw) {
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(makeTempDir("daemon_call_rate"));
+        cfg.audio_config.call_device = bmw != 0 ? "bmw_call" : "";
+        plat::CarPlayDaemon daemon(cfg);
+        REQUIRE(daemon.start());
+        CHECK_EQ(bmw != 0, daemon.airplayConfig().call_32khz_only);
+        daemon.stop();
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 0 && argv != NULL && argv[0] != NULL) {
         g_argv0_exe = argv[0];

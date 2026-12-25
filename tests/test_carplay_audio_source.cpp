@@ -70,6 +70,26 @@ TEST_CASE(answersRequestConnection) {
     CHECK_EQ(src.connectionRequests(), 1U);
 }
 
+TEST_CASE(callSourceIsASecondBlock) {
+    Port p;
+    plat::CarPlayAudioSource src(p, plat::kTelephoneFblock, plat::kCarPlayTelephoneInst);
+    CHECK(!feed(src, 0x24, 0x70, 0x101, 2, "02"));  // the music source's
+    CHECK(feed(src, 0x50, 0x04, 0x101, 2, "01"));
+    REQUIRE(p.sent.size() == 1U);
+    CHECK_SENT(p.sent[0], 0xFFFF, 0xF3U, 0x08U, 0x200, 2U, "50040102");  // mono
+    CHECK(!feed(src, 0xF3, 0x08, 0x200, 0xC, "2470010400010203"));
+    CHECK(feed(src, 0xF3, 0x08, 0x200, 0xC, "500401020607"));
+    REQUIRE(p.sent.size() == 2U);
+    CHECK_SENT(p.sent[1], 0x0100, 0x50U, 0x04U, 0x101, 0xCU, "01000607");
+    CHECK(feed(src, 0x50, 0x04, 0x103, 2, "0102"));
+    CHECK(src.active(1U));
+    // It has three sources, and the car's telephone functions are not ours.
+    CHECK(feed(src, 0x50, 0x04, 0x101, 2, "04"));
+    CHECK_EQ(p.sent.back().op, 0xFU);
+    CHECK(feed(src, 0x50, 0x04, 0x410, 1, ""));
+    CHECK_EQ(p.sent.back().op, 0xFU);
+}
+
 TEST_CASE(allocatesAndGivesBack) {
     Port p;
     plat::CarPlayAudioSource src(p);

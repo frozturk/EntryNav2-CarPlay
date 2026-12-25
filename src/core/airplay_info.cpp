@@ -142,11 +142,16 @@ Value audioFormats(const AirPlayConfig& c) {
     // lpcm_only (not in the reference): no Opus bit anywhere; the AAC-LC entries are dropped below.
     const int64_t opus = c.lpcm_only ? 0 : 0x70000000;
     const int64_t aac_lc = is48 ? 0x800000 : 0x400000;
-    const int64_t telephony_output = c.call_at_call_rate ? 0x154 : (pcm_mono | opus);
+    const int64_t call_32khz = 0x100;
+    const int64_t telephony_output =
+        c.call_32khz_only ? call_32khz : c.call_at_call_rate ? 0x154 : (pcm_mono | opus);
     const int64_t pcm_input = c.microphone ? pcm_mono : -1;
     const int64_t wireless_input =
         c.microphone ? (c.microphone_opus ? (pcm_mono | opus) : pcm_mono) : -1;
-    const int64_t telephony_input = (c.call_at_call_rate && c.microphone) ? 0x154 : wireless_input;
+    const int64_t telephony_input = !c.microphone          ? -1
+                                    : c.call_32khz_only   ? call_32khz
+                                    : c.call_at_call_rate ? 0x154
+                                                          : wireless_input;
 
     Value a = Value::makeArray();
     Value::Array& arr = a.asArray();
@@ -381,6 +386,7 @@ AirPlayConfig::AirPlayConfig()
       main_buffered_audio(false),
       speech_without_8_and_16khz(false),
       call_at_call_rate(false),
+      call_32khz_only(false),
       hid_name_prefix("xcertplay"),
       lpcm_only(false) {}
 

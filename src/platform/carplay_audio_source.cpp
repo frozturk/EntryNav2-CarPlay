@@ -25,6 +25,8 @@ const uint8_t kErrBusy = 0x40U;
 
 // Bytes per frame (16-bit stereo = 4, mono = 2) of CarPlay's sources 1..9.
 const uint8_t kWidth[CarPlayAudioSource::kSources] = {4, 4, 4, 2, 2, 4, 2, 4, 4};
+const uint8_t kCallWidth = 2;
+const unsigned kCallSources = 3U;
 
 }  // namespace
 
@@ -55,8 +57,14 @@ bool parseConnectionTable(const uint8_t* data, size_t len, std::vector<uint16_t>
     return true;
 }
 
-CarPlayAudioSource::CarPlayAudioSource(CarPlayAudioSourcePort& port)
-    : port_(port), connection_requests_(0U), music_asked_ms_(0) {}
+CarPlayAudioSource::CarPlayAudioSource(CarPlayAudioSourcePort& port, uint8_t fblock, uint8_t inst)
+    : port_(port), fblock_(fblock), inst_(inst),
+      count_(fblock == kTelephoneFblock ? kCallSources : kSources), connection_requests_(0U),
+      music_asked_ms_(0) {}
+
+uint8_t CarPlayAudioSource::width(uint8_t nr) const {
+    return fblock_ == kTelephoneFblock ? kCallWidth : kWidth[nr - 1U];
+}
 
 bool CarPlayAudioSource::allocated(unsigned source) const {
     return source >= 1U && source <= kSources && sources_[source - 1U].state == kAllocated;
@@ -72,8 +80,8 @@ bool CarPlayAudioSource::paused(unsigned source) const {
 
 void CarPlayAudioSource::reply(uint16_t to, uint16_t fkt, uint32_t op, const uint8_t* data,
                                size_t len) {
-    const bool ok = port_.send(to, kAuxInFblock, kCarPlayAuxInInst, fkt, op, data, len);
-    port_.log("answer " + formatVmostLine(kAuxInFblock, kCarPlayAuxInInst, fkt, op, data, len) +
+    const bool ok = port_.send(to, fblock_, inst_, fkt, op, data, len);
+    port_.log("answer " + formatVmostLine(fblock_, inst_, fkt, op, data, len) +
               (ok ? "" : " (NOT SENT)"));
 }
 
@@ -103,7 +111,7 @@ void CarPlayAudioSource::allocate(uint16_t from, uint8_t nr, int64_t now_ms) {
         replyError(from, kFktAllocate, kErrBusy, 0);
         return;
     }
-    const uint8_t d[4] = {kAuxInFblock, kCarPlayAuxInInst, nr, kWidth[nr - 1U]};
+    const uint8_t d[4] = {fblock_, inst_, nr, width(nr)};
     s.state = kAllocating;
     s.asker = from;
     s.since = now_ms;
@@ -122,8 +130,8 @@ void CarPlayAudioSource::deallocate(uint16_t from, uint8_t nr, int64_t now_ms) {
         return;
     }
     std::vector<uint8_t> d;
-    d.push_back(kAuxInFblock);
-    d.push_back(kCarPlayAuxInInst);
+    d.push_back(fblock_);
+    d.push_back(inst_);
     d.push_back(nr);
     d.insert(d.end(), s.channels.begin(), s.channels.end());
     s.state = kDeallocating;
@@ -153,7 +161,7 @@ void CarPlayAudioSource::onRequest(const VmostMsgView& v, int64_t now_ms) {
             return;
         }
         const uint8_t nr = v.data[0];
-        if (nr < 1U || nr > kSources) {
+        if (nr < 1U || nr > count_) {
             replyError(v.addr, v.fkt, kErrParameter, nr);
         } else if (v.fkt == kFktAllocate) {
             allocate(v.addr, nr, now_ms);
@@ -203,14 +211,13 @@ void CarPlayAudioSource::onStreamManager(const VmostMsgView& v) {
 }
 
 bool CarPlayAudioSource::onMessage(const VmostMsgView& v, int64_t now_ms) {
-    if (v.fblock == kAuxInFblock && v.inst == kCarPlayAuxInInst && v.op <= kOpLastRequest) {
+    if (v.fblock == fblock_ && v.inst == inst_ && v.op <= kOpLastRequest) {
         onRequest(v, now_ms);
         return true;
     }
     if (v.fblock == kStreamManagerFblock && v.inst == kStreamManagerInst && v.op > kOpLastRequest &&
         (v.fkt == kFktStreamAllocate || v.fkt == kFktStreamDeAllocate) && v.len >= 3U &&
-        v.data[0] == kAuxInFblock && v.data[1] == kCarPlayAuxInInst && v.data[2] >= 1U &&
-        v.data[2] <= kSources) {
+        v.data[0] == fblock_ && v.data[1] == inst_ && v.data[2] >= 1U && v.data[2] <= count_) {
         onStreamManager(v);
         return true;
     }

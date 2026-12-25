@@ -38,8 +38,9 @@ std::string number(long v) {
 }  // namespace
 
 VmostAudioSession::VmostAudioSession(LogFn log, void* log_user, bool (*stop)())
-    : log_(log), log_user_(log_user), stop_(stop), client_(), source_(*this), queue_(), fd_(-1),
-      connected_(false), cm_(false), sm_(false), own_(false), tables_(0U), table_(),
+    : log_(log), log_user_(log_user), stop_(stop), client_(), source_(*this),
+      call_source_(*this, kTelephoneFblock, kCarPlayTelephoneInst), queue_(), fd_(-1),
+      connected_(false), cm_(false), sm_(false), own_(false), own_call_(false), tables_(0U), table_(),
       handle_(0xA5C0U), wait_handle_(0U), wait_fkt_(0U), answer_op_(-1), answer_(),
       processing_(0U) {}
 
@@ -108,7 +109,18 @@ bool VmostAudioSession::registerSource() {
     return own_;
 }
 
+bool VmostAudioSession::registerCallSource() {
+    const int rc = client_.fblockRegister(kTelephoneFblock, kCarPlayTelephoneInst);
+    own_call_ = rc == 0;
+    log(own_call_ ? std::string("registered as CarPlay's call source (50.04)")
+                  : "could not register 50.04, rc=" + number(rc) + ": calls will have no sound");
+    return own_call_;
+}
+
 void VmostAudioSession::close() {
+    if (own_call_) {
+        client_.fblockDeregister(kTelephoneFblock, kCarPlayTelephoneInst);
+    }
     if (own_) {
         client_.fblockDeregister(kAuxInFblock, kCarPlayAuxInInst);
     }
@@ -121,7 +133,7 @@ void VmostAudioSession::close() {
     if (connected_) {
         client_.disconnect();
     }
-    own_ = sm_ = cm_ = connected_ = false;
+    own_ = own_call_ = sm_ = cm_ = connected_ = false;
 }
 
 bool VmostAudioSession::pump(int ms, int wake_fd) {
@@ -154,9 +166,10 @@ bool VmostAudioSession::pump(int ms, int wake_fd) {
         handle(in[i].v);
     }
     source_.tick(nowMs());
+    call_source_.tick(nowMs());
     if (!ok) {
         log("vmostd closed the connection");
-        connected_ = own_ = sm_ = cm_ = false;
+        connected_ = own_ = own_call_ = sm_ = cm_ = false;
     }
     return ok;
 }
@@ -249,7 +262,7 @@ void VmostAudioSession::onVmost(void* msg, void* user) {
 }
 
 void VmostAudioSession::handle(const VmostMsgView& v) {
-    if (source_.onMessage(v, nowMs())) {
+    if (source_.onMessage(v, nowMs()) || call_source_.onMessage(v, nowMs())) {
         return;
     }
     if (v.fblock != kConnectionMasterFblock || v.inst != kConnectionMasterInst) {

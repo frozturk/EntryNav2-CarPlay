@@ -60,10 +60,13 @@ struct HelperScript {
 TEST_CASE(helperHoldsTheProfileUntilTheCallEnds) {
     HelperScript helper("echo FACTORY_READY\ncat >/dev/null\n: > $D/released\n");
     plat::FactoryVoice voice(helper.path);
+    CHECK(!plat::factoryVoiceReady());
     REQUIRE(voice.begin());
+    CHECK(plat::factoryVoiceReady());
     CHECK(!helper.released());
     CHECK(!voice.begin());  // one call at a time
     voice.end();
+    CHECK(!plat::factoryVoiceReady());
     CHECK(helper.released());
     CHECK(helper.gone());
 }

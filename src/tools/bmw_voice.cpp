@@ -15,6 +15,7 @@ void stop(int) { stopped = 1; }
 typedef int (*Connect)(const char*, void**);
 typedef int (*Scenario)(void*, const char*);
 typedef int (*Disconnect)(void**);
+typedef int (*Mute)(void*, int);
 const char* const device[] = {"card0/pcm0c","card0/pcm1c","card0/pcm1p",
                               "card9/pcm1c","card9/pcm1p","card9/pcm0c","card9/pcm0p"};
 int inspect(int n, bool report) {
@@ -65,6 +66,11 @@ int main(int argc, char** argv) {
         if (!ret) {
             for (int i=0;i<25 && !stopped && !ready(false);++i) usleep(100000);
             if (ready(true) && !stopped) {
+                // Neither the driver nor the caller may start muted. In this library 1 is the normal
+                // state and 0 mutes: it sets sse_SendMuteSwitch or sse_RecvMuteSwitch to the opposite.
+                Mute send=(Mute)dlsym(lib,"HandsFree_SetMuteStateSendSignal");
+                Mute receive=(Mute)dlsym(lib,"HandsFree_SetMuteStateReceiveSignal");
+                printf("Unmute %d %d\n",send?send(handle,1):-1,receive?receive(handle,1):-1);
                 puts("FACTORY_READY");
                 result=0;
                 // The supervising process closes stdin after the single call.

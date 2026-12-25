@@ -358,6 +358,31 @@ TEST_CASE(speechWithout8And16KhzOnlyAffectsSpeechStreams) {
     CHECK_EQ(outFmt(base, 100, "media"), outFmt(on, 100, "media"));
 }
 
+TEST_CASE(call32KhzOnlyRestrictsTelephonyOnly) {
+    info::AirPlayConfig c = baseConfig();
+    c.microphone = true;
+    Value base;
+    REQUIRE(roundTrip(c, base));
+    c.call_32khz_only = true;
+    Value on;
+    REQUIRE(roundTrip(c, on));
+    CHECK_EQ(0x100, outFmt(on, 100, "telephony"));
+    CHECK_EQ(0x100, inFmt(on, 100, "telephony"));
+    CHECK_EQ(32000U, carplay::audio::formatFromBits(0x100ULL, 100).sample_rate);
+    const char* others[] = {"default", "alert", "media", "speechRecognition", "compatibility"};
+    for (size_t k = 0; k < 5; ++k) {
+        const Value* a = audioFormat(base, 100, others[k]);
+        const Value* b = audioFormat(on, 100, others[k]);
+        REQUIRE(a != NULL && b != NULL);
+        CHECK(*a == *b);
+    }
+    c.microphone = false;
+    Value nomic;
+    REQUIRE(roundTrip(c, nomic));
+    CHECK_EQ(-1, inFmt(nomic, 100, "telephony"));
+    CHECK_EQ(0x100, outFmt(nomic, 100, "telephony"));
+}
+
 TEST_CASE(callAtCallRateRestrictsTelephonyOnly) {
     info::AirPlayConfig c = baseConfig();
     c.microphone = true;

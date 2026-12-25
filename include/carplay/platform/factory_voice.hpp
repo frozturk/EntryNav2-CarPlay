@@ -6,6 +6,8 @@
 namespace carplay { namespace platform {
 // Enabled when the microphone helper and its ALSA configuration are present.
 bool factoryVoiceEnabled();
+/// BMW's hands-free processing runs for a call now (any thread).
+bool factoryVoiceReady();
 void factoryVoicePause();
 
 class FactoryVoice {

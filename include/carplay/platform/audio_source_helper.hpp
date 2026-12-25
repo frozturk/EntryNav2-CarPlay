@@ -26,6 +26,8 @@ namespace platform {
 namespace audio_source {
 
 static const char* const kHelperFlag = "--audio-source";
+// Second argument: also be the source of calls (50.04), for 0x317.
+static const char* const kCallSourceArg = "calls";
 // carplayd -> helper: [verb][route u16 BE].
 static const uint8_t kMsgBuild = 'B';
 static const uint8_t kMsgRemove = 'R';
@@ -56,9 +58,11 @@ struct AudioRouteEvent {
 /// Serves `fd` (SOCK_SEQPACKET) until it closes. `api` NULL = the real libvmostclient.
 /// `car_source_file` (NULL = none) gets the time whenever the car connects CarPlay's music. iDrive
 /// then opens Media/Radio, and it does so by itself when the source comes back after a restart.
-int audioSourceHelperLoop(int fd, const VmostApi* api = NULL, const char* car_source_file = NULL);
-/// `carplayd --audio-source FD`.
-int audioSourceHelperMain(const char* fd_text);
+/// `calls` also registers the source of calls (0x317).
+int audioSourceHelperLoop(int fd, const VmostApi* api = NULL, const char* car_source_file = NULL,
+                          bool calls = false);
+/// `carplayd --audio-source FD [calls]`.
+int audioSourceHelperMain(const char* fd_text, bool calls);
 
 /// Runs requests through the long-lived helper. run() is called by the AudioRouteManager worker,
 /// the rest by the daemon's thread.
@@ -68,6 +72,8 @@ public:
     explicit SourceAudioRouteRunner(AudioRouteRunner* fallback = NULL);
     virtual ~SourceAudioRouteRunner();
 
+    /// Before start(): the helper is also the source of calls (0x317).
+    void setCallSource(bool on);
     /// Starts the helper (again). False when it cannot be started.
     bool start();
     void stop();

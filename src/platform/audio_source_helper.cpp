@@ -85,9 +85,9 @@ void helperLog(const std::string& line, void* user) {
 
 class SourceHelper {
 public:
-    SourceHelper(int fd, const VmostApi* api, const char* car_source_file)
+    SourceHelper(int fd, const VmostApi* api, const char* car_source_file, bool calls)
         : fd_(fd), log_(), session_(&helperLog, &log_, &helperStopped), registered_ms_(0),
-          car_source_file_(car_source_file), noted_ms_(0) {
+          car_source_file_(car_source_file), noted_ms_(0), calls_(calls) {
         log_.fd = fd;
         log_.lines = 0U;
         g_helper_fd = fd;
@@ -112,6 +112,9 @@ public:
                 n = ::recv(fd_, ignored, sizeof(ignored), 0);
             } while (n > 0 || (n < 0 && errno == EINTR));
             return 1;
+        }
+        if (calls_) {
+            session_.registerCallSource();
         }
         registered_ms_ = monotonicMillis();
         sendAll(fd_, audio_source::kMsgReady, NULL, 0U);
@@ -178,7 +181,13 @@ private:
         return it;
     }
 
+    /// Who stands behind `route`.
+    const CarPlayAudioSource& sourceOf(uint16_t route) const {
+        return route == kAudioRouteCall ? session_.callSource() : session_.source();
+    }
+
     AudioRouteResult build(uint16_t route) {
+        const CarPlayAudioSource& source = sourceOf(route);
         const std::vector<Held>::iterator old = find(route);
         Held h;
         if (old != held_.end()) {
@@ -189,7 +198,7 @@ private:
         session_.readTable(before, false);
         bool was_active[CarPlayAudioSource::kSources + 1U];
         for (unsigned s = 1U; s <= CarPlayAudioSource::kSources; ++s) {
-            was_active[s] = session_.source().active(s);
+            was_active[s] = source.active(s);
         }
         AudioRouteResult got = kAudioRouteUnavailable;
         for (unsigned i = 0; i < kBuildTries; ++i) {
@@ -214,14 +223,16 @@ private:
         h.taken = false;
         h.quiet_ms = 0;
         if (session_.readTable(during, true)) {
-            const uint16_t p = replacedConnection(before, during, route);
+            // A call is laid over what plays: the car goes back to that by itself.
+            const uint16_t p =
+                route == kAudioRouteCall ? 0U : replacedConnection(before, during, route);
             if (p != 0U) {
                 h.previous = p;
             }
         }
         h.source = 0U;
         for (unsigned s = 1U; s <= CarPlayAudioSource::kSources; ++s) {
-            if (session_.source().active(s) && !was_active[s]) {
+            if (source.active(s) && !was_active[s]) {
                 h.source = s;
             }
         }
@@ -261,15 +272,16 @@ private:
             if (h.source == 0U) {
                 continue;
             }
+            const CarPlayAudioSource& source = sourceOf(h.route);
             const uint8_t route[2] = {static_cast<uint8_t>(h.route >> 8),
                                       static_cast<uint8_t>(h.route & 0xFFU)};
-            if (session_.source().active(h.source)) {
+            if (source.active(h.source)) {
                 h.quiet_ms = 0;
                 if (h.taken) {
                     h.taken = false;
                     sendAll(fd_, audio_source::kMsgBack, route, 2U);
                 }
-                const bool paused = session_.source().paused(h.source);
+                const bool paused = source.paused(h.source);
                 if (paused != h.paused) {
                     h.paused = paused;
                     sendAll(fd_, paused ? audio_source::kMsgPaused : audio_source::kMsgResumed,
@@ -298,6 +310,7 @@ private:
     int64_t registered_ms_;
     const char* car_source_file_;
     int64_t noted_ms_;  // musicAskedMs() already in the file
+    const bool calls_;
     std::vector<Held> held_;
 };
 
@@ -309,12 +322,12 @@ struct MutexLock {
 
 }  // namespace
 
-int audioSourceHelperLoop(int fd, const VmostApi* api, const char* car_source_file) {
-    SourceHelper helper(fd, api, car_source_file);
+int audioSourceHelperLoop(int fd, const VmostApi* api, const char* car_source_file, bool calls) {
+    SourceHelper helper(fd, api, car_source_file, calls);
     return helper.loop();
 }
 
-int audioSourceHelperMain(const char* fd_text) {
+int audioSourceHelperMain(const char* fd_text, bool calls) {
     const int fd = fd_text != NULL ? atoi(fd_text) : -1;
     if (fd < 3) {
         return 2;
@@ -324,7 +337,7 @@ int audioSourceHelperMain(const char* fd_text) {
     // The socket decides when to leave, so the sound is tidied up when carplayd gets a signal.
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
-    return audioSourceHelperLoop(fd, NULL, contract::kCarSourceFile);
+    return audioSourceHelperLoop(fd, NULL, contract::kCarSourceFile, calls);
 }
 
 struct SourceAudioRouteRunner::Impl {
@@ -335,13 +348,14 @@ struct SourceAudioRouteRunner::Impl {
     int fd;
     pid_t pid;
     bool no_source;
+    bool calls;
     bool test_socket;
     bool stopped;
     int64_t stop_begun_ms;  // under event_mutex, 0 = not stopping
     std::vector<AudioRouteEvent> events;
 
     Impl()
-        : fallback(NULL), default_fallback(), fd(-1), pid(-1), no_source(false), test_socket(false),
+        : fallback(NULL), default_fallback(), fd(-1), pid(-1), no_source(false), calls(false), test_socket(false),
           stopped(false), stop_begun_ms(0) {
         pthread_mutex_init(&run_mutex, NULL);
         pthread_mutex_init(&event_mutex, NULL);
@@ -371,7 +385,10 @@ struct SourceAudioRouteRunner::Impl {
         strncpy(flag, audio_source::kHelperFlag, sizeof(flag) - 1U);
         flag[sizeof(flag) - 1U] = '\0';
         char number[] = "3";
-        char* const argv[] = {name, flag, number, NULL};
+        char extra[16];
+        strncpy(extra, audio_source::kCallSourceArg, sizeof(extra) - 1U);
+        extra[sizeof(extra) - 1U] = '\0';
+        char* const argv[] = {name, flag, number, calls ? extra : NULL, NULL};
         const pid_t child = ::fork();
         if (child == 0) {
             // Only async-signal-safe calls: carplayd has threads.
@@ -481,6 +498,11 @@ SourceAudioRouteRunner::~SourceAudioRouteRunner() {
     delete impl_;
 }
 
+void SourceAudioRouteRunner::setCallSource(bool on) {
+    MutexLock lock(impl_->run_mutex);
+    impl_->calls = on;
+}
+
 void SourceAudioRouteRunner::beginStop() {
     MutexLock lock(impl_->event_mutex);
     if (impl_->stop_begun_ms == 0) {
@@ -587,12 +609,13 @@ void SourceAudioRouteRunner::poll(std::vector<AudioRouteEvent>& out) {
 
 #else
 
-int audioSourceHelperLoop(int, const VmostApi*, const char*) { return 1; }
-int audioSourceHelperMain(const char*) { return 1; }
+int audioSourceHelperLoop(int, const VmostApi*, const char*, bool) { return 1; }
+int audioSourceHelperMain(const char*, bool) { return 1; }
 
 struct SourceAudioRouteRunner::Impl {};
 SourceAudioRouteRunner::SourceAudioRouteRunner(AudioRouteRunner*) : impl_(NULL) {}
 SourceAudioRouteRunner::~SourceAudioRouteRunner() {}
+void SourceAudioRouteRunner::setCallSource(bool) {}
 bool SourceAudioRouteRunner::start() { return false; }
 void SourceAudioRouteRunner::stop() {}
 void SourceAudioRouteRunner::attachForTest(int) {}

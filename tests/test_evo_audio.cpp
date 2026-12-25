@@ -10,7 +10,6 @@
 #include "carplay/pairing.hpp"
 #include "carplay/platform/evo_audio.hpp"
 #include "carplay/platform/evo_mic.hpp"
-#include "carplay/platform/call_mic_rate.hpp"
 #include "carplay/platform/factory_voice.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/media_engine.hpp"
@@ -1368,41 +1367,6 @@ TEST_CASE(evoMicCancelsEchoOnlyInCalls) {
     CHECK_EQ(0, g_speex_live);
 }
 
-TEST_CASE(factoryMicKeepsItsCaptureRateForHighRateCalls) {
-    CHECK_EQ(16000U, plat::callCaptureRate(44100U, true));
-    CHECK_EQ(16000U, plat::callCaptureRate(16000U, true));
-    CHECK_EQ(24000U, plat::callCaptureRate(24000U, true));
-    CHECK_EQ(44100U, plat::callCaptureRate(44100U, false));
-    plat::CallMicUpsampler converter;
-    std::vector<int16_t> pcm(320, 1000), out;
-    converter.convert(&pcm[0], pcm.size(), out);
-    REQUIRE(out.size() == 882U);
-    for (size_t i = 80; i < out.size(); ++i) CHECK_EQ(1000, out[i]);
-}
-
-TEST_CASE(factoryMicShortReadsKeepTimingAndPitch) {
-    const double two_pi = 6.283185307179586;
-    std::vector<int16_t> pcm(16000), reference, block, streamed;
-    for (size_t i = 0; i < pcm.size(); ++i)
-        pcm[i] = static_cast<int16_t>(12000*sin(two_pi*1000*i/16000));
-    plat::CallMicUpsampler whole, partial;
-    whole.convert(&pcm[0], pcm.size(), reference);
-    for (size_t pos = 0; pos < pcm.size();) {
-        const size_t count = std::min(pcm.size()-pos, 1 + (pos*17)%320);
-        partial.convert(&pcm[pos], count, block);
-        streamed.insert(streamed.end(), block.begin(), block.end());
-        pos += count;
-    }
-    REQUIRE(streamed.size() == 44100U);
-    CHECK(streamed == reference);
-    double worst_error = 0;
-    for (size_t i = 80; i < streamed.size(); ++i) {
-        const double expected = 12000*sin(two_pi*1000*(i/44100.0-12.0/16000));
-        worst_error = std::max(worst_error, fabs(expected-streamed[i]));
-    }
-    CHECK(worst_error < 25.0);
-}
-
 namespace {
 struct TestFactoryMode {
     TestFactoryMode() { plat::test_factory_enabled = true; }
@@ -1424,7 +1388,7 @@ long stallFactoryCapture(void* pcm, void* buffer, unsigned long frames) {
 }
 }
 
-TEST_CASE(factoryMicRecoversOnceAndDeliversHighRatePackets) {
+TEST_CASE(factoryMicRecoversOnceAndDeliversTheCallsRate) {
     TestFactoryMode mode;
     mockState().reset();
     mockState().capture_pattern.push_back(1200);
@@ -1437,21 +1401,21 @@ TEST_CASE(factoryMicRecoversOnceAndDeliversHighRatePackets) {
     p.supported = true;
     p.format.codec = audio::kCodecLpcm;
     p.format.channels = 1U;
-    p.format.sample_rate = 44100U;
+    p.format.sample_rate = 32000U;
     REQUIRE(mic.startCapture(p, true));
-    MicTargetCtx target = {&rec, 1764U};
+    MicTargetCtx target = {&rec, 1280U};
     REQUIRE(waitForCondition(&hasCapturedSamples, &target));
     mic.stop();
     REQUIRE(mockState().countByName("bmw_call") == 2U);
     for (size_t i = 0; i < 2; ++i) {
         MockHandle* h = mockState().findByName("bmw_call", i);
         REQUIRE(h != NULL);
-        CHECK_EQ(16000U, h->rate);
+        CHECK_EQ(32000U, h->rate);
         CHECK(h->closed);
     }
     REQUIRE(rec.chunk_sizes.size() >= 2U);
-    CHECK_EQ(882U, rec.chunk_sizes[0]);
-    CHECK_EQ(882U, rec.chunk_sizes[1]);
+    CHECK_EQ(640U, rec.chunk_sizes[0]);
+    CHECK_EQ(640U, rec.chunk_sizes[1]);
     CHECK_EQ(1200, rec.samples[1000]);
     CHECK_EQ(0ULL, mic.stats().read_errors);
 }
@@ -3023,8 +2987,17 @@ struct CallAudioRig {
         cfg.alt_route_hold_ms = 100U;
         return cfg;
     }
-    explicit CallAudioRig(unsigned int gain_db = 0U)
-        : runner(), routes(&runner), sink(makeMockApi(), config(gain_db)), call(100, "telephony"),
+    static bool processing;  // BMW's hands-free processing
+    static bool isProcessing() { return processing; }
+    static plat::EvoAudioConfig bmwConfig(unsigned int gain_db) {
+        plat::EvoAudioConfig cfg = config(gain_db);
+        cfg.call_device = "bmw_call";
+        cfg.call_ready = &CallAudioRig::isProcessing;
+        return cfg;
+    }
+    explicit CallAudioRig(unsigned int gain_db = 0U, bool bmw = false)
+        : runner(), routes(&runner),
+          sink(makeMockApi(), bmw ? bmwConfig(gain_db) : config(gain_db)), call(100, "telephony"),
           fmt(lpcmFormat(32000U, 1U)) {
         mockState().reset();
     }
@@ -3033,6 +3006,7 @@ struct CallAudioRig {
             return false;
         }
         sink.setRouteManager(&routes, plat::kAudioRouteMedia, plat::kAudioRouteAlt);
+        sink.setCallRoute(plat::kAudioRouteCall);
         sink.setTelephonyOnMediaRoute(true);
         return sink.start();
     }
@@ -3089,6 +3063,8 @@ struct CallAudioRig {
         return routes.shutdown(2000U) && hasActiveOpensZero(NULL);
     }
 };
+
+bool CallAudioRig::processing = false;
 
 /// Keeps the per-call summary lines.
 struct CallLog {
@@ -3241,6 +3217,54 @@ TEST_CASE(callReturnsToTheMainSourceWhenTheOtherPcmFails) {
         back = r.heardOn("entertainment", r.call, r.fmt, 22);
     }
     CHECK(back);
+    CHECK(r.end());
+}
+
+TEST_CASE(callGoesIntoBmwsProcessing) {
+    CallAudioRig r(15U, true);
+    CallAudioRig::processing = false;
+    REQUIRE(r.start());
+    const plat::AudioStreamId media(100, "media");
+    const audio::AudioFormat stereo = lpcmFormat(44100U, 2U);
+    r.sink.onAudioStarted(media, stereo, 0U);
+    REQUIRE(r.heardOn("entertainment", media, stereo, 11));
+
+    // The processing starts a moment later: the call waits for it and is not heard elsewhere.
+    r.sink.onAudioStarted(r.call, r.fmt, 0U);
+    const int16_t early[4] = {20, 20, 20, 20};
+    r.sink.onAudioPcm(r.call, r.fmt, early, 4U, 1U, 0U);
+    RouteCountCtx asked = {&r.runner, true, plat::kAudioRouteCall, 1U};
+    REQUIRE(waitForCondition(&hasRouteCalls, &asked));
+    sleepMillis(150);
+    CHECK_EQ(0U, static_cast<unsigned>(CallAudioRig::written("bmw_call", 20)));
+    CallAudioRig::processing = true;
+    // The same samples, without the gain for the car's speakers.
+    CHECK(r.heardOn("bmw_call", r.call, r.fmt, 21));
+    CHECK_EQ(4U, static_cast<unsigned>(CallAudioRig::written("bmw_call", 20)));
+
+    // The car silences the music for its call route: the call stays where it is.
+    r.sink.onRoutePaused(plat::kAudioRouteMedia);
+    CHECK(r.heardOn("bmw_call", r.call, r.fmt, 22));
+    CHECK_EQ(0U, static_cast<unsigned>(CallAudioRig::written("entertainment", 22)));
+    CHECK_EQ(0U, static_cast<unsigned>(r.runner.count(true, plat::kAudioRouteAlt)));
+
+    r.sink.onAudioStopped(r.call);
+    RouteCountCtx gone = {&r.runner, false, plat::kAudioRouteCall, 1U};
+    CHECK(waitForCondition(&hasRouteCalls, &gone, 4000));
+    r.sink.onRouteResumed(plat::kAudioRouteMedia);
+    CHECK(r.heardOn("entertainment", media, stereo, 12));
+    CHECK_EQ(1U, static_cast<unsigned>(r.runner.count(true, plat::kAudioRouteMedia)));
+    CHECK(r.end());
+}
+
+TEST_CASE(siriDoesNotGoIntoBmwsProcessing) {
+    CallAudioRig r(0U, true);
+    CallAudioRig::processing = true;
+    REQUIRE(r.start());
+    const plat::AudioStreamId siri(100, "speechRecognition");
+    r.sink.onAudioStarted(siri, r.fmt, 0U);
+    CHECK(r.heardOn("entertainment", siri, r.fmt, 21));
+    CHECK_EQ(0U, static_cast<unsigned>(r.runner.count(true, plat::kAudioRouteCall)));
     CHECK(r.end());
 }
 

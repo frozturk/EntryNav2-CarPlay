@@ -2,6 +2,8 @@
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/thread.hpp"
 
+#include <atomic>
+
 #ifdef __linux__
 #include <fcntl.h>
 #include <poll.h>
@@ -17,6 +19,8 @@
 #endif
 
 namespace carplay { namespace platform {
+namespace { std::atomic<bool> g_ready(false); }
+bool factoryVoiceReady() { return g_ready.load(); }
 #ifdef __linux__
 bool factoryVoiceEnabled() {
     const char* v = getenv("ENTRYNAV2_FACTORY_CALL");
@@ -81,6 +85,7 @@ bool FactoryVoice::begin() {
         reply.append(buf,n);
         if (reply.find("FACTORY_READY\n")!=std::string::npos) {
             close(response[0]);
+            g_ready.store(true);
             CARPLAY_LOG_INFO("factory_voice","BMW hands-free profile ready");
             return true;
         }
@@ -92,6 +97,7 @@ bool FactoryVoice::begin() {
 }
 void FactoryVoice::end() {
     if (child_<0) return;
+    g_ready.store(false);
     close(control_); control_=-1;
     // Closing its input asks the helper to release the profile. SIGTERM asks again. A helper that
     // is stuck inside BMW's library ignores both, and must not outlive the call.

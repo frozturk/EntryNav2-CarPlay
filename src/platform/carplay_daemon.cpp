@@ -426,6 +426,9 @@ bool CarPlayDaemon::start() {
     // audioFormats/audioLatencies), so the iPhone keeps media and calls on its Bluetooth link and
     // BMW's own Bluetooth source plays them.
     airplay_config_.disable_audio_output = config_.audio_over_bluetooth;
+    // Measured in the car: left to itself the iPhone takes 8 kHz, which sounds metallic after the
+    // car's rate converter, and at 44.1 kHz some of its packets arrived with swapped bytes.
+    airplay_config_.call_32khz_only = !config_.audio_config.call_device.empty();
     if (config_.audio_over_bluetooth) {
         CARPLAY_LOG_INFO("audio", "audio route: audio_output=bluetooth: CarPlay audio not offered; "
                          "the iPhone keeps audio on Bluetooth (BMW BT source; the wired iAP2 "
@@ -504,6 +507,7 @@ bool CarPlayDaemon::start() {
                 if (config_.own_audio_source) {
                     if (runner == NULL) {
                         audio_source_ = new SourceAudioRouteRunner();
+                        audio_source_->setCallSource(!config_.audio_config.call_device.empty());
                         audio_source_->start();
                         runner = audio_source_;
                     }
@@ -512,6 +516,9 @@ bool CarPlayDaemon::start() {
                 audio_routes_ = new AudioRouteManager(runner);
                 if (audio_routes_->start()) {
                     audio_sink_.setRouteManager(audio_routes_, media_route, alt_route);
+                    if (config_.own_audio_source) {
+                        audio_sink_.setCallRoute(kAudioRouteCall);
+                    }
                     CARPLAY_LOG_INFO("audio", "audio route: vMOST ConnectionMaster routes enabled: main "
                                      "0x%x, alt 0x%x (0 = none; helper `carplayd --audio-route`)",
                                      static_cast<unsigned>(media_route),

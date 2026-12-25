@@ -1,8 +1,8 @@
 #ifndef CARPLAY_PLATFORM_VMOST_AUDIO_SESSION_HPP
 #define CARPLAY_PLATFORM_VMOST_AUDIO_SESSION_HPP
 
-// One vMOST connection that is CarPlay's audio source (24.70) and asks the ConnectionMaster
-// (03.00) for its routes. Used by speaker-test and by carplayd's audio source helper
+// One vMOST connection that is CarPlay's audio source (24.70, for calls also 50.04) and asks the
+// ConnectionMaster (03.00) for its routes. Used by speaker-test and by carplayd's audio source helper
 // (audio_source_helper.hpp). Single-threaded: the owner calls pump() or serve() regularly, the car's
 // questions are only answered there.
 
@@ -31,6 +31,8 @@ public:
 
     bool open();
     bool registerSource();
+    /// The source of calls (50.04), for 0x317.
+    bool registerCallSource();
     void close();
     bool connected() const { return connected_; }
     int fd() const { return fd_; }
@@ -50,6 +52,7 @@ public:
     /// ErrorAck [handle][07][02][route]: this software does not have the connection.
     bool unknownRoute() const;
     const CarPlayAudioSource& source() const { return source_; }
+    const CarPlayAudioSource& callSource() const { return call_source_; }
 
     virtual bool send(uint16_t addr, uint8_t fblock, uint8_t inst, uint16_t fkt, uint32_t op,
                       const uint8_t* data, size_t len);
@@ -71,12 +74,14 @@ private:
     bool (*stop_)();
     VmostClient client_;
     CarPlayAudioSource source_;
+    CarPlayAudioSource call_source_;
     std::vector<Message> queue_;
     int fd_;
     bool connected_;
     bool cm_;
     bool sm_;
     bool own_;
+    bool own_call_;
     unsigned tables_;
     std::vector<uint16_t> table_;
     uint16_t handle_;

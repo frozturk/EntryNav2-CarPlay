@@ -40,6 +40,9 @@
 //     speech is usually much quieter than mastered music. call_gain_db raises audio_type
 //     "telephony" only (not Siri, prompts or music): level control, speech filter and soft
 //     limiter (CallGain). Every call logs one level summary.
+//   * With call_device (menu "BMW call microphone") a call is played into BMW's hands-free
+//     processing instead, unchanged and under its own route 0x317, as BMW's own CarPlay does. Only
+//     then does the processing know the caller's voice and can take it out of the microphone.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -147,6 +150,11 @@ struct EvoAudioConfig {
     /// Gain for audio_type "telephony", 0..kMaxCallGainDb dB (clamped). Default 0 = samples
     /// untouched; carplayd sets it from `call_gain_db` in "Car speakers" mode only.
     unsigned int call_gain_db;
+    /// PCM into BMW's hands-free processing for calls; empty (default) = calls use
+    /// telephony_device. Opened once `call_ready` (any thread; NULL = always) says that the
+    /// processing runs: it does not start while somebody uses its devices.
+    std::string call_device;
+    bool (*call_ready)();
 
     /// Visit 10: devices tried in order after `media_device` / `alt_device` fails to open
     /// (conf `audio_main_pcm` / `audio_alt_pcm`, comma lists whose first entry is the primary).
@@ -328,6 +336,8 @@ public:
     /// stopAll() (session end) and on stop().
     void setRouteManager(AudioRouteManager* routes, uint16_t media_route, uint16_t alt_route);
 
+    /// The route of `call_device` (0 = none).
+    void setCallRoute(uint16_t route);
     /// Telephony (calls, Siri) also uses the media route: it plays on the media device.
     void setTelephonyOnMediaRoute(bool on);
     /// The car switched `route` to another source (the driver chose the radio): the PCM is closed

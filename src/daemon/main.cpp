@@ -25,6 +25,7 @@
 #include "carplay/platform/compat_check.hpp"
 #include "carplay/platform/evo_audio.hpp"
 #include "carplay/platform/evo_wlan.hpp"
+#include "carplay/platform/factory_voice.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log.hpp"
@@ -440,8 +441,11 @@ int main(int argc, char** argv) {
         return carplay::platform::roleSwapHelperMain(argc - 2, argv + 2);
     }
     // Menu "Car speakers": long-lived audio source 24.70 (audio_source_helper.hpp).
-    if (argc == 3 && strcmp(argv[1], carplay::platform::audio_source::kHelperFlag) == 0) {
-        return carplay::platform::audioSourceHelperMain(argv[2]);
+    if ((argc == 3 || argc == 4) &&
+        strcmp(argv[1], carplay::platform::audio_source::kHelperFlag) == 0) {
+        return carplay::platform::audioSourceHelperMain(
+            argv[2],
+            argc == 4 && strcmp(argv[3], carplay::platform::audio_source::kCallSourceArg) == 0);
     }
 #ifndef _WIN32
     if (argc == 2 && strcmp(argv[1], "--sem-guard-check") == 0) {
@@ -844,6 +848,12 @@ int main(int argc, char** argv) {
         cfg.audio_config.telephony_channels = 2U;
         // Calls share the music's volume here: raise the quieter speech, not the car's volume.
         cfg.audio_config.call_gain_db = file_cfg.call_gain_db;
+        // The caller's voice goes through BMW's hands-free processing too, so that it can take it
+        // out of the microphone, as BMW's own CarPlay does.
+        if (carplay::platform::factoryVoiceEnabled()) {
+            cfg.audio_config.call_device = "bmw_call";
+            cfg.audio_config.call_ready = &carplay::platform::factoryVoiceReady;
+        }
         // The car's hands-free unit is not in this call: its echo canceller is ours to replace.
         cfg.mic_config.echo_device = file_cfg.echo_cancel ? "barge_in" : "";
         // Any other output is silent here: wait for the route instead of falling back.

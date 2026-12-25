@@ -16,6 +16,11 @@
 //   0x103 SourceActivity     StartResult [source][activity] -> Result, the same two bytes
 // vmostd only delivers F3.08's answers to a client that shadow-registers F3.08.
 //
+// BMW's CARPLAY has a second source for calls: Telephone, FBlock 0x50 instance 4, sources 1..3, mono.
+// It is what stands behind 0x317 (call, pcm.proxy_voip: BMW's hands-free processing) and 0x318
+// (ringing). Read from its code; 0x317 is confirmed in a car. Only the source functions above are
+// answered: carplayd does not take part in the car's telephone functions.
+//
 // The protocol was worked out and first used in a car by deathwalker80/entry-carplay and
 // zukica/Entrynav2-wired-carplay-no-wifi-port; this is an independent implementation.
 //
@@ -34,6 +39,8 @@ namespace platform {
 
 static const uint8_t kAuxInFblock = 0x24U;
 static const uint8_t kCarPlayAuxInInst = 0x70U;
+static const uint8_t kTelephoneFblock = 0x50U;
+static const uint8_t kCarPlayTelephoneInst = 0x04U;
 static const uint8_t kStreamManagerFblock = 0xF3U;
 static const uint8_t kStreamManagerInst = 0x08U;
 
@@ -52,9 +59,11 @@ public:
     static const size_t kMaxChannels = 30U;
     static const int64_t kStreamManagerWaitMs = 3000;
 
-    explicit CarPlayAudioSource(CarPlayAudioSourcePort& port);
+    /// The music source 24.70, or with kTelephoneFblock / kCarPlayTelephoneInst the call source.
+    explicit CarPlayAudioSource(CarPlayAudioSourcePort& port, uint8_t fblock = kAuxInFblock,
+                                uint8_t inst = kCarPlayAuxInInst);
 
-    /// True when the message was for this source (24.70 requests, F3.08 answers about 24.70).
+    /// True when the message was for this source (its requests, F3.08 answers about it).
     bool onMessage(const VmostMsgView& v, int64_t now_ms);
     /// Gives up on stream manager answers that never came, so the car is not left waiting.
     void tick(int64_t now_ms);
@@ -89,7 +98,12 @@ private:
     void replyError(uint16_t to, uint16_t fkt, uint8_t code, int info);
     void replyAllocated(uint16_t to, uint8_t nr);
 
+    uint8_t width(uint8_t nr) const;
+
     CarPlayAudioSourcePort& port_;
+    const uint8_t fblock_;
+    const uint8_t inst_;
+    const unsigned count_;  // sources of this block
     Source sources_[kSources];
     unsigned connection_requests_;
     int64_t music_asked_ms_;

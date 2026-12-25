@@ -11,7 +11,6 @@
 #endif
 
 #include "carplay/platform/evo_mic.hpp"
-#include "carplay/platform/call_mic_rate.hpp"
 #include <stdio.h>
 
 #include <string>
@@ -276,8 +275,7 @@ struct EvoMic::Impl {
             bool factory = call && ch == 1U && factoryVoiceEnabled() &&
                            !(factory_failed && factory_failed_gen == my_gen);
             if (factory) {
-                err = lease.begin() ? openCapture("bmw_call", ch, callCaptureRate(rate, true),
-                                                  pcm, true) : -ENODEV;
+                err = lease.begin() ? openCapture("bmw_call", ch, rate, pcm, true) : -ENODEV;
                 if (err < 0 || !pcm) {
                     lease.end();
                     factory = false;
@@ -325,12 +323,8 @@ struct EvoMic::Impl {
                 stats.capturing = true;
             }
 
-            const uint32_t capture_rate = callCaptureRate(rate, factory);
-            const bool convert = capture_rate != rate;
-            if (convert) fpr = capture_rate / 50U;
-            CallMicUpsampler upsampler;
-            CARPLAY_LOG_INFO(kTag, "capturing %s (%u Hz, %u ch, %u frames/read), uplink %u Hz%s",
-                             device.c_str(), capture_rate, read_ch, fpr, rate,
+            CARPLAY_LOG_INFO(kTag, "capturing %s (%u Hz, %u ch, %u frames/read)%s",
+                             device.c_str(), rate, read_ch, fpr,
                              echo != NULL ? ", echo canceller on" : "");
 
             buf.resize(static_cast<size_t>(fpr) * read_ch);
@@ -349,19 +343,18 @@ struct EvoMic::Impl {
                 const long n = api.snd_pcm_readi(pcm, &buf[0], fpr);
                 if (factory && (n == -EAGAIN || n == 0)) {
                     if (++zero_reads > 500) {
-                        CARPLAY_LOG_WARN(kTag, "BMW mic stalled: capture=%u uplink=%u received=%d read=%ld",
-                                         capture_rate, rate, received ? 1 : 0, n);
+                        CARPLAY_LOG_WARN(kTag, "BMW mic stalled: rate=%u received=%d read=%ld",
+                                         rate, received ? 1 : 0, n);
                         logCallPcmState();
                         // Keep the BMW profile active while reopening our end once.
                         if (!retried) {
                             retried = true;
                             api.snd_pcm_close(pcm);
                             pcm = NULL;
-                            err = openCapture(device, ch, capture_rate, pcm, true);
+                            err = openCapture(device, ch, rate, pcm, true);
                             if (err >= 0 && pcm) {
                                 zero_reads = 0;
                                 received = false;
-                                upsampler = CallMicUpsampler();
                                 continue;
                             }
                             CARPLAY_LOG_ERROR(kTag, "BMW mic reopen failed: %d", err);
@@ -408,11 +401,7 @@ struct EvoMic::Impl {
 
                 const int16_t* pcm_out = &buf[0];
                 size_t sample_count = static_cast<size_t>(n) * ch;
-                if (convert) {
-                    upsampler.convert(&buf[0], static_cast<size_t>(n), clean);
-                    pcm_out = &clean[0];
-                    sample_count = clean.size();
-                } else if (echo != NULL) {
+                if (echo != NULL) {
                     clean.clear();
                     echo->process(&buf[0], static_cast<size_t>(n), clean);
                     if (clean.empty()) {

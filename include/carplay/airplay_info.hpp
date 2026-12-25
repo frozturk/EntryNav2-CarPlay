@@ -159,6 +159,7 @@ struct AirPlayConfig {
     bool main_buffered_audio;
     bool speech_without_8_and_16khz;
     bool call_at_call_rate;
+    bool call_32khz_only;  // calls in both directions: LPCM 32 kHz mono and nothing else
     /// Prefix of the HID device `name` strings ("<prefix> Touchscreen", ...). Reference: "xcertplay".
     std::string hid_name_prefix;
     /// Advertise PCM audio ONLY (not in the reference; default false = reference behaviour). For head

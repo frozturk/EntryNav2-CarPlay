@@ -46,12 +46,14 @@ struct Car {
     bool refuse;
     bool silent;
     bool registered;
+    bool registered_calls;
     int register_failures;
     uint8_t handle[2];
     uint16_t granting;
 
     Car() : cb(NULL), user(NULL), missing_answers(0U), refuse(false), silent(false),
-            registered(false), register_failures(0), granting(0U) {
+            registered(false), registered_calls(false),
+            register_failures(0), granting(0U) {
         table.push_back(0x001U);
         if (::pipe(pipe_fd) != 0) {
             pipe_fd[0] = pipe_fd[1] = -1;
@@ -91,7 +93,7 @@ struct Car {
         if (m.fblock == 0x03U && m.fkt == 0xC03U) {
             std::string hex = "0000";
             for (size_t i = 0; i < table.size(); ++i) {
-                hex += table[i] == 0x315U ? "031503" : "000103";
+                hex += table[i] == 0x315U ? "031503" : table[i] == 0x317U ? "031703" : "000103";
             }
             queueLocked(0x03U, 0x00U, 0xC03U, plat::kMostOpStatus, hex);
         } else if (m.fblock == 0x03U && d.size() == 4U) {
@@ -99,11 +101,13 @@ struct Car {
             handle[0] = d[0];
             handle[1] = d[1];
             const bool build = m.fkt == plat::kFktBuildHighSyncConnection;
-            asked.push_back(std::string(build ? "+" : "-") + (route == 0x315U ? "315" : "001"));
+            asked.push_back(std::string(build ? "+" : "-") + (route == 0x315U ? "315" : route == 0x317U ? "317" : "001"));
             if (silent) {
                 return;
             }
-            if (!build) {
+            if (route == 0x317U) {
+                callLocked(build, m.fkt);
+            } else if (!build) {
                 table.clear();
                 queueLocked(0x03U, 0x00U, m.fkt, plat::kMostOpResultAck, handleHex());
             } else if (route == 0x001U) {
@@ -118,6 +122,14 @@ struct Car {
                 granting = 0x315U;
                 queueLocked(0x24U, 0x70U, 0x101U, 2U, "02");
             }
+        } else if (m.fblock == 0xF3U && !d.empty() && d[0] == 0x50U) {
+            queueLocked(0xF3U, 0x08U, m.fkt, 0xCU, m.fkt == 0x200U ? "500401020809" : "500401");
+        } else if (m.fblock == 0x50U && m.fkt == 0x101U && m.op == 0xCU) {
+            queueLocked(0x50U, 0x04U, 0x103U, 2U, "0102");
+        } else if (m.fblock == 0x50U && m.fkt == 0x103U && m.op == 0xCU && d[1] == 2U) {
+            table.push_back(0x317U);
+            queueLocked(0x03U, 0x00U, plat::kFktBuildHighSyncConnection, plat::kMostOpResultAck,
+                        handleHex() + "0317");
         } else if (m.fblock == 0xF3U && m.fkt == 0x200U) {
             queueLocked(0xF3U, 0x08U, 0x200U, 0xCU, "2470020400010203");
         } else if (m.fblock == 0xF3U && m.fkt == 0x201U) {
@@ -130,6 +142,25 @@ struct Car {
             queueLocked(0x03U, 0x00U, plat::kFktBuildHighSyncConnection, plat::kMostOpResultAck,
                         handleHex() + "0315");
         }
+    }
+    /// A call lies over what plays: that is paused, and comes back by itself.
+    void callLocked(bool build, uint16_t fkt) {
+        const bool under = table[0] == 0x315U;
+        if (build && !registered_calls) {
+            queueLocked(0x03U, 0x00U, fkt, plat::kMostOpErrorAck, handleHex() + "07010317");
+            return;
+        }
+        if (under) {
+            queueLocked(0x24U, 0x70U, 0x103U, 2U, build ? "0201" : "0202");
+        }
+        if (build) {
+            queueLocked(0x50U, 0x04U, 0x101U, 2U, "01");
+            return;
+        }
+        table.resize(1U);
+        queueLocked(0x50U, 0x04U, 0x103U, 2U, "0100");
+        queueLocked(0x50U, 0x04U, 0x102U, 2U, "01");
+        queueLocked(0x03U, 0x00U, fkt, plat::kMostOpResultAck, handleHex());
     }
     void pickRadioLocked() {
         table.assign(1U, 0x001U);
@@ -217,6 +248,10 @@ int carSend(void* msg) {
 }
 int carRegister(uint8_t fb, uint8_t inst) {
     plat::LockGuard lock(g_car->mu);
+    if (fb == 0x50U && inst == 0x04U) {
+        g_car->registered_calls = true;
+        return 0;
+    }
     if (g_car->register_failures > 0) {
         --g_car->register_failures;
         return -1;
@@ -224,9 +259,9 @@ int carRegister(uint8_t fb, uint8_t inst) {
     g_car->registered = fb == 0x24U && inst == 0x70U;
     return 0;
 }
-int carDeregister(uint8_t, uint8_t) {
+int carDeregister(uint8_t fb, uint8_t) {
     plat::LockGuard lock(g_car->mu);
-    g_car->registered = false;
+    (fb == 0x50U ? g_car->registered_calls : g_car->registered) = false;
     return 0;
 }
 
@@ -252,8 +287,10 @@ struct Rig {
     plat::Thread thread;
     int helper_fd;
     std::string car_source_file;
+    bool calls;
 
-    explicit Rig(plat::AudioRouteRunner* fallback = NULL) : api(carApi()), runner(NULL), helper_fd(-1) {
+    explicit Rig(plat::AudioRouteRunner* fallback = NULL) : api(carApi()), runner(NULL), helper_fd(-1),
+                                                         calls(false) {
         g_car = &car;
         runner = new plat::SourceAudioRouteRunner(fallback);
     }
@@ -269,7 +306,8 @@ struct Rig {
     static void loop(void* arg) {
         Rig* r = static_cast<Rig*>(arg);
         plat::audioSourceHelperLoop(r->helper_fd, &r->api,
-                                    r->car_source_file.empty() ? NULL : r->car_source_file.c_str());
+                                    r->car_source_file.empty() ? NULL : r->car_source_file.c_str(),
+                                    r->calls);
         ::close(r->helper_fd);
     }
     void finish() {
@@ -417,6 +455,26 @@ TEST_CASE(pauseDuringACallIsReported) {
         rig.car.pauseCarPlay(false);
         CHECK(rig.waitEvent(plat::AudioRouteEvent::kResumed, 4000));
     }
+}
+
+TEST_CASE(callRouteHasItsOwnSource) {
+    Rig rig;
+    rig.calls = true;
+    REQUIRE(rig.start());
+    std::string detail;
+    REQUIRE(rig.runner->run(true, 0x315U, detail) == plat::kAudioRouteGranted);
+    for (int i = 0; i < 2; ++i) {
+        CHECK_EQ(plat::kAudioRouteGranted, rig.runner->run(true, plat::kAudioRouteCall, detail));
+        CHECK(rig.waitEvent(plat::AudioRouteEvent::kPaused, 4000));
+        CHECK_EQ(plat::kAudioRouteGranted, rig.runner->run(false, plat::kAudioRouteCall, detail));
+        CHECK(rig.waitEvent(plat::AudioRouteEvent::kResumed, 4000));
+        CHECK(rig.car.plays(0x315U));
+    }
+    // The music is not asked for again: the car goes back to it by itself.
+    CHECK_EQ(std::string("+315 +317 -317 +317 -317"), rig.car.askedText());
+    rig.finish();
+    plat::LockGuard lock(rig.car.mu);
+    CHECK(!rig.car.registered_calls);
 }
 
 TEST_CASE(helperGivesTheSoundBackWhenCarplaydDies) {

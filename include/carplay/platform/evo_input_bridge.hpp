@@ -79,7 +79,8 @@ public:
     void setCallAnswered(bool answered) { call_answered_ = answered; }
     void onSessionEnded();
     /// Log every key press and what became of it (off by default; the daemon turns it on while the
-    /// log is kept). Edges only; turns are added up over kTurnLogMs.
+    /// log is kept). Edges only; turns are added up over kTurnLogMs. The knob is told too:
+    /// EvoKnob::setLogKept().
     void setKeyLog(bool on);
 
     // Thread-safe submission (worker threads -> Reactor::post()).

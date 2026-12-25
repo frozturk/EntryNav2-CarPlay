@@ -21,6 +21,11 @@ const uint8_t kCcsInstances[] = {0x01U, 0x03U, 0x05U};
 const uint16_t kCcs35upFunctions[] = {0xC46U, 0xC47U, 0xC4FU};
 const uint16_t kOlderCcsFunctions[] = {0xC10U, 0xC20U};
 
+/// A probe for #54, asked for only while the log is kept and only logged. Seen on E5.01 of a 2019
+/// F20 while iDrive's own map was on the screen, never while CarPlay was: 0xC43 (11 bytes, looks like
+/// finger X/Y) and 0xC30 (4 bytes). The others are the neighbours of 0xC43, not seen in a car yet.
+const uint16_t kTouchProbeFunctions[] = {0xC30U, 0xC41U, 0xC42U, 0xC43U, 0xC44U, 0xC45U};
+
 const uint32_t kLogBurstMs = 1000U;
 const unsigned kControllerLogBurst = 10U;  // enough to see a swipe
 const unsigned kKeyLogBurst = 5U;
@@ -252,11 +257,13 @@ EvoKnob::EvoKnob()
       running_(false),
       owned_(false),
       phone_to_idrive_(false),
+      log_kept_(false),
       started_(false),
       connected_(false),
       n_registered_(0),
       n_vol_registered_(0),
       level_registered_(false),
+      touch_asked_(false),
       other_protocol_logged_(false),
       tel_down_(false),
       tel_forwarded_(false),
@@ -378,6 +385,11 @@ void EvoKnob::setOwned(bool owned) {
 bool EvoKnob::owned() const {
     detail::EvoStateLock lock(state_sync_);
     return owned_;
+}
+
+void EvoKnob::setLogKept(bool kept) {
+    detail::EvoStateLock lock(state_sync_);
+    log_kept_ = kept;
 }
 
 void EvoKnob::setPhoneToIdrive(bool phone_to_idrive) {
@@ -1262,12 +1274,47 @@ void EvoKnob::readOlderProtocol() {
     }
 }
 
+/// Opens vmostd's filter for the touch functions (#54), once per connection and only while the log is
+/// kept. The answers are not decoded: logUnhandledController() shows them.
+void EvoKnob::askTouchFunctions() {
+    if (touch_asked_) {
+        return;
+    }
+    {
+        detail::EvoStateLock lock(state_sync_);
+        if (!log_kept_) {
+            return;
+        }
+    }
+    touch_asked_ = true;
+    static const uint8_t dummy[4] = {0U, 0U, 0U, 0U};
+    bool sent = false;
+    for (int r = 0; r < n_registered_; ++r) {
+        if (registered_[r] != CcsDecoder::kCcsInstance && registered_[r] != CcsDecoder::kInstance) {
+            continue;  // no controller protocol is known on E5.05
+        }
+        for (size_t i = 0; i < sizeof(kTouchProbeFunctions) / sizeof(kTouchProbeFunctions[0]); ++i) {
+            VmostMsgOut m;
+            buildVmostGet(m, kControllerFblock, registered_[r], kTouchProbeFunctions[i], dummy);
+            if (vmost_.send(&m) == 0) {
+                ++gets_;
+                sent = true;
+            }
+        }
+    }
+    if (sent) {
+        CARPLAY_LOG_INFO("knob",
+                         "asked the controller for its touch functions (Keep logs is on, #54)");
+    }
+}
+
 void EvoKnob::run() {
     if (vmost_.connect(&EvoKnob::vmostCallback, this, 0) != 0) {
         CARPLAY_LOG_WARN("knob", "vmostd refused connection");
         return;
     }
     connected_ = true;
+    touch_asked_ = false;
 
     n_registered_ = 0;
     for (size_t i = 0; i < sizeof(kCcsInstances); ++i) {
@@ -1462,6 +1509,7 @@ void EvoKnob::run() {
             if (protocol_.olderDue(now_ms)) {
                 readOlderProtocol();
             }
+            askTouchFunctions();
             if (peer_ != NULL) {
                 peer_->tick(now_ms, peer_port);
             }

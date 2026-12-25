@@ -33,10 +33,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
 #ifndef _WIN32
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -3947,6 +3949,180 @@ TEST_CASE(knobLogsUnhandledControllerMessages) {
     CHECK(knob.protocol() == plat::CcsProtocol::kCcs35up);
     plat::setLogSink(NULL, NULL);
 }
+
+#ifndef _WIN32
+namespace {
+
+/// What went to vmostd, as "e5.01.c43 " per read-only Get and "?" for anything else.
+std::string sentGets(FakeVmostServer& fake) {
+    plat::LockGuard lock(fake.mutex);
+    std::string out;
+    for (size_t i = 0; i < fake.sent_gets.size(); ++i) {
+        const FakeVmostServer::SentMsg& s = fake.sent_gets[i];
+        char one[32];
+        snprintf(one, sizeof(one), "%02x.%02x.%03x ", s.fblock, s.inst, s.fkt);
+        const bool volume_level = s.fblock == 0x20U;
+        out += (s.op == plat::kMostOpGet && s.addr == 0xFFFFU &&
+                s.data.size() == (volume_level ? 2U : 0U)) ? one : "?";
+    }
+    return out;
+}
+
+const char kUsualGets[] =
+    "e5.03.c46 e5.03.c47 e5.03.c4f e5.01.c10 e5.01.c20 "
+    "15.0c.c01 15.0c.c04 15.0c.c07 "
+    "15.02.401 15.02.400 15.02.512 15.02.511 15.02.c30 15.02.c31 20.00.c08 ";
+const char kTouchGets[] =
+    "e5.01.c30 e5.01.c41 e5.01.c42 e5.01.c43 e5.01.c44 e5.01.c45 "
+    "e5.03.c30 e5.03.c41 e5.03.c42 e5.03.c43 e5.03.c44 e5.03.c45 ";
+const char kTouchAsked[] = "asked the controller for its touch functions (Keep logs is on, #54)";
+
+/// A bridge with no phone behind it.
+struct BridgeForKnob {
+    plat::Reactor reactor;
+    DetRng rng;
+    pairing::Identity identity;
+    pairing::InMemoryPairingStore store;
+    session::SessionListener sess_listener;
+    session::MediaHandler media_handler;
+    plat::SessionServer server;
+    plat::EvoInputBridge bridge;
+
+    BridgeForKnob()
+        : rng("evo-knob-touch"),
+          server(reactor, info::bmwEntryNav2_800x480(true), identity, store, rng, sess_listener,
+                 media_handler, NULL, plat::SessionServerConfig()),
+          bridge(reactor, server) {}
+};
+
+plat::EvoKnobConfig fakeKnobConfig() {
+    plat::EvoKnobConfig cfg;
+    cfg.mode = plat::kInputForward;
+    cfg.query_older_immediately = true;
+    cfg.use_api_override = true;
+    cfg.api_override = makeFakeVmostApi();
+    return cfg;
+}
+
+}  // namespace
+
+// Issue #54: without "Keep logs" exactly the usual Gets are sent. Turned on later, the touch
+// functions are asked for once, and once more on a new connection.
+TEST_CASE(knobAsksTouchFunctionsOnlyWhileLogIsKept) {
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+    KnobLog log;  // read only while the vMOST thread is stopped
+    plat::setLogSink(&KnobLog::sink, &log);
+    BridgeForKnob b;
+    REQUIRE(b.reactor.init());
+    plat::EvoInputBridge& bridge = b.bridge;
+    plat::EvoKnob knob;
+    bridge.attach(&knob, NULL);
+
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, 15U);
+    sleepMs(350);  // more than three turns of the reader
+    CHECK_EQ(std::string(kUsualGets), sentGets(fake));
+
+    // The way the daemon turns it on.
+    bridge.setKeyLog(true);
+    waitFakeGets(fake, 27U);
+    sleepMs(350);
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    bridge.setKeyLog(false);
+    sleepMs(150);
+    bridge.setKeyLog(true);
+    sleepMs(350);
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    knob.stop();
+    CHECK_EQ(1, static_cast<int>(std::count(log.lines.begin(), log.lines.end(),
+                                            std::string(kTouchAsked))));
+
+    {
+        plat::LockGuard lock(fake.mutex);
+        fake.sent_gets.clear();
+    }
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, 27U);
+    knob.stop();
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    bridge.detach();
+    plat::setLogSink(NULL, NULL);
+    g_fake_vmost = NULL;
+}
+
+// Kept from the start, also when the bridge knew it before it got the knob: asked once.
+TEST_CASE(knobAsksTouchFunctionsOnceWhenLogIsKeptFromTheStart) {
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+    BridgeForKnob b;
+    REQUIRE(b.reactor.init());
+    plat::EvoInputBridge& bridge = b.bridge;
+    plat::EvoKnob knob;
+    bridge.setKeyLog(true);
+    bridge.attach(&knob, NULL);
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, 27U);
+    sleepMs(350);
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    CHECK_EQ(27U, knob.filterGetsSent());
+    knob.stop();
+    bridge.detach();
+    g_fake_vmost = NULL;
+}
+
+// The car does not know a touch function: the Error is logged and changes nothing.
+TEST_CASE(knobTouchFunctionErrorChangesNoInput) {
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+    KnobLog log;
+    plat::setLogSink(&KnobLog::sink, &log);
+    KnobRecord rec;
+    plat::EvoKnob knob;
+    knob.setOwned(true);
+    knob.setLogKept(true);
+    knob.setZbe3Callback(&KnobRecord::onZbe3, &rec);
+    knob.setHardKeyCallback(&KnobRecord::onHardKey, &rec);
+    REQUIRE(knob.start(fakeKnobConfig(), &KnobRecord::onCcs, &rec));
+    waitFakeGets(fake, 27U);
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+
+    // The payloads would be a pressed key and a turn if they were read as such.
+    const uint8_t error[7] = {0x03U, 0U, 1U, 1U, 0U, 0U, 1U};
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC43U, plat::kMostOpError, error, 1U));
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC30U, plat::kMostOpError, error, 7U));
+    REQUIRE(fake.inject(0xE5U, 0x03U, 0xC43U, plat::kMostOpError, error, 7U));
+    // Wait until the reader has taken all three; stop() then lets it finish the last one.
+    const int64_t deadline = plat::monotonicMillis() + 3000;
+    pollfd left;
+    left.fd = fake.fds[0];
+    left.events = POLLIN;
+    do {
+        sleepMs(5);
+        left.revents = 0;
+    } while (poll(&left, 1, 0) > 0 && plat::monotonicMillis() < deadline);
+    knob.stop();
+
+    CHECK_EQ(3U, knob.e5MessagesReceived());
+    CHECK(knob.protocol() == plat::CcsProtocol::kUnknown);
+    CHECK(rec.ccs.empty());
+    CHECK(rec.zbe3.empty());
+    CHECK(rec.hard_keys.empty());
+    const std::string line = "controller message not handled: E5.01 fkt 0xc43 op 0xf, 1 bytes: 03";
+    CHECK_EQ(1, static_cast<int>(std::count(log.lines.begin(), log.lines.end(), line)));
+
+    // The controller itself is still read.
+    const uint8_t menu_dn[7] = {0U, 0U, 1U, 1U, 0U, 0x00U, 0x01U};
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC20U, plat::kMostOpStatus, menu_dn, 7U));
+    CHECK(knob.protocol() == plat::CcsProtocol::kOlder);
+    CHECK_EQ(1U, rec.hard_keys.size());
+    plat::setLogSink(NULL, NULL);
+    g_fake_vmost = NULL;
+}
+#endif  // !_WIN32
 
 // A finger moving on the touch surface: ten lines a second, then the number left out.
 TEST_CASE(knobUnhandledControllerLogIsLimited) {

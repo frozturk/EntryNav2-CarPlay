@@ -48,7 +48,7 @@ static bool test_factory_begins = true;
 bool factoryVoiceEnabled() { return test_factory_enabled; }
 void factoryVoicePause() {}
 bool FactoryVoice::begin() { return test_factory_enabled && test_factory_begins; }
-void FactoryVoice::end() {}
+void FactoryVoice::end() { control_ = child_ = -1; }
 } }
 
 namespace {

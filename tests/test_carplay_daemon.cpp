@@ -20,6 +20,7 @@
 #include "carplay/platform/evo_splash.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
+#include "carplay/platform/now_playing_log.hpp"
 #include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/sched_policy.hpp"
@@ -1219,6 +1220,69 @@ TEST_CASE(longCallTakesEachLaterCallScreenBack) {
 }
 
 // The limit still holds when iDrive takes the focus right back each time.
+// Issue #49: "next" sometimes starts the same song again. The log has to show whether the iPhone
+// reported another track or the same one from the start, without flooding at one update a second.
+static carplay::iap2::Frame nowPlayingFrame(const char* title, int status, long elapsed_ms) {
+    carplay::iap2::ParameterList root;
+    if (title != NULL) {
+        carplay::iap2::ParameterList item;
+        item.addString(1, title);
+        item.addU32(4, 200000U);
+        root.addGroup(0, item);
+    }
+    carplay::iap2::ParameterList playback;
+    if (status >= 0) {
+        playback.addU8(0, static_cast<uint8_t>(status));
+    }
+    if (elapsed_ms >= 0) {
+        playback.addU32(1, static_cast<uint32_t>(elapsed_ms));
+    }
+    root.addGroup(1, playback);
+    carplay::iap2::Frame frame;
+    CHECK(carplay::iap2::Frame::build(carplay::iap2::msg::kNowPlayingUpdate, root, frame));
+    return frame;
+}
+
+TEST_CASE(nowPlayingLogShowsTrackChangesAndRestarts) {
+    carplay::platform::NowPlayingLog log;
+    std::string line;
+    CHECK(log.feed(nowPlayingFrame("First song", 1, 0), line));
+    CHECK(line.find("track ") != std::string::npos);
+    CHECK(line.find("First song") == std::string::npos);  // titles stay out of a log people post
+    const std::string first = line;
+
+    // The clock running on is not news.
+    for (long ms = 1000; ms <= 60000; ms += 1000) {
+        CHECK(!log.feed(nowPlayingFrame(NULL, -1, ms), line));
+    }
+    // Pause and play are.
+    CHECK(log.feed(nowPlayingFrame(NULL, 2, 61000), line));
+    CHECK(line.find("status 2") != std::string::npos);
+    CHECK(log.feed(nowPlayingFrame(NULL, 1, 61000), line));
+
+    // "Next" that starts the same song again: same track, clock back at the start.
+    CHECK(log.feed(nowPlayingFrame(NULL, -1, 0), line));
+    CHECK(line.find("same track from the start") != std::string::npos);
+    CHECK(line.find("was at 61 s") != std::string::npos);
+
+    // A real skip: another track.
+    CHECK(log.feed(nowPlayingFrame("Second song", -1, 0), line));
+    CHECK(line.find("another track") != std::string::npos);
+    CHECK(line != first);
+
+    // The same title sent again is not another track; seeking forward is not a restart.
+    CHECK(!log.feed(nowPlayingFrame("Second song", -1, 1000), line));
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 90000), line));
+
+    // Something that is not a parameter list is said once, then left alone.
+    carplay::iap2::Frame junk(carplay::iap2::msg::kNowPlayingUpdate, std::vector<uint8_t>(3U, 0xffU));
+    CHECK(log.feed(junk, line));
+    CHECK(!log.feed(junk, line));
+
+    log.reset();
+    CHECK(log.feed(nowPlayingFrame("Second song", 1, 0), line));
+}
+
 TEST_CASE(quickFightOverTheCallScreenStaysBounded) {
     CallRig r;
     r.hold.callChanged(true, 1000L);

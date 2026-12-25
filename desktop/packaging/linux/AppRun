@@ -1,0 +1,40 @@
+#!/bin/sh
+# Starts the app. If a system library is missing, tells the user what to install.
+here=$(dirname "$(readlink -f "$0")")
+app=$here/usr/bin/entrynav2-carplay-installer
+
+# WebKitGTK's fast drawing path gives an empty window with some NVIDIA drivers and virtual
+# machines. This app does not need it. Set the variable to 0 to turn it on again.
+export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+
+missing=$(LC_ALL=C ldd "$app" 2>&1 | grep 'not found')
+[ -z "$missing" ] && exec "$app" "$@"
+
+ids=$(. /etc/os-release 2>/dev/null; echo " $ID $ID_LIKE ")
+case "$missing" in
+*GLIBC_*) help="This Linux version is too old for the app." ;;
+*)
+    case "$ids" in
+    *" debian "*|*" ubuntu "*) cmd="sudo apt install libwebkit2gtk-4.1-0" ;;
+    *" fedora "*|*" rhel "*)   cmd="sudo dnf install webkit2gtk4.1" ;;
+    *" arch "*)                cmd="sudo pacman -S webkit2gtk-4.1" ;;
+    *suse*)                    cmd="sudo zypper install libwebkit2gtk-4_1-0" ;;
+    *)                         cmd="" ;;
+    esac
+    if [ -n "$cmd" ]; then
+        help="The app needs WebKitGTK 4.1. Install it in a terminal, then start the app again:
+
+$cmd"
+    else
+        help="The app needs WebKitGTK 4.1 (libwebkit2gtk-4.1.so.0). Install it with your package manager, then start the app again."
+    fi ;;
+esac
+
+title="EntryNav2 CarPlay Installer"
+printf '%s\n\n%s\n\n%s\n' "$title" "$help" "$missing" >&2
+if command -v zenity >/dev/null; then zenity --error --no-markup --title "$title" --text "$help"
+elif command -v kdialog >/dev/null; then kdialog --title "$title" --error "$help"
+elif command -v xmessage >/dev/null; then xmessage -center "$title: $help"
+elif command -v notify-send >/dev/null; then notify-send "$title" "$help"
+fi 2>/dev/null
+exit 1

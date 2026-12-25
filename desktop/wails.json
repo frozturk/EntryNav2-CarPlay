@@ -1,0 +1,14 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "EntryNav2 CarPlay Installer",
+  "outputfilename": "EntryNav2-CarPlay-Installer",
+  "assetdir": "frontend/dist",
+  "build:dir": "packaging",
+  "info": {
+    "companyName": "EntryNav2-CarPlay",
+    "productName": "EntryNav2 CarPlay Installer",
+    "productVersion": "0.0.0",
+    "copyright": "GPL-3.0-or-later",
+    "comments": "Installs EntryNav2-CarPlay on the head unit"
+  }
+}

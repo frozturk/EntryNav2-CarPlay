@@ -1861,6 +1861,27 @@ TEST_CASE(evoMicOtherOpenErrorIsNotTriedAgain) {
     mic.stop();
 }
 
+// Without the semaphore guard carplayd sets one attempt: a busy microphone is left alone (#51).
+TEST_CASE(evoMicBusyIsNotTriedAgainWithOneAttempt) {
+    mockState().reset();
+    failOpens("mic1", -EBUSY, -1);
+    MicLog log;
+    plat::EvoMicConfig cfg = busyConfig(1U);
+    CHECK_EQ(5U, cfg.open_attempts);
+    cfg.open_attempts = 1U;
+    plat::EvoMic mic(makeMockApi(), cfg);
+    MicCaptureRecorder rec;
+    REQUIRE(mic.start(&MicCaptureRecorder::onSamples, &rec));
+    REQUIRE(mic.startCapture(micParams(16000U)));
+    REQUIRE(waitForCondition(&micHasOpenFailure, &mic));
+    sleepMillis(30);
+    CHECK_EQ(1U, static_cast<unsigned>(mockState().openCalls("mic1")));
+    CHECK_EQ(1U, static_cast<unsigned>(mic.stats().open_failures));
+    CHECK_EQ(0U, static_cast<unsigned>(mic.stats().busy_retries));
+    CHECK_EQ(0U, static_cast<unsigned>(log.count("I microphone busy, trying again")));
+    mic.stop();
+}
+
 TEST_CASE(evoMicBusyWaitEndsWhenCancelled) {
     // The delay is far longer than the test may take: only an interrupted wait passes.
     MicCaptureRecorder rec;

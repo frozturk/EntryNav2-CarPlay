@@ -29,8 +29,6 @@ namespace {
 
 static const char* const kTag = "evo_mic";
 
-/// How often one capture request tries to open a device that is busy (-EBUSY).
-static const unsigned int kOpenAttempts = 5U;
 
 struct MicSyncLockCond {
 #ifdef _WIN32
@@ -108,7 +106,7 @@ private:
 // =================================================================================================
 
 EvoMicConfig::EvoMicConfig()
-    : mic_device("mic1"), latency_us(100000U), soft_resample(1), busy_retry_ms(500U),
+    : mic_device("mic1"), latency_us(100000U), soft_resample(1), busy_retry_ms(500U), open_attempts(5U),
       echo_device(), speex() {}
 
 struct EvoMic::Impl {
@@ -317,7 +315,7 @@ struct EvoMic::Impl {
                     break;
                 }
                 err = openCapture(config.mic_device, ch, rate, pcm);
-                if (err != -EBUSY || attempt >= kOpenAttempts) {
+                if (err != -EBUSY || attempt >= config.open_attempts) {
                     break;
                 }
                 if (!waitBusy(my_gen)) {
@@ -326,7 +324,7 @@ struct EvoMic::Impl {
                 }
                 attempt += 1U;
                 CARPLAY_LOG_INFO(kTag, "microphone busy, trying again (%u of %u)", attempt,
-                                 kOpenAttempts);
+                                 config.open_attempts);
             }
             if (cancelled) {
                 continue;

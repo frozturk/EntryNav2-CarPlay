@@ -909,6 +909,7 @@ int main(int argc, char** argv) {
     } else {
         CARPLAY_LOG_WARN("sem_guard", "NOT active: the car's library does not see carplayd's "
                          "semctl(); a failed open of a sound device can restart the head unit");
+        cfg.mic_config.open_attempts = 1U;  // a busy microphone is not opened a second time
     }
 #endif
     carplay::platform::CarPlayDaemon daemon(cfg);

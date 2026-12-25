@@ -26,6 +26,10 @@ struct EvoMicConfig {
     int soft_resample;        // default 1
     /// Wait between two tries to open a busy device (-EBUSY, #32). Default 500; tests shorten it.
     unsigned int busy_retry_ms;
+    /// How often one capture request tries to open a device that is busy (-EBUSY); default 5.
+    /// 1 = never again: every failed open is one more chance of issue #51, so carplayd tries
+    /// again only while its semaphore guard is active.
+    unsigned int open_attempts;
     /// Microphone + loudspeaker reference (2 channels) for the echo canceller of a call.
     /// Default "" = calls use mic_device as it is.
     std::string echo_device;

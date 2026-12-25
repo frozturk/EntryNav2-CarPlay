@@ -26,6 +26,7 @@ const unsigned kControllerLogBurst = 10U;  // enough to see a swipe
 const unsigned kKeyLogBurst = 5U;
 const unsigned kRollerLogBurst = 5U;
 const size_t kLogPayloadMax = 16U;
+const unsigned kKeyNotAvailable = 3U;  // what a key reports at start-up, before it was pressed
 
 /// The functions of the radio panel and the steering wheel that are read, and the highest first
 /// byte that means something here (0xFF: any, the byte is part of a count).
@@ -575,7 +576,8 @@ void EvoKnob::logUnhandledController(const VmostMsgView& m) {
 }
 
 /// For the log only: a key of the radio panel or the steering wheel with a function that is not read,
-/// or with a value that is not decoded (#47). 0xFF is "no information", not a key.
+/// or with a value that is not decoded (#47). 0xFF is "no information", not a key; so is
+/// kKeyNotAvailable for the functions that are read.
 void EvoKnob::logUnknownKey(const VmostMsgView& m) {
     if (m.op != kMostOpStatus || m.data == NULL || m.len < 1U) {
         return;
@@ -584,7 +586,8 @@ void EvoKnob::logUnknownKey(const VmostMsgView& m) {
     const char* state = (value == 0U) ? "up" : (value == 0xFFU) ? "no information" : "down";
     for (size_t i = 0; i < sizeof(kKeyFunctions) / sizeof(kKeyFunctions[0]); ++i) {
         if (kKeyFunctions[i].inst == m.inst && kKeyFunctions[i].fkt == m.fkt) {
-            if (value <= kKeyFunctions[i].max_value || value == 0xFFU) {
+            if (value <= kKeyFunctions[i].max_value || value == kKeyNotAvailable ||
+                value == 0xFFU) {
                 return;
             }
             state = "value not known";

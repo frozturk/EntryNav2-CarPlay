@@ -4050,7 +4050,8 @@ TEST_CASE(knobLogsUnknownPanelAndWheelKeys) {
     knob.onMessage(msgView(0x15U, 0x0CU, 0xC09U, plat::kMostOpStatus, v1, 1U));
     knob.onMessage(msgView(0x15U, 0x0CU, 0xC09U, plat::kMostOpStatus, v0, 1U));
     knob.onMessage(msgView(0x15U, 0x02U, 0x513U, plat::kMostOpStatus, v2, 1U));
-    knob.onMessage(msgView(0x15U, 0x0CU, 0xC07U, plat::kMostOpStatus, v3, 1U));
+    const uint8_t v4[1] = {4U};
+    knob.onMessage(msgView(0x15U, 0x0CU, 0xC07U, plat::kMostOpStatus, v4, 1U));
     CHECK_EQ(4U, log.lines.size());
     if (log.lines.size() == 4U) {
         CHECK_EQ(std::string("panel key not known: 15.0c fkt 0xc09 down, 1 bytes: 01"),
@@ -4059,7 +4060,7 @@ TEST_CASE(knobLogsUnknownPanelAndWheelKeys) {
                  log.lines[1]);
         CHECK_EQ(std::string("wheel key not known: 15.02 fkt 0x513 down, 1 bytes: 02"),
                  log.lines[2]);
-        CHECK_EQ(std::string("panel key not known: 15.0c fkt 0xc07 value not known, 1 bytes: 03"),
+        CHECK_EQ(std::string("panel key not known: 15.0c fkt 0xc07 value not known, 1 bytes: 04"),
                  log.lines[3]);
     }
     CHECK(rec.tel.empty());
@@ -4072,6 +4073,12 @@ TEST_CASE(knobLogsUnknownPanelAndWheelKeys) {
     knob.onMessage(msgView(0x15U, 0x0CU, 0xC07U, plat::kMostOpStatus, v2, 1U));
     knob.onMessage(msgView(0x15U, 0x0CU, 0xC07U, plat::kMostOpStatus, v0, 1U));
     knob.onMessage(msgView(0x15U, 0x0CU, 0xC07U, plat::kMostOpStatus, none, 1U));
+    // 3 is what the keys report at every start before anything was pressed (seen on a 2019 F20 for
+    // the panel's 0xc04 / 0xc07 and the wheel's 0x511 / 0xc31): "not available", not a key.
+    knob.onMessage(msgView(0x15U, 0x0CU, 0xC04U, plat::kMostOpStatus, v3, 1U));
+    knob.onMessage(msgView(0x15U, 0x0CU, 0xC07U, plat::kMostOpStatus, v3, 1U));
+    knob.onMessage(msgView(0x15U, 0x02U, 0x511U, plat::kMostOpStatus, v3, 1U));
+    knob.onMessage(msgView(0x15U, 0x02U, 0xC31U, plat::kMostOpStatus, v3, 1U));
     knob.onMessage(msgView(0x15U, 0x0CU, 0xC09U, plat::kMostOpError, v1, 1U));
     knob.onMessage(msgView(0x15U, 0x0CU, 0xC09U, plat::kMostOpStatus, NULL, 1U));
     static const uint16_t kWheel[] = {0x400U, 0x401U, 0x511U, 0x512U, 0xC30U, 0xC31U};

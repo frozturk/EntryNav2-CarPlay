@@ -252,6 +252,7 @@ private:
     void closeLogBurst(LogBurst& burst, bool now);
     void closeLogBursts(bool now);
     void logUnhandledController(const VmostMsgView& m);
+    void logUnknownKey(const VmostMsgView& m);
 
     InputMode mode_;
     bool query_older_immediately_;
@@ -310,6 +311,7 @@ private:
 
     uint32_t (*log_clock_)();
     LogBurst controller_log_;
+    LogBurst key_log_;
 };
 
 }  // namespace platform

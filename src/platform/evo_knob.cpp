@@ -23,7 +23,27 @@ const uint16_t kOlderCcsFunctions[] = {0xC10U, 0xC20U};
 
 const uint32_t kLogBurstMs = 1000U;
 const unsigned kControllerLogBurst = 10U;  // enough to see a swipe
+const unsigned kKeyLogBurst = 5U;
 const size_t kLogPayloadMax = 16U;
+
+/// The functions of the radio panel and the steering wheel that are read, and the highest first
+/// byte that means something here (0xFF: any, the byte is part of a count).
+struct KeyFunction {
+    uint8_t inst;
+    uint16_t fkt;
+    uint8_t max_value;
+};
+const KeyFunction kKeyFunctions[] = {
+    {kVolumeCsInstance, kVolumeCsFkt, 0xFFU},
+    {kVolumeCsInstance, kAudioButtonFkt, 1U},
+    {kVolumeCsInstance, kPanelSearchFkt, 2U},
+    {kVolumeMflInstance, kVolumeMflFkt, 0xFFU},
+    {kVolumeMflInstance, kMflTelephoneFkt, 1U},
+    {kVolumeMflInstance, kMflSearchFkt, 2U},
+    {kVolumeMflInstance, kMflPttFkt, 1U},
+    {kVolumeMflInstance, kMflRotaryStepsFkt, 0xFFU},
+    {kVolumeMflInstance, kMflRotaryPressFkt, 1U}
+};
 
 uint32_t monoMs32() {
     return static_cast<uint32_t>(monotonicMillis());
@@ -251,7 +271,8 @@ EvoKnob::EvoKnob()
       e5_messages_(0U),
       peer_(NULL),
       log_clock_(&monoMs32),
-      controller_log_("controller messages not handled", kControllerLogBurst) {
+      controller_log_("controller messages not handled", kControllerLogBurst),
+      key_log_("keys not known", kKeyLogBurst) {
     memset(registered_, 0, sizeof(registered_));
     memset(vol_registered_, 0, sizeof(vol_registered_));
     memset(push_prev_, 0, sizeof(push_prev_));
@@ -523,6 +544,7 @@ void EvoKnob::closeLogBurst(LogBurst& burst, bool now) {
 
 void EvoKnob::closeLogBursts(bool now) {
     closeLogBurst(controller_log_, now);
+    closeLogBurst(key_log_, now);
 }
 
 bool EvoKnob::mayLog(LogBurst& burst) {
@@ -547,6 +569,32 @@ void EvoKnob::logUnhandledController(const VmostMsgView& m) {
     const PayloadText payload(m);
     CARPLAY_LOG_INFO("knob", "controller message not handled: E5.%02x fkt 0x%03x op 0x%x, %s",
                      m.inst, m.fkt, static_cast<unsigned>(m.op), payload.text);
+}
+
+/// For the log only: a key of the radio panel or the steering wheel with a function that is not read,
+/// or with a value that is not decoded (#47). 0xFF is "no information", not a key.
+void EvoKnob::logUnknownKey(const VmostMsgView& m) {
+    if (m.op != kMostOpStatus || m.data == NULL || m.len < 1U) {
+        return;
+    }
+    const unsigned value = m.data[0];
+    const char* state = (value == 0U) ? "up" : (value == 0xFFU) ? "no information" : "down";
+    for (size_t i = 0; i < sizeof(kKeyFunctions) / sizeof(kKeyFunctions[0]); ++i) {
+        if (kKeyFunctions[i].inst == m.inst && kKeyFunctions[i].fkt == m.fkt) {
+            if (value <= kKeyFunctions[i].max_value || value == 0xFFU) {
+                return;
+            }
+            state = "value not known";
+            break;
+        }
+    }
+    if (!mayLog(key_log_)) {
+        return;
+    }
+    const PayloadText payload(m);
+    CARPLAY_LOG_INFO("knob", "%s key not known: 15.%02x fkt 0x%03x %s, %s",
+                     m.inst == kVolumeCsInstance ? "panel" : "wheel", m.inst, m.fkt, state,
+                     payload.text);
 }
 
 void EvoKnob::releaseHeldKeys(const char* why) {
@@ -656,6 +704,7 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
     }
 
     if (m.fblock == kVolumeFblock) {
+        logUnknownKey(m);
         unsigned steps = 0U;
         uint8_t dir = 0U;
         if (decodeVolumeButton(m, &steps, &dir)) {

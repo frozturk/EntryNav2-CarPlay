@@ -781,6 +781,9 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 #     uninstall.sh removes only ENTRYCARPLAY_IN/OUT (+ their INPUT/OUTPUT jumps) via a fake
 #     ip6tables that models the filter table in a state file. BMW rules/policies stay identical.
 grep -q '^ExecStopPost=-/opt/carplay/carplayd --firewall-cleanup' scripts/deploy/entry-carplay.service
+# Issue #58: carplayd starts after iDrive at a cold start (one After= line, dbus and network kept).
+[ "$(grep -c '^After=' scripts/deploy/entry-carplay.service)" -eq 1 ]
+grep -q '^After=dbus.service network.target HmiMain3D.service$' scripts/deploy/entry-carplay.service
 FW_DIR="$FAKE_ROOT/fw"
 mkdir -p "$FW_DIR"
 FW_STATE="$FW_DIR/state"

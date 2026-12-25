@@ -1,5 +1,6 @@
 #include "carplay/platform/evo_knob.hpp"
 
+#include <stdio.h>
 #include <string.h>
 
 #ifndef _WIN32
@@ -20,9 +21,34 @@ const uint8_t kCcsInstances[] = {0x01U, 0x03U, 0x05U};
 const uint16_t kCcs35upFunctions[] = {0xC46U, 0xC47U, 0xC4FU};
 const uint16_t kOlderCcsFunctions[] = {0xC10U, 0xC20U};
 
+const uint32_t kLogBurstMs = 1000U;
+const unsigned kControllerLogBurst = 10U;  // enough to see a swipe
+const size_t kLogPayloadMax = 16U;
+
 uint32_t monoMs32() {
     return static_cast<uint32_t>(monotonicMillis());
 }
+
+/// Payload for the log: "3 bytes: 01 02 ff", with " ..." after the first kLogPayloadMax bytes.
+struct PayloadText {
+    char text[32U + 3U * kLogPayloadMax];
+
+    explicit PayloadText(const VmostMsgView& m) {
+        size_t at = static_cast<size_t>(snprintf(text, sizeof(text), "%u bytes%s",
+                                                 static_cast<unsigned>(m.len),
+                                                 (m.data != NULL && m.len > 0U) ? ":" : ""));
+        if (m.data == NULL) {
+            return;
+        }
+        for (size_t i = 0; i < m.len && i < kLogPayloadMax; ++i) {
+            at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, " %02x",
+                                               static_cast<unsigned>(m.data[i])));
+        }
+        if (m.len > kLogPayloadMax) {
+            snprintf(text + at, sizeof(text) - at, " ...");
+        }
+    }
+};
 
 bool isCarPlayKnobBit(uint8_t bit) {
     return bit == kCcsBtnMenu || bit == kCcsBtnBack || bit == kCcsBtnMedia || bit == kCcsBtnCom;
@@ -223,7 +249,9 @@ EvoKnob::EvoKnob()
       gets_(0U),
       messages_(0U),
       e5_messages_(0U),
-      peer_(NULL) {
+      peer_(NULL),
+      log_clock_(&monoMs32),
+      controller_log_("controller messages not handled", kControllerLogBurst) {
     memset(registered_, 0, sizeof(registered_));
     memset(vol_registered_, 0, sizeof(vol_registered_));
     memset(push_prev_, 0, sizeof(push_prev_));
@@ -352,6 +380,7 @@ void EvoKnob::pollTurnForTest() {
     if (!owned()) {
         releaseHeldKeys("picture gone");
     }
+    closeLogBursts(false);
 }
 
 bool EvoKnob::load() {
@@ -476,6 +505,48 @@ void EvoKnob::noteDropped(const char* name, int delta, bool phone_key) {
         detail::EvoStateLock lock(state_sync_);
         dropped_slot_.exitLocked(tid, gen, state_sync_);
     }
+}
+
+/// Says how many lines were left out once the burst is a second old, or right `now`.
+void EvoKnob::closeLogBurst(LogBurst& burst, bool now) {
+    if (!burst.open ||
+        (!now && static_cast<uint32_t>(log_clock_() - burst.since_ms) < kLogBurstMs)) {
+        return;
+    }
+    if (burst.skipped > 0U) {
+        CARPLAY_LOG_INFO("knob", "%s: %u more not shown", burst.what, burst.skipped);
+    }
+    burst.open = false;
+    burst.lines = 0U;
+    burst.skipped = 0U;
+}
+
+void EvoKnob::closeLogBursts(bool now) {
+    closeLogBurst(controller_log_, now);
+}
+
+bool EvoKnob::mayLog(LogBurst& burst) {
+    closeLogBurst(burst, false);
+    if (!burst.open) {
+        burst.open = true;
+        burst.since_ms = log_clock_();
+    }
+    if (burst.lines >= burst.max_lines) {
+        ++burst.skipped;
+        return false;
+    }
+    ++burst.lines;
+    return true;
+}
+
+/// For the log only: a function of the controller that is not decoded, such as a touch surface (#54).
+void EvoKnob::logUnhandledController(const VmostMsgView& m) {
+    if (CcsProtocol::of(m.inst, m.fkt) != CcsProtocol::kUnknown || !mayLog(controller_log_)) {
+        return;
+    }
+    const PayloadText payload(m);
+    CARPLAY_LOG_INFO("knob", "controller message not handled: E5.%02x fkt 0x%03x op 0x%x, %s",
+                     m.inst, m.fkt, static_cast<unsigned>(m.op), payload.text);
 }
 
 void EvoKnob::releaseHeldKeys(const char* why) {
@@ -804,6 +875,7 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
         return;
     }
     ++e5_messages_;
+    logUnhandledController(m);
 
     if (m.op == kMostOpStatus) {
         const bool chosen = (protocol_.kind() != CcsProtocol::kUnknown);
@@ -1312,6 +1384,7 @@ void EvoKnob::run() {
             if (!owned()) {
                 releaseHeldKeys("picture gone");
             }
+            closeLogBursts(false);
             const uint32_t now_ms = monoMs32();
             if (protocol_.olderDue(now_ms)) {
                 readOlderProtocol();
@@ -1327,6 +1400,7 @@ void EvoKnob::run() {
     }
 
     releaseHeldKeys("controller stopped");
+    closeLogBursts(true);
     if (connected_) {
         if (level_registered_) {
             vmost_.shadowDeregister(kAudioMasterFblock, kAudioMasterInstance);

@@ -3889,6 +3889,106 @@ TEST_CASE(hidMediaKeyLogging) {
     plat::setLogSink(NULL, NULL);
 }
 
+namespace {
+
+struct KnobLog {
+    std::vector<std::string> lines;
+    static void sink(void* ctx, plat::LogLevel, const char* tag, const char* message) {
+        if (strcmp(tag, "knob") == 0) {
+            static_cast<KnobLog*>(ctx)->lines.push_back(message);
+        }
+    }
+};
+
+uint32_t g_knob_log_ms = 0U;
+uint32_t knobLogClock() { return g_knob_log_ms; }
+
+}  // namespace
+
+// Issue #54: controller functions that are not decoded are logged and change nothing else.
+TEST_CASE(knobLogsUnhandledControllerMessages) {
+    KnobRecord rec;
+    plat::EvoKnob knob;
+    knob.setZbe3Callback(&KnobRecord::onZbe3, &rec);
+    knob.setHardKeyCallback(&KnobRecord::onHardKey, &rec);
+    knob.attachForTest(plat::kInputForward, &KnobRecord::onCcs, &rec);
+    knob.setOwned(true);
+    KnobLog log;
+    plat::setLogSink(&KnobLog::sink, &log);
+
+    uint8_t data[20];
+    for (size_t i = 0; i < sizeof(data); ++i) {
+        data[i] = static_cast<uint8_t>(0xF0U + i);
+    }
+    knob.onMessage(msgView(0xE5U, 0x03U, 0xC41U, plat::kMostOpStatus, data, 3U));
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC45U, plat::kMostOpError, data, 16U));
+    knob.onMessage(msgView(0xE5U, 0x05U, 0xC46U, plat::kMostOpStatus, data, 20U));
+    knob.onMessage(msgView(0xE5U, 0x03U, 0xC42U, plat::kMostOpStatus, NULL, 0U));
+    knob.onMessage(msgView(0xE5U, 0x03U, 0xC42U, plat::kMostOpStatus, NULL, 5U));
+    CHECK_EQ(5U, log.lines.size());
+    if (log.lines.size() == 5U) {
+        const std::string head = "controller message not handled: ";
+        CHECK_EQ(head + "E5.03 fkt 0xc41 op 0xc, 3 bytes: f0 f1 f2", log.lines[0]);
+        CHECK_EQ(head + "E5.01 fkt 0xc45 op 0xf, 16 bytes: f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb "
+                        "fc fd fe ff", log.lines[1]);
+        CHECK_EQ(head + "E5.05 fkt 0xc46 op 0xc, 20 bytes: f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb "
+                        "fc fd fe ff ...", log.lines[2]);
+        CHECK_EQ(head + "E5.03 fkt 0xc42 op 0xc, 0 bytes", log.lines[3]);
+        CHECK_EQ(head + "E5.03 fkt 0xc42 op 0xc, 5 bytes", log.lines[4]);
+    }
+    CHECK(rec.zbe3.empty());
+    CHECK(knob.protocol() == plat::CcsProtocol::kUnknown);
+
+    // A decoded function: only the line about the protocol, which was there before.
+    log.lines.clear();
+    const uint8_t rotary[5] = {0U, 0U, 1U, 0U, 0U};
+    knob.onMessage(msgView(0xE5U, 0x03U, 0xC46U, plat::kMostOpStatus, rotary, 5U));
+    CHECK_EQ(1U, log.lines.size());
+    CHECK(knob.protocol() == plat::CcsProtocol::kCcs35up);
+    plat::setLogSink(NULL, NULL);
+}
+
+// A finger moving on the touch surface: ten lines a second, then the number left out.
+TEST_CASE(knobUnhandledControllerLogIsLimited) {
+    plat::EvoKnob knob;
+    knob.setClockForTest(&knobLogClock);
+    knob.attachForTest(plat::kInputForward, NULL, NULL);
+    KnobLog log;
+    plat::setLogSink(&KnobLog::sink, &log);
+    const uint8_t data[2] = {1U, 2U};
+    const std::string more = "controller messages not handled: ";
+
+    g_knob_log_ms = 0xFFFFFF00U;  // the clock wraps within the second
+    for (int i = 0; i < 100; ++i) {
+        knob.onMessage(msgView(0xE5U, 0x03U, 0xC41U, plat::kMostOpStatus, data, 2U));
+        g_knob_log_ms += 9U;
+    }
+    CHECK_EQ(10U, log.lines.size());
+    knob.pollTurnForTest();
+    CHECK_EQ(10U, log.lines.size());
+    // The finger is gone: the number comes without another message, and once.
+    g_knob_log_ms += 100U;
+    knob.pollTurnForTest();
+    knob.pollTurnForTest();
+    CHECK_EQ(11U, log.lines.size());
+    CHECK_EQ(more + "90 more not shown",
+             log.lines.empty() ? std::string() : log.lines.back());
+
+    // It keeps moving into the next second.
+    log.lines.clear();
+    for (int i = 0; i < 12; ++i) {
+        knob.onMessage(msgView(0xE5U, 0x03U, 0xC41U, plat::kMostOpStatus, data, 2U));
+    }
+    g_knob_log_ms += 1000U;
+    knob.onMessage(msgView(0xE5U, 0x03U, 0xC41U, plat::kMostOpStatus, data, 2U));
+    CHECK_EQ(12U, log.lines.size());
+    if (log.lines.size() == 12U) {
+        CHECK_EQ(more + "2 more not shown", log.lines[10]);
+    }
+    CHECK_EQ(113U, knob.e5MessagesReceived());
+    plat::setLogSink(NULL, NULL);
+}
+
 int main() {
     return test_support::runAll("test_evo_input");
 }

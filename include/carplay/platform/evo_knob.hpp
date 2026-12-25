@@ -11,6 +11,7 @@
 //   If query_older_immediately is true (recommended for 2017 F20 LCI), E5.01 (0xC10, 0xC20)
 //   Gets are sent immediately on connect; otherwise they are sent after CcsProtocol::kSilenceMs
 //   (2000 ms) of silence from E5.03. CcsProtocol locks onto the first protocol that answers.
+//   Functions nobody asked for may be filtered out by vmostd and never get here.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -213,6 +214,8 @@ public:
     /// Unit test helper: configures mode/callbacks without loading libvmostclient or spawning thread.
     void attachForTest(InputMode mode, EventCallback cb, void* user);
     void pollTurnForTest();
+    /// Host tests: clock of the log limits only.
+    void setClockForTest(uint32_t (*now_ms)()) { log_clock_ = now_ms; }
 
     CcsProtocol::Kind protocol() const;
     unsigned messagesReceived() const { return messages_; }
@@ -223,6 +226,19 @@ private:
     EvoKnob(const EvoKnob&) = delete;
     EvoKnob& operator=(const EvoKnob&) = delete;
 
+    /// Limits one kind of log line to `max_lines` a second. vMOST receive thread only.
+    struct LogBurst {
+        const char* what;
+        unsigned max_lines;
+        bool open;
+        uint32_t since_ms;
+        unsigned lines;
+        unsigned skipped;
+
+        LogBurst(const char* name, unsigned max)
+            : what(name), max_lines(max), open(false), since_ms(0U), lines(0U), skipped(0U) {}
+    };
+
     static void threadEntry(void* self);
     static void vmostCallback(void* msg, void* user);
 
@@ -232,6 +248,10 @@ private:
     void releaseHeldKeys(const char* why);
     void emitZbe3(const hid::Zbe3Event& hw);
     void noteDropped(const char* name, int delta, bool phone_key);
+    bool mayLog(LogBurst& burst);
+    void closeLogBurst(LogBurst& burst, bool now);
+    void closeLogBursts(bool now);
+    void logUnhandledController(const VmostMsgView& m);
 
     InputMode mode_;
     bool query_older_immediately_;
@@ -287,6 +307,9 @@ private:
     unsigned messages_;
     unsigned e5_messages_;
     VmostPeer* peer_;
+
+    uint32_t (*log_clock_)();
+    LogBurst controller_log_;
 };
 
 }  // namespace platform

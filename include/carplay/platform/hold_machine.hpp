@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 
 #ifndef _WIN32
 #include <signal.h>
@@ -279,6 +280,25 @@ static const int kActiveCallsScreen = 508;
 // iDrive's "Phone not connected" warning. The wheel's telephone key raises it over CarPlay, because
 // iDrive gets the key as well and the phone is not paired with the car (F20 log of 2026-12-22).
 static const int kPhoneWarningScreen = 666;
+
+/// Whether a press of iDrive's key `code` (vehicle_coding.hpp) is CarPlay's alone while CarPlay's
+/// picture is on top: carplayd opens an app with it. BACK is handled on its own (onIdriveGoBack).
+inline bool opensCarPlayApp(unsigned code, bool in_call) {
+    switch (code) {
+        case 4: case 5: case 15: return true;  // MEDIA
+        case 7: case 17: return true;          // NAV, MAP
+        case 6: return !in_call;               // COM: iDrive's during a call over the car's Bluetooth
+        default: return false;                 // MENU, OPTION and the tilts stay as they are
+    }
+}
+
+/// carplayd's note about a key makes iDrive's next page give way to CarPlay, because it came from that
+/// key. Not when iDrive never got the key: then the page is the driver's own wish. MEDIA counts
+/// anyway, its popup can open by itself.
+inline bool noteIsForNothing(const std::string& note, bool kept_from_idrive) {
+    return kept_from_idrive && (note == "appkey BACK\n" || note == "appkey NAV\n" ||
+                                note == "appkey MAP\n" || note == "appkey COM\n");
+}
 
 class HoldIo {
 public:

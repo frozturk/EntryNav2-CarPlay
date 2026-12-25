@@ -325,7 +325,10 @@ TEST_CASE(testServiceContractAndControlParser) {
     CHECK_EQ(1, st.overlay);
     CHECK(st.onScreen());
     CHECK(!st.asks());
+    CHECK(st.picture);  // an older carplayd does not say
 
+    CHECK(plat::parseServiceStateLine("connected 1234 1 0\n", st));
+    CHECK(st.onScreen() && !st.picture);
     CHECK(plat::parseServiceStateLine("connected 1234 2\n", st));
     CHECK(!st.onScreen());
     CHECK(st.asks());
@@ -5914,6 +5917,27 @@ TEST_CASE(schedPolicyNeverRealtime) {
     fake.reset_attempted = true;
     fake.reset_ok = true;
     CHECK(plat::formatSchedPolicyReport(fake).find("reset to SCHED_OTHER") != std::string::npos);
+}
+
+TEST_CASE(idriveDoesNotGetTheKeysThatOpenCarPlayApps) {
+    const unsigned carplay[] = {4U, 5U, 15U, 7U, 17U};
+    for (size_t i = 0; i < 5U; ++i) {
+        CHECK(plat::opensCarPlayApp(carplay[i], false));
+        CHECK(plat::opensCarPlayApp(carplay[i], true));
+    }
+    CHECK(plat::opensCarPlayApp(6U, false));  // COM
+    CHECK(!plat::opensCarPlayApp(6U, true));  // iDrive's phone page during a Bluetooth call
+    const unsigned idrive[] = {0U, 1U, 2U, 3U, 11U};  // among them MENU, BACK, OPTION, tilt left
+    for (size_t i = 0; i < 5U; ++i) {
+        CHECK(!plat::opensCarPlayApp(idrive[i], false));
+    }
+    // A key iDrive never got does not hold back its next page; MEDIA's popup and a tilt still do.
+    CHECK(plat::noteIsForNothing("appkey NAV\n", true));
+    CHECK(plat::noteIsForNothing("appkey BACK\n", true));
+    CHECK(!plat::noteIsForNothing("appkey MEDIA\n", true));
+    CHECK(!plat::noteIsForNothing("appkey TILT_LEFT\n", true));
+    CHECK(!plat::noteIsForNothing("appkey NAV\n", false));
+    CHECK(!plat::noteIsForNothing("", true));
 }
 
 int main(int argc, char** argv) {

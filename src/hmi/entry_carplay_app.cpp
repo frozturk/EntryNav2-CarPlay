@@ -74,6 +74,7 @@ struct AppRunnable {
 
 BmwFrameworkApi g_fw;
 bool g_fw_injected = false;
+bool g_key_kept = false;  // iDrive did not get the last key press
 
 // Trivial static initialization only (pointers to literals + zero-filled buffers)
 // so dlopen() never executes throwing heap allocations.
@@ -326,6 +327,7 @@ void resetPluginConfigToDefaults() {
     g_control_name = contract::kControlName;
     g_state_file = contract::kStateFile;
     g_app_key_file = contract::kAppKeyFile;
+    g_key_kept = false;
     g_hard_key_file = contract::kHardKeyFile;
     g_day_night_file = contract::kDayNightFile;
     g_media_recall_file = contract::kMediaRecallFile;
@@ -1189,14 +1191,17 @@ public:
 #endif
     }
     virtual bool appKeyAge(long* seconds) {
-        return fileAgeSec(g_app_key_file, seconds);
+        return !noteIsForNothing(appKeyNote(), g_key_kept) && fileAgeSec(g_app_key_file, seconds);
     }
     virtual bool appKeyIsMedia() {
-        static const char kExpected[] = "appkey MEDIA\n";
+        return appKeyNote() == "appkey MEDIA\n";
+    }
+    static std::string appKeyNote() {
         std::vector<uint8_t> bytes;
-        return g_app_key_file != NULL &&
-               readFileBounded(g_app_key_file, 63U, bytes) == kFileReadOk &&
-               std::string(bytes.begin(), bytes.end()) == kExpected;
+        if (g_app_key_file == NULL || readFileBounded(g_app_key_file, 63U, bytes) != kFileReadOk) {
+            return std::string();
+        }
+        return std::string(bytes.begin(), bytes.end());
     }
     virtual void removeAppKey() {
         removeFile(g_app_key_file);
@@ -2880,6 +2885,160 @@ void teardownVoiceListeners() {
     memset(&g_voice, 0, sizeof(g_voice));  // iDrive may make the app again
 }
 
+// ---- Controller keys before iDrive uses them ----
+// CHmiHomeApplication::controllerEvent calls its own IHmiHome::processHardKey(key) for each short
+// press of a key that nothing on screen used; that opens iDrive's page or changes its source. true
+// means the key is used up. BACK does nothing there: its release goes one page back with
+// IHmiStateManager::restoreLastStateFromHistory(), without asking. Five other places in iDrive use
+// that function, so only the first call after a BACK press that belongs to CarPlay is left out.
+// Only these two objects get a copy of their function table, with our function in place of that one;
+// no BMW code or file is changed. Any thread may read an object, so the copy is complete before the
+// pointer to it is written. Read on software 201806271558. Where anything looks different nothing is
+// changed: iDrive then gets the keys too and HoldMachine brings CarPlay back afterwards.
+static const size_t kHomeTableWords = 2U + 32U;     // two words before the functions
+static const size_t kStatesTableWords = 2U + 111U;
+static const unsigned kIdriveKeyBack = 2U;
+static const int64_t kBackHeldMs = 10000;           // longest time between BACK's press and release
+
+struct TableHook {
+    void** object;     // its first word is the function table
+    void** bmw_table;
+    void* bmw_fn;
+    void* table[kStatesTableWords];
+};
+TableHook g_key_hook;
+TableHook g_back_hook;
+volatile int64_t g_back_pressed_ms = -1;   // both functions run on iDrive's own thread
+
+/// Whether CarPlay's picture has the screen. The flag knows iDrive's popups but may be a poll behind;
+/// the state file knows a picture that stepped aside for a moment and a CarPlay that died.
+bool carPlayOwnsKeys(const ServiceState& d) {
+    return g_voice_carplay_on_top && g_last_gear != kReverseGear && d.onScreen() && d.picture;
+}
+
+bool callIdriveHardKey(void* self, unsigned key) {
+    typedef bool (*ProcessHardKeyFn)(void* self, unsigned key);
+    ProcessHardKeyFn bmw = NULL;
+    memcpy(&bmw, &g_key_hook.bmw_fn, sizeof(bmw));
+    return bmw(self, key);
+}
+
+/// carplayd gets every key by itself and opens the CarPlay app (EvoInputBridge::handleHardKey). Here
+/// iDrive is only kept from using the same press.
+bool onIdriveHardKey(void* self, unsigned key) {
+    try {
+        g_back_pressed_ms = -1;
+        g_key_kept = false;
+        if (carPlayOwnsKeys(readCurrentServiceState())) {
+            if (key == kIdriveKeyBack && g_back_hook.object != NULL) {
+                g_back_pressed_ms = monotonicMillis();
+                g_key_kept = true;
+                return true;
+            }
+            if (opensCarPlayApp(key, callActive())) {
+                g_key_kept = true;
+                appLog("buttons: key %u stays with CarPlay", key);
+                return true;
+            }
+        }
+    } catch (...) {
+    }
+    return callIdriveHardKey(self, key);
+}
+
+/// Returns whatever BMW's function returns; its caller for BACK does not look at it.
+uintptr_t onIdriveGoBack(void* self) {
+    try {
+        const int64_t pressed = g_back_pressed_ms;
+        g_back_pressed_ms = -1;
+        if (pressed >= 0 && monotonicMillis() - pressed <= kBackHeldMs &&
+            carPlayOwnsKeys(readCurrentServiceState())) {
+            appLog("buttons: BACK stays with CarPlay");
+            return 1U;
+        }
+    } catch (...) {
+    }
+    typedef uintptr_t (*GoBackFn)(void* self);
+    GoBackFn bmw = NULL;
+    memcpy(&bmw, &g_back_hook.bmw_fn, sizeof(bmw));
+    return bmw(self);
+}
+
+#ifndef _WIN32
+/// Puts `ours` in place of the function `fn_name` for iDrive's one object behind `getter_name`. Leaves
+/// everything alone if anything looks different. On iDrive's own thread only (appOnInit).
+bool hookTable(TableHook& hook, const char* what, const char* getter_name, const char* table_name,
+               const char* fn_name, void* ours, size_t words) {
+    void* const sym_get = dlsym(RTLD_DEFAULT, getter_name);
+    void* const sym_table = dlsym(RTLD_DEFAULT, table_name);
+    void* const sym_fn = dlsym(RTLD_DEFAULT, fn_name);
+    if (sym_get == NULL || sym_table == NULL || sym_fn == NULL) {
+        appLog("buttons: %s not available, functions missing", what);
+        return false;
+    }
+    typedef char* (*GetEntryFn)();
+    GetEntryFn get_entry = NULL;
+    memcpy(&get_entry, &sym_get, sizeof(get_entry));
+    char* const entry = get_entry();
+    void** const object = entry != NULL ? *reinterpret_cast<void***>(entry + 8) : NULL;
+    void** const table = static_cast<void**>(sym_table);
+    if (object == NULL || *object != static_cast<void*>(table + 2)) {
+        appLog("buttons: %s not available, object %s", what, object ? "differs" : "missing");
+        return false;
+    }
+    size_t at = 2U;
+    while (at < words && table[at] != sym_fn) {
+        ++at;
+    }
+    if (at == words) {
+        appLog("buttons: %s not available, function not in the table", what);
+        return false;
+    }
+    memcpy(hook.table, table, words * sizeof(void*));
+    hook.table[at] = ours;
+    hook.bmw_fn = sym_fn;
+    hook.bmw_table = table + 2;
+    hook.object = object;
+    __sync_synchronize();
+    *object = &hook.table[2];
+    appLog("buttons: %s asked before iDrive (function %u)", what, static_cast<unsigned>(at - 2U));
+    return true;
+}
+
+/// Our copy and functions stay valid, for a call that is already under way.
+void unhookTable(TableHook& hook) {
+    if (hook.object != NULL && *hook.object == static_cast<void*>(&hook.table[2])) {
+        *hook.object = hook.bmw_table;
+        __sync_synchronize();
+    }
+    hook.object = NULL;
+}
+#endif
+
+void hookIdriveKeys() {
+#ifndef _WIN32
+    if (g_fw_injected || g_key_hook.object != NULL) {
+        return;
+    }
+    if (hookTable(g_key_hook, "keys",
+                  "_ZN9hmiplugin3getI8IHmiHomeEENS_25CPluginInstanceCacheUsageIT_EEv",
+                  "_ZTV19CHmiHomeApplication", "_ZN19CHmiHomeApplication14processHardKeyEj",
+                  reinterpret_cast<void*>(&onIdriveHardKey), kHomeTableWords)) {
+        hookTable(g_back_hook, "BACK",
+                  "_ZN9hmiplugin3getI16IHmiStateManagerEENS_25CPluginInstanceCacheUsageIT_EEv",
+                  "_ZTV16CHmiStateManager", "_ZN16CHmiStateManager27restoreLastStateFromHistoryEv",
+                  reinterpret_cast<void*>(&onIdriveGoBack), kStatesTableWords);
+    }
+#endif
+}
+
+void unhookIdriveKeys() {
+#ifndef _WIN32
+    unhookTable(g_back_hook);
+    unhookTable(g_key_hook);
+#endif
+}
+
 bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
     try {
         const bool visible = parcelBool(p);
@@ -3400,6 +3559,7 @@ bool appOnInit(void* self) {
         g_run_app = self;
         writeVehicleCodingFiles();
         initVoiceListenerApi();
+        hookIdriveKeys();
         syncSettingsModels(self);
         makeRunnable(g_spin_runnable, &spinRun);
         makeRunnable(g_menu_return_runnable, &menuReturnRun);
@@ -3431,6 +3591,7 @@ void appOnError(void*, unsigned code, const BmwBasicStringChar& text) {
 
 void appOnFinalize(void* self) {
     try {
+        unhookIdriveKeys();
         teardownVoiceListeners();
         setHomeCarPlayBarVisible(false);
         g_run_app = NULL;
@@ -3509,6 +3670,7 @@ void destroyApp(void* app) {
         if (!app) {
             return;
         }
+        unhookIdriveKeys();
         teardownVoiceListeners();
         void** vt = *reinterpret_cast<void***>(app);
         if (vt != NULL && vt[1] != NULL) {

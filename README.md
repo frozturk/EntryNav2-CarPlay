@@ -28,8 +28,8 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 - **Wireless CarPlay:** built in, but still being tested. Needs a head unit with Wi-Fi.
 - **Wireless CarPlay dongles:** experimental support for 2-in-1 USB dongles, off by default. See [Experimental settings](#experimental-settings).
 - **Sound:** music and calls play through the car's own Bluetooth. CarPlay can also play directly on the car's speakers, which is experimental and off by default.
-- **Phone calls:** while the phone rings, BMW's own call window opens, so you can answer or decline with the iDrive controller.
-- **Native controls:** the iDrive controller on F- and G-series, hard keys, touchscreen, and a short press on the steering wheel voice button for Siri. A long press still opens the car's own voice control.
+- **Phone calls:** answer or decline with the iDrive controller or the telephone key on the steering wheel. With Bluetooth sound, iDrive's own call screen can show over CarPlay for a moment.
+- **Native controls:** the iDrive controller on F- and G-series, hard keys, touchscreen, and a short press on the steering wheel voice button for Siri.
 - **Fits into iDrive:** opens from **Media → Apple CarPlay**, steps aside for the reversing camera and parking sensors, and can be installed next to Android Auto.
 - **Cluster arrows:** turn arrows from Apple Maps in the instrument cluster on F-series cars with the 6WA display. Waze does not send the data this needs. Still being tested on the road. *Cluster navigation (experimental)* in the CarPlay menu turns them off and on.
 - **Updates from a USB stick:** from `v0.4.0` on, later versions install without a laptop.
@@ -44,7 +44,7 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 | **MENU** or **OPTION** | Leaves CarPlay and shows iDrive. CarPlay stays connected |
 | Previous and next on the radio panel | Changes the song, with *Car speakers* on |
 | Steering wheel voice button, short press | Siri |
-| Steering wheel voice button, long press | The car's own voice control |
+| Steering wheel telephone key | Answers a call. A second press hangs up |
 
 ## Experimental settings
 
@@ -52,8 +52,8 @@ These are in the CarPlay menu and off by default. If CarPlay is running, it rest
 
 | Setting | What it does |
 |---|---|
-| **Wireless dongle** | For 2-in-1 wireless CarPlay USB dongles. Also turns on *USB cable instead of wireless* and *Car speakers*: a dongle sends calls and music through CarPlay only, so with Bluetooth sound a call stays silent. Worked briefly in one car; some dongles do not work yet ([#10](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/10)). Leave it off if you use a cable |
-| **Car speakers** | Plays CarPlay sound directly on the car's speakers instead of over Bluetooth. No FSC code needed. A test sound worked in two cars, but music, calls and Siri have not been tried yet ([#13](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/13)). If the car refuses, CarPlay goes back to Bluetooth by itself |
+| **Wireless dongle** | For 2-in-1 wireless CarPlay USB dongles. Also turns on *USB cable instead of wireless* and *Car speakers*: a dongle sends calls and music through CarPlay only, so with Bluetooth sound a call stays silent. Screen, music and calls worked with one dongle in our F20; some dongles do not work yet ([#10](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/10)). Leave it off if you use a cable |
+| **Car speakers** | Plays CarPlay sound directly on the car's speakers instead of over Bluetooth. No FSC code needed. Music and calls worked in our F20 with `v0.4.3`; other cars are still reporting ([#13](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/13), [#51](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/51)). If the car refuses, CarPlay goes back to Bluetooth by itself |
 | **BMW call microphone** | With *Car speakers* on, uses BMW's own hands-free processing for calls, so the other person does not hear an echo. Tested in one car. If BMW's microphone does not start or stops sending sound, CarPlay uses the normal one for that call |
 
 Try these while parked first.
@@ -91,6 +91,10 @@ The development history is in [PROGRESS.md](PROGRESS.md).
 ## Installation
 
 Park the car and leave the ignition on until the head unit has restarted.
+
+### Desktop app (in development)
+
+An app for Windows, macOS and Linux that installs CarPlay over the ENET cable without a terminal is in the works. It has not been tested in a car yet, so please use the steps below for now. See [docs/DESKTOP_INSTALLER.md](docs/DESKTOP_INSTALLER.md).
 
 ### First install
 

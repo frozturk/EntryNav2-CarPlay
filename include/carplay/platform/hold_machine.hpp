@@ -323,6 +323,9 @@ public:
     static const int kPopupAsideS = 115;
     // During a call: how often iDrive is asked to give the controller back to CarPlay.
     static const int kCallReclaims = 3;
+    // ...and how long CarPlay must have kept the controller in a call for a later return of the
+    // call screen to count as new, with its own tries (#24).
+    static const int kCallHeldS = 5;
     // iDrive opens Media/Radio this soon after the car connected CarPlay's music (the 8 times in
     // logs: within about a second); the margin before it covers the two arriving out of order.
     static const long kSourceJumpMs = 1500;
@@ -447,6 +450,7 @@ private:
     CallStep call_step_;
     long call_step_at_;   // -1 = the step was taken between polls: the next poll starts its clock
     int call_tries_;
+    long call_held_since_;  // CarPlay has had the controller in this call since then; -1 = not
     int ring_tries_;
     bool ring_attempt_;   // the attempt in progress began while it rang
     bool ring_refused_;   // iDrive keeps its answer / decline popup: let the driver see it

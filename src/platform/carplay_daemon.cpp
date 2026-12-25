@@ -1230,6 +1230,7 @@ void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
         }
     } else {
         session_active_since_ms_ = -1;
+        now_playing_log_.reset();
     }
     stepGuidanceAsk(now_ms);
     stepDdp(now_ms);
@@ -1880,6 +1881,12 @@ void CarPlayDaemon::logGuidanceFrame(const iap2::Frame& frame, bool changed) {
 }
 
 void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
+    if (frame.message_id == iap2::msg::kNowPlayingUpdate) {
+        std::string line;
+        if (now_playing_log_.feed(frame, line)) {
+            CARPLAY_LOG_INFO("iap2", "%s", line.c_str());
+        }
+    }
     if (!config_.kombi_config.enabled) {
         return;
     }

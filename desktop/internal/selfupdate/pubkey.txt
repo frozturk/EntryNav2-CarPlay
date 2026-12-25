@@ -1,0 +1,2 @@
+# Base64 Ed25519 public key that app updates must be signed with (cmd/signupdate keygen).
+p1HLXxA73AqjP0sbYMBo3iyiRGiua9DWY9QVBeRmZo4=

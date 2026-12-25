@@ -691,10 +691,70 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/lockdown_pairings.bin" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/unrelated_user_file.txt" ]
 [ "$(sha256sum "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf" | awk '{print $1}')" = "$ORIG_CONF_HASH" ]
-[ "$(sha256sum "$FAKE_ROOT/etc/systemd/system/entry-carplay.service" | awk '{print $1}')" = "$ORIG_UNIT_HASH" ]
+# entry-carplay.service is a name only this project uses: a copy found before the install is a
+# leftover of ours, so it is removed with the rest instead of being put back.
+[ ! -e "$FAKE_ROOT/etc/systemd/system/entry-carplay.service" ]
 [ "$(sha256sum "$FAKE_ROOT/opt/hmi/data/ro/Plugins/ExistingBmwPlugin/plugin.xml" | awk '{print $1}')" = "$ORIG_PLUG_HASH" ]
 [ ! -e "$HOLD_RULE" ]
 [ "$(sha256sum "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules" | awk '{print $1}')" = "$ORIG_IPOD_HASH" ]
+
+# 4e1a. Too little free space: stops before anything is changed.
+FULL_ROOT="$TMP_BASE/full_root"
+mkdir -p "$FULL_ROOT/etc/systemd/system" "$FULL_ROOT/opt/hmi/data/ro/Plugins"
+if FULL_OUT=$(CARPLAY_TEST_FREE_KB=1 sh scripts/deploy/install.sh --root "$FULL_ROOT" \
+        --stage "$STAGE_DIR" --with-systemd 2>&1); then
+    echo "FAIL: install.sh went ahead with 1 KB free" >&2
+    exit 1
+fi
+printf '%s\n' "$FULL_OUT" | grep -q 'not enough free space'
+[ ! -e "$FULL_ROOT/opt/carplay" ]
+[ ! -e "$FULL_ROOT/var/local/data/CarPlay/.install-backup" ]
+[ ! -e "$FULL_ROOT/etc/systemd/system/entry-carplay.service" ]
+
+# 4e1b. The car reset /var/local, so the install record is gone but our files are still there:
+#     they are replaced, not backed up as originals, and the uninstaller leaves none behind.
+WIPED_ROOT="$TMP_BASE/wiped_root"
+mkdir -p "$WIPED_ROOT/etc/systemd/system" "$WIPED_ROOT/etc/udev/rules.d" "$WIPED_ROOT/opt/carplay" \
+    "$WIPED_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay"
+printf 'OLD_CARPLAYD' > "$WIPED_ROOT/opt/carplay/carplayd"
+printf 'OLD_PLUGIN' > "$WIPED_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay/libEntryCarPlay.so"
+printf 'OLD_UNIT\n' > "$WIPED_ROOT/etc/systemd/system/entry-carplay.service"
+printf 'OLD_RULE\n' > "$WIPED_ROOT/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules"
+sh scripts/deploy/install.sh --root "$WIPED_ROOT" --stage "$STAGE_DIR" --with-systemd >/dev/null
+WIPED_MANIFEST="$WIPED_ROOT/var/local/data/CarPlay/.install-backup/manifest.txt"
+if grep -q '^RESTORE ' "$WIPED_MANIFEST"; then
+    echo "FAIL: install.sh kept our own leftover files as originals:" >&2
+    grep '^RESTORE ' "$WIPED_MANIFEST" >&2
+    exit 1
+fi
+[ "$(cat "$WIPED_ROOT/opt/carplay/carplayd")" = "FAKE_CARPLAYD_ELF_V2" ]
+[ -z "$(find "$WIPED_ROOT" -name '*.new')" ]
+sh "$WIPED_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$WIPED_ROOT" >/dev/null
+[ ! -e "$WIPED_ROOT/opt/carplay" ]
+[ ! -e "$WIPED_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay" ]
+[ ! -e "$WIPED_ROOT/etc/systemd/system/entry-carplay.service" ]
+[ ! -e "$WIPED_ROOT/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules" ]
+
+# 4e1c. A copy that cannot be made leaves the old file whole, says how to undo the half install,
+#     and the saved uninstaller does undo it.
+HALF_ROOT="$TMP_BASE/half_root"
+mkdir -p "$HALF_ROOT/etc/systemd/system" "$HALF_ROOT/opt/carplay" "$HALF_ROOT/opt/hmi/data/ro/Plugins"
+printf 'OLD_CARPLAYD' > "$HALF_ROOT/opt/carplay/carplayd"
+mkdir -p "$HALF_ROOT/opt/carplay/carplayd.new/in-the-way"
+if HALF_OUT=$(sh scripts/deploy/install.sh --root "$HALF_ROOT" --stage "$STAGE_DIR" --with-systemd 2>&1); then
+    echo "FAIL: install.sh reported success although carplayd could not be copied" >&2
+    exit 1
+fi
+[ "$(cat "$HALF_ROOT/opt/carplay/carplayd")" = "OLD_CARPLAYD" ]
+printf '%s\n' "$HALF_OUT" | grep -q 'the install did not finish'
+printf '%s\n' "$HALF_OUT" | grep -q "sh $HALF_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh"
+[ -f "$HALF_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" ]
+rm -rf "$HALF_ROOT/opt/carplay/carplayd.new"
+sh "$HALF_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$HALF_ROOT" >/dev/null
+[ ! -e "$HALF_ROOT/opt/carplay/carplayd" ]
+[ ! -e "$HALF_ROOT/var/local/data/CarPlay/.install-backup" ]
+sh scripts/deploy/install.sh --root "$HALF_ROOT" --stage "$STAGE_DIR" --with-systemd >/dev/null
+[ "$(cat "$HALF_ROOT/opt/carplay/carplayd")" = "FAKE_CARPLAYD_ELF_V2" ]
 
 # 4e2. No install record left (#25): the uninstaller still removes everything, the service too.
 BARE_ROOT="$TMP_BASE/bare_root"
@@ -725,7 +785,7 @@ sh scripts/deploy/uninstall.sh --root "$VOICE_ROOT" >/dev/null
 [ ! -e "$VOICE_ROOT/opt/carplay" ]
 
 # 4f. --no-udev-rule skips the rule (and records nothing for it); a pre-existing file with the
-#     rule's name is backed up and restored byte-for-byte.
+#     rule's name is a leftover of ours, so it is replaced and removed again, not restored.
 sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" --no-udev-rule >/dev/null
 [ ! -e "$HOLD_RULE" ]
 if grep -q '99-ipod_entrycarplay-usbcfg.rules' "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/manifest.txt"; then
@@ -737,13 +797,15 @@ printf 'OLD_HOLD_RULE\n' > "$HOLD_RULE"
 sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" >/dev/null
 cmp -s scripts/deploy/99-ipod_entrycarplay-usbcfg.rules "$HOLD_RULE"
 sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" >/dev/null
-[ "$(cat "$HOLD_RULE")" = "OLD_HOLD_RULE" ]
-rm -f "$HOLD_RULE"
+[ ! -e "$HOLD_RULE" ]
 
 # 4g. Visit 7 wired firewall hole: the unit cleans up after a crash (ExecStopPost), and
 #     uninstall.sh removes only ENTRYCARPLAY_IN/OUT (+ their INPUT/OUTPUT jumps) via a fake
 #     ip6tables that models the filter table in a state file. BMW rules/policies stay identical.
 grep -q '^ExecStopPost=-/opt/carplay/carplayd --firewall-cleanup' scripts/deploy/entry-carplay.service
+# Issue #58: carplayd starts after iDrive at a cold start (one After= line, dbus and network kept).
+[ "$(grep -c '^After=' scripts/deploy/entry-carplay.service)" -eq 1 ]
+grep -q '^After=dbus.service network.target HmiMain3D.service$' scripts/deploy/entry-carplay.service
 FW_DIR="$FAKE_ROOT/fw"
 mkdir -p "$FW_DIR"
 FW_STATE="$FW_DIR/state"

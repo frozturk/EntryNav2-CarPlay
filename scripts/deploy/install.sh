@@ -138,10 +138,70 @@ file_mode() {
     fi
 }
 
+# Free kilobytes on the filesystem that holds $1 (or its nearest existing parent); empty if df
+# cannot tell. CARPLAY_TEST_FREE_KB overrides the reading for the fake-root tests.
+free_kb() {
+    if [ -n "${CARPLAY_TEST_FREE_KB:-}" ]; then
+        printf '%s\n' "$CARPLAY_TEST_FREE_KB"
+        return 0
+    fi
+    _fk_dir=$1
+    while [ ! -d "$_fk_dir" ] && [ "$_fk_dir" != "/" ]; do
+        _fk_dir=${_fk_dir%/*}
+        [ -n "$_fk_dir" ] || _fk_dir=/
+    done
+    df -Pk "$_fk_dir" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }' || true
+}
+
+# Stops before anything is changed when a filesystem is too full. A file is copied next to the
+# one it replaces before it takes its place, so the system partition needs room for a second copy.
+check_free_space() {
+    _cfs_stage_kb=$(du -sk "$STAGE_DIR" 2>/dev/null | awk '{ print $1 }' || true)
+    case "$_cfs_stage_kb" in ''|*[!0-9]*) _cfs_stage_kb=4096 ;; esac
+    _cfs_need_sys=$((_cfs_stage_kb + 256))
+    _cfs_need_data=256
+    for _cfs_item in "system:$R/opt:$_cfs_need_sys" "data:$R/var/local:$_cfs_need_data"; do
+        _cfs_name=${_cfs_item%%:*}
+        _cfs_rest=${_cfs_item#*:}
+        _cfs_dir=${_cfs_rest%:*}
+        _cfs_need=${_cfs_rest##*:}
+        _cfs_free=$(free_kb "$_cfs_dir")
+        case "$_cfs_free" in
+            ''|*[!0-9]*)
+                log_act "free space on the $_cfs_name partition ($_cfs_dir) unknown: not checked"
+                continue ;;
+        esac
+        log_act "free space on the $_cfs_name partition ($_cfs_dir): $_cfs_free KB, needs $_cfs_need KB"
+        if [ "$_cfs_free" -lt "$_cfs_need" ]; then
+            echo "install.sh: not enough free space on the $_cfs_name partition ($_cfs_dir): $_cfs_free KB free, $_cfs_need KB needed. Nothing was changed." >&2
+            exit 1
+        fi
+    done
+}
+
+# Paths only this project ever creates. One found without an install record is a leftover of an
+# earlier install (the record lives in /var/local, which the car can reset): it is replaced and
+# removed again by uninstall.sh, never kept as an "original" to restore.
+is_own_path() {
+    case "$1" in
+        opt/carplay/*|opt/hmi/data/ro/Plugins/EntryCarPlay/*) return 0 ;;
+        etc/systemd/system/entry-carplay.service) return 0 ;;
+        "etc/udev/rules.d/$UDEV_RULE_NAME") return 0 ;;
+    esac
+    return 1
+}
+
 ensure_dir_tracked() {
     _edt_rel=${1#/}
     _edt_target="$R/$_edt_rel"
     if [ -d "$_edt_target" ]; then
+        # Our own directory left by an earlier install: uninstall.sh removes it again once empty.
+        case "$_edt_rel" in
+            opt/carplay|opt/hmi/data/ro/Plugins/EntryCarPlay)
+                if [ "$DRY_RUN" -eq 0 ] && ! grep -qx "$_edt_rel" "$DIRS_LOG" 2>/dev/null; then
+                    printf '%s\n' "$_edt_rel" >> "$DIRS_LOG"
+                fi ;;
+        esac
         return 0
     fi
     # Walk components so parent dirs created by us are recorded in order
@@ -173,7 +233,12 @@ backup_and_install_file() {
 
     ensure_dir_tracked "$_bif_rel_dir"
 
-    if [ -e "$_bif_dst" ] || [ -L "$_bif_dst" ]; then
+    if { [ -e "$_bif_dst" ] || [ -L "$_bif_dst" ]; } && is_own_path "$_bif_rel"; then
+        log_act "replace leftover $_bif_dst of an earlier install (not kept as an original)"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            printf 'REMOVE %s\n' "$_bif_rel" >> "$MANIFEST"
+        fi
+    elif [ -e "$_bif_dst" ] || [ -L "$_bif_dst" ]; then
         _bif_orig_mode=$(file_mode "$_bif_dst")
         _bif_bfile="$FILES_DIR/$_bif_rel"
         _bif_bdir=${_bif_bfile%/*}
@@ -192,9 +257,16 @@ backup_and_install_file() {
 
     log_act "install $_bif_src -> $_bif_dst (mode $_bif_mode)"
     if [ "$DRY_RUN" -eq 0 ]; then
-        rm -f "$_bif_dst"
-        cp "$_bif_src" "$_bif_dst"
-        chmod "$_bif_mode" "$_bif_dst"
+        # Copy next to the target, then swap: a copy that fails leaves the old file whole.
+        _bif_tmp="$_bif_dst.new"
+        rm -f "$_bif_tmp" 2>/dev/null || true
+        if [ -e "$_bif_tmp" ] || [ -L "$_bif_tmp" ] ||
+           ! cp "$_bif_src" "$_bif_tmp" || ! chmod "$_bif_mode" "$_bif_tmp" ||
+           ! mv -f "$_bif_tmp" "$_bif_dst"; then
+            rm -f "$_bif_tmp" 2>/dev/null || true
+            echo "install.sh: could not install $_bif_dst (the file that was there is unchanged)" >&2
+            exit 1
+        fi
     fi
 }
 
@@ -256,7 +328,14 @@ EOF
 }
 
 REMOUNTED_RW=0
+INSTALL_STARTED=0
+INSTALL_DONE=0
 cleanup_ro() {
+    if [ "$INSTALL_STARTED" -eq 1 ] && [ "$INSTALL_DONE" -eq 0 ]; then
+        echo "install.sh: the install did not finish. To undo what was installed, run:" >&2
+        echo "    sh $BACKUP_DIR/uninstall.sh" >&2
+        echo "then run install.sh again." >&2
+    fi
     if [ "$REMOUNTED_RW" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
         sync || true
         mount -o remount,ro / || echo "WARNING: mount -o remount,ro / failed; reboot to restore read-only" >&2
@@ -268,6 +347,8 @@ if [ -d "$BACKUP_DIR" ] && [ -f "$MANIFEST" ]; then
     echo "install.sh: existing backup found at $BACKUP_DIR; run uninstall.sh first to avoid losing original baseline" >&2
     exit 1
 fi
+
+check_free_space
 
 if [ "$NO_REMOUNT" -eq 0 ] && [ "$IS_LIVE_ROOT" -eq 1 ]; then
     log_act "mount -o remount,rw /"
@@ -282,6 +363,20 @@ if [ "$DRY_RUN" -eq 0 ]; then
     mkdir -p "$FILES_DIR"
     : > "$MANIFEST"
     : > "$DIRS_LOG"
+fi
+
+# Persistent uninstall script inside the backup dir (survives the /tmp wipe on reboot). It is
+# saved before the first file is installed, so an install that stops half way can be undone.
+UNINSTALL_SRC="$SCRIPT_DIR/uninstall.sh"
+if [ -f "$UNINSTALL_SRC" ]; then
+    log_act "copy $UNINSTALL_SRC -> $BACKUP_DIR/uninstall.sh"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        cp -p "$UNINSTALL_SRC" "$BACKUP_DIR/uninstall.sh"
+        chmod 0755 "$BACKUP_DIR/uninstall.sh"
+    fi
+fi
+if [ "$DRY_RUN" -eq 0 ]; then
+    INSTALL_STARTED=1
 fi
 
 # 1. Daemon binary and third-party notices
@@ -349,16 +444,6 @@ else
     log_act "skip udev rule $UDEV_RULE_NAME (--no-udev-rule)"
 fi
 
-# 6. Persistent uninstall script inside backup dir (survives /tmp wipe on reboot)
-UNINSTALL_SRC="$SCRIPT_DIR/uninstall.sh"
-if [ -f "$UNINSTALL_SRC" ]; then
-    log_act "copy $UNINSTALL_SRC -> $BACKUP_DIR/uninstall.sh"
-    if [ "$DRY_RUN" -eq 0 ]; then
-        cp -p "$UNINSTALL_SRC" "$BACKUP_DIR/uninstall.sh"
-        chmod 0755 "$BACKUP_DIR/uninstall.sh"
-    fi
-fi
-
 if [ "$NO_REMOUNT" -eq 0 ] && [ "$IS_LIVE_ROOT" -eq 1 ]; then
     log_act "sync && mount -o remount,ro /"
     if [ "$DRY_RUN" -eq 0 ]; then
@@ -388,4 +473,5 @@ if [ "$UDEV_RULE_INSTALLED" -eq 1 ]; then
     fi
 fi
 
+INSTALL_DONE=1
 log_act "done (mode=$MODE, root=${ROOT})"

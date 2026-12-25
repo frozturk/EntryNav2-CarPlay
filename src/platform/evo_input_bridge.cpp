@@ -90,6 +90,7 @@ void EvoInputBridge::attach(EvoKnob* knob, EvoTouch* touch) {
         knob_->setVolumeCallback(&EvoInputBridge::volStepThunk, this);
         knob_->setVolumeLevelCallback(&EvoInputBridge::volLevelThunk, this);
         knob_->setAudioButtonCallback(&EvoInputBridge::audioBtnThunk, this);
+        knob_->setLogKept(key_log_);
         if (key_log_) {
             knob_->setDroppedCallback(&EvoInputBridge::droppedThunk, this);
         }
@@ -118,6 +119,7 @@ void EvoInputBridge::detach() {
         knob_->setVolumeLevelCallback(NULL, NULL);
         knob_->setAudioButtonCallback(NULL, NULL);
         knob_->setDroppedCallback(NULL, NULL);
+        knob_->setLogKept(false);
         knob_ = NULL;
     }
     if (touch_ != NULL) {
@@ -185,6 +187,7 @@ void EvoInputBridge::setKeyLog(bool on) {
     flushTurnLog();
     key_log_ = on;
     if (knob_ != NULL) {
+        knob_->setLogKept(on);
         if (on) {
             knob_->setDroppedCallback(&EvoInputBridge::droppedThunk, this);
         } else {

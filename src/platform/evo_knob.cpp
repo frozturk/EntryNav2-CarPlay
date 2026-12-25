@@ -21,10 +21,17 @@ const uint8_t kCcsInstances[] = {0x01U, 0x03U, 0x05U};
 const uint16_t kCcs35upFunctions[] = {0xC46U, 0xC47U, 0xC4FU};
 const uint16_t kOlderCcsFunctions[] = {0xC10U, 0xC20U};
 
+/// A probe for #54, asked for only while the log is kept and only logged. Seen on E5.01 of a 2019
+/// F20 while iDrive's own map was on the screen, never while CarPlay was: 0xC43 (11 bytes, looks like
+/// finger X/Y) and 0xC30 (4 bytes). The others are the neighbours of 0xC43, not seen in a car yet.
+const uint16_t kTouchProbeFunctions[] = {0xC30U, 0xC41U, 0xC42U, 0xC43U, 0xC44U, 0xC45U};
+
 const uint32_t kLogBurstMs = 1000U;
 const unsigned kControllerLogBurst = 10U;  // enough to see a swipe
 const unsigned kKeyLogBurst = 5U;
+const unsigned kRollerLogBurst = 5U;
 const size_t kLogPayloadMax = 16U;
+const unsigned kKeyNotAvailable = 3U;  // what a key reports at start-up, before it was pressed
 
 /// The functions of the radio panel and the steering wheel that are read, and the highest first
 /// byte that means something here (0xFF: any, the byte is part of a count).
@@ -250,11 +257,13 @@ EvoKnob::EvoKnob()
       running_(false),
       owned_(false),
       phone_to_idrive_(false),
+      log_kept_(false),
       started_(false),
       connected_(false),
       n_registered_(0),
       n_vol_registered_(0),
       level_registered_(false),
+      touch_asked_(false),
       other_protocol_logged_(false),
       tel_down_(false),
       tel_forwarded_(false),
@@ -272,7 +281,8 @@ EvoKnob::EvoKnob()
       peer_(NULL),
       log_clock_(&monoMs32),
       controller_log_("controller messages not handled", kControllerLogBurst),
-      key_log_("keys not known", kKeyLogBurst) {
+      key_log_("keys not known", kKeyLogBurst),
+      roller_log_("wheel roller lines", kRollerLogBurst) {
     memset(registered_, 0, sizeof(registered_));
     memset(vol_registered_, 0, sizeof(vol_registered_));
     memset(push_prev_, 0, sizeof(push_prev_));
@@ -375,6 +385,11 @@ void EvoKnob::setOwned(bool owned) {
 bool EvoKnob::owned() const {
     detail::EvoStateLock lock(state_sync_);
     return owned_;
+}
+
+void EvoKnob::setLogKept(bool kept) {
+    detail::EvoStateLock lock(state_sync_);
+    log_kept_ = kept;
 }
 
 void EvoKnob::setPhoneToIdrive(bool phone_to_idrive) {
@@ -545,6 +560,7 @@ void EvoKnob::closeLogBurst(LogBurst& burst, bool now) {
 void EvoKnob::closeLogBursts(bool now) {
     closeLogBurst(controller_log_, now);
     closeLogBurst(key_log_, now);
+    closeLogBurst(roller_log_, now);
 }
 
 bool EvoKnob::mayLog(LogBurst& burst) {
@@ -572,7 +588,8 @@ void EvoKnob::logUnhandledController(const VmostMsgView& m) {
 }
 
 /// For the log only: a key of the radio panel or the steering wheel with a function that is not read,
-/// or with a value that is not decoded (#47). 0xFF is "no information", not a key.
+/// or with a value that is not decoded (#47). 0xFF is "no information", not a key; so is
+/// kKeyNotAvailable for the functions that are read.
 void EvoKnob::logUnknownKey(const VmostMsgView& m) {
     if (m.op != kMostOpStatus || m.data == NULL || m.len < 1U) {
         return;
@@ -581,7 +598,8 @@ void EvoKnob::logUnknownKey(const VmostMsgView& m) {
     const char* state = (value == 0U) ? "up" : (value == 0xFFU) ? "no information" : "down";
     for (size_t i = 0; i < sizeof(kKeyFunctions) / sizeof(kKeyFunctions[0]); ++i) {
         if (kKeyFunctions[i].inst == m.inst && kKeyFunctions[i].fkt == m.fkt) {
-            if (value <= kKeyFunctions[i].max_value || value == 0xFFU) {
+            if (value <= kKeyFunctions[i].max_value || value == kKeyNotAvailable ||
+                value == 0xFFU) {
                 return;
             }
             state = "value not known";
@@ -595,6 +613,23 @@ void EvoKnob::logUnknownKey(const VmostMsgView& m) {
     CARPLAY_LOG_INFO("knob", "%s key not known: 15.%02x fkt 0x%03x %s, %s",
                      m.inst == kVolumeCsInstance ? "panel" : "wheel", m.inst, m.fkt, state,
                      payload.text);
+}
+
+/// For the log only: the raw value of the steering wheel roller and what is made of it (#49).
+void EvoKnob::logWheelRoller(const VmostMsgView& m) {
+    if (m.inst != kVolumeMflInstance || m.fkt != kMflRotaryStepsFkt || m.op != kMostOpStatus ||
+        !mayLog(roller_log_)) {
+        return;
+    }
+    const PayloadText payload(m);
+    unsigned steps = 0U;
+    uint8_t dir = 0U;
+    if (decodeMflRotarySteps(m, &steps, &dir)) {
+        CARPLAY_LOG_INFO("knob", "wheel roller raw: %s, read as %u step(s) %s", payload.text, steps,
+                         dir == 1U ? "up" : "down");
+    } else {
+        CARPLAY_LOG_INFO("knob", "wheel roller raw: %s, read as nothing", payload.text);
+    }
 }
 
 void EvoKnob::releaseHeldKeys(const char* why) {
@@ -705,6 +740,7 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
 
     if (m.fblock == kVolumeFblock) {
         logUnknownKey(m);
+        logWheelRoller(m);
         unsigned steps = 0U;
         uint8_t dir = 0U;
         if (decodeVolumeButton(m, &steps, &dir)) {
@@ -1238,12 +1274,47 @@ void EvoKnob::readOlderProtocol() {
     }
 }
 
+/// Opens vmostd's filter for the touch functions (#54), once per connection and only while the log is
+/// kept. The answers are not decoded: logUnhandledController() shows them.
+void EvoKnob::askTouchFunctions() {
+    if (touch_asked_) {
+        return;
+    }
+    {
+        detail::EvoStateLock lock(state_sync_);
+        if (!log_kept_) {
+            return;
+        }
+    }
+    touch_asked_ = true;
+    static const uint8_t dummy[4] = {0U, 0U, 0U, 0U};
+    bool sent = false;
+    for (int r = 0; r < n_registered_; ++r) {
+        if (registered_[r] != CcsDecoder::kCcsInstance && registered_[r] != CcsDecoder::kInstance) {
+            continue;  // no controller protocol is known on E5.05
+        }
+        for (size_t i = 0; i < sizeof(kTouchProbeFunctions) / sizeof(kTouchProbeFunctions[0]); ++i) {
+            VmostMsgOut m;
+            buildVmostGet(m, kControllerFblock, registered_[r], kTouchProbeFunctions[i], dummy);
+            if (vmost_.send(&m) == 0) {
+                ++gets_;
+                sent = true;
+            }
+        }
+    }
+    if (sent) {
+        CARPLAY_LOG_INFO("knob",
+                         "asked the controller for its touch functions (Keep logs is on, #54)");
+    }
+}
+
 void EvoKnob::run() {
     if (vmost_.connect(&EvoKnob::vmostCallback, this, 0) != 0) {
         CARPLAY_LOG_WARN("knob", "vmostd refused connection");
         return;
     }
     connected_ = true;
+    touch_asked_ = false;
 
     n_registered_ = 0;
     for (size_t i = 0; i < sizeof(kCcsInstances); ++i) {
@@ -1438,6 +1509,7 @@ void EvoKnob::run() {
             if (protocol_.olderDue(now_ms)) {
                 readOlderProtocol();
             }
+            askTouchFunctions();
             if (peer_ != NULL) {
                 peer_->tick(now_ms, peer_port);
             }

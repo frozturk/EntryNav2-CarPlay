@@ -5,6 +5,9 @@
 // again). The iPhone sends an update about once a second while the clock runs; only a change is
 // worth a line: another track, the same track from the start, play / pause.
 //
+// At a skip the clock goes back first and the new title comes in a later update, so a clock that
+// goes back is only called "same track" once the next update has brought no new title.
+//
 // The title itself stays out of the log, which people post in public: a short number made from
 // it is enough to tell two tracks apart.
 
@@ -26,6 +29,7 @@ public:
         track_ = 0U;
         status_ = -1;
         elapsed_ms_ = -1;
+        restart_was_ms_ = -1;
         undecodable_said_ = false;
     }
 
@@ -69,10 +73,12 @@ public:
                 elapsed = static_cast<long>(u32);
             }
         }
-        const bool restarted = !new_track && elapsed >= 0 && elapsed <= kRestartMs &&
-                               elapsed_ms_ >= elapsed + kBackMs;
+        const bool went_back = track_known_ && !new_track && elapsed >= 0 &&
+                               elapsed <= kRestartMs && elapsed_ms_ >= elapsed + kBackMs;
         const bool status_changed = status != status_;
-        const long was_ms = elapsed_ms_;
+        const long was_ms = restart_was_ms_;  // from the update before this one
+        const bool restarted = !new_track && was_ms >= 0;
+        restart_was_ms_ = went_back ? elapsed_ms_ : -1;
         status_ = status;
         if (elapsed >= 0) {
             elapsed_ms_ = elapsed;
@@ -113,6 +119,7 @@ private:
     unsigned track_;
     int status_;
     long elapsed_ms_;
+    long restart_was_ms_;  // where the clock was before it went back, not logged yet; -1: nothing
     bool undecodable_said_;
 };
 

@@ -12,6 +12,8 @@
 //   Gets are sent immediately on connect; otherwise they are sent after CcsProtocol::kSilenceMs
 //   (2000 ms) of silence from E5.03. CcsProtocol locks onto the first protocol that answers.
 //   Functions nobody asked for may be filtered out by vmostd and never get here.
+//   While the log is kept, the touch functions of E5.01 and E5.03 are asked for as well (#54), only
+//   to see them in the log.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -204,6 +206,10 @@ public:
     void setOwned(bool owned);
     bool owned() const;
 
+    /// The log is kept: ask the controller for its touch functions too, once per connection, so that
+    /// they show up as "controller message not handled" (#54). Off: nothing more is sent.
+    void setLogKept(bool kept);
+
     /// During an active iDrive phone call, COM and MFL telephone stay with iDrive.
     void setPhoneToIdrive(bool phone_to_idrive);
     bool phoneToIdrive() const;
@@ -245,6 +251,7 @@ private:
     void run();
     bool load();
     void readOlderProtocol();
+    void askTouchFunctions();
     void releaseHeldKeys(const char* why);
     void emitZbe3(const hid::Zbe3Event& hw);
     void noteDropped(const char* name, int delta, bool phone_key);
@@ -253,6 +260,7 @@ private:
     void closeLogBursts(bool now);
     void logUnhandledController(const VmostMsgView& m);
     void logUnknownKey(const VmostMsgView& m);
+    void logWheelRoller(const VmostMsgView& m);
 
     InputMode mode_;
     bool query_older_immediately_;
@@ -275,6 +283,7 @@ private:
     bool running_;
     bool owned_;
     bool phone_to_idrive_;
+    bool log_kept_;
 
     bool started_;
     Thread thread_;
@@ -286,6 +295,7 @@ private:
     uint8_t vol_registered_[2];
     int n_vol_registered_;
     bool level_registered_;
+    bool touch_asked_;  // vMOST thread only
 
     uint8_t push_prev_[8];
     CcsDecoder decoder_;
@@ -312,6 +322,7 @@ private:
     uint32_t (*log_clock_)();
     LogBurst controller_log_;
     LogBurst key_log_;
+    LogBurst roller_log_;
 };
 
 }  // namespace platform

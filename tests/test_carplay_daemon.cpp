@@ -1260,15 +1260,23 @@ TEST_CASE(nowPlayingLogShowsTrackChangesAndRestarts) {
     CHECK(line.find("status 2") != std::string::npos);
     CHECK(log.feed(nowPlayingFrame(NULL, 1, 61000), line));
 
-    // "Next" that starts the same song again: same track, clock back at the start.
-    CHECK(log.feed(nowPlayingFrame(NULL, -1, 0), line));
+    // "Next" that starts the same song again: same track, clock back at the start. At a real
+    // skip the iPhone also sends the clock first and the new title a moment later (car log of
+    // 2026-12-25), so the verdict waits for the update after it.
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 0), line));
+    CHECK(log.feed(nowPlayingFrame(NULL, -1, 1000), line));
     CHECK(line.find("same track from the start") != std::string::npos);
     CHECK(line.find("was at 61 s") != std::string::npos);
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 2000), line));  // said once
 
-    // A real skip: another track.
+    // A real skip: the clock goes back, then the new title comes. One line, "another track".
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 50000), line));
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 0), line));
     CHECK(log.feed(nowPlayingFrame("Second song", -1, 0), line));
     CHECK(line.find("another track") != std::string::npos);
+    CHECK(line.find("same track") == std::string::npos);
     CHECK(line != first);
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 1000), line));
 
     // The same title sent again is not another track; seeking forward is not a restart.
     CHECK(!log.feed(nowPlayingFrame("Second song", -1, 1000), line));
@@ -1280,7 +1288,12 @@ TEST_CASE(nowPlayingLogShowsTrackChangesAndRestarts) {
     CHECK(!log.feed(junk, line));
 
     log.reset();
-    CHECK(log.feed(nowPlayingFrame("Second song", 1, 0), line));
+    // Before any title was seen a clock that goes back says nothing about the track.
+    CHECK(log.feed(nowPlayingFrame(NULL, 1, 70000), line));  // status only
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 0), line));
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 1000), line));
+    CHECK(log.feed(nowPlayingFrame("Second song", 1, 2000), line));
+    CHECK(line.find("another track") != std::string::npos);
 }
 
 TEST_CASE(quickFightOverTheCallScreenStaysBounded) {

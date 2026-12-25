@@ -1,6 +1,8 @@
 [Unit]
 Description=EntryNav2-CarPlay AirPlay/iAP2 Receiver Daemon
-After=dbus.service network.target
+# HmiMain3D.service: at a cold start carplayd must not set up the screen before iDrive has (black
+# screen until the next restart on some units, issue #58). A name systemd does not know is ignored.
+After=dbus.service network.target HmiMain3D.service
 ConditionPathExists=!/var/local/data/CarPlay/killswitch
 ConditionPathExists=!/var/local/data/CarPlay/app.disable
 

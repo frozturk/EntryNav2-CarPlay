@@ -1,0 +1,4 @@
+# Git for Windows must not give these files Windows line ends: Bash and Linux cannot read them.
+*.sh text eol=lf
+*.desktop text eol=lf
+AppRun text eol=lf

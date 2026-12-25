@@ -43,6 +43,7 @@ HoldMachine::HoldMachine(HoldIo& io)
       call_step_(kCallIdle),
       call_step_at_(0),
       call_tries_(0),
+      call_held_since_(-1),
       ring_tries_(0),
       ring_attempt_(false),
       ring_refused_(false),
@@ -306,6 +307,7 @@ bool HoldMachine::keepForAppKey(const char* why, long now) {
 
 void HoldMachine::carPlayFocus(bool focused) {
     cp_focused_ = focused;
+    call_held_since_ = -1;
     if (focused) {
         media_deadline_ms_ = 0;
         closeOwnPopup();
@@ -736,6 +738,15 @@ void HoldMachine::poll(const ServiceState& service, long now, int64_t now_ms) {
     // During a call the picture only stays while our blank state has the controller: otherwise a
     // press meant for CarPlay would end the call.
     notePhoneWarning();
+    // The tries bound a fight over the focus. Once CarPlay has kept the controller for a while,
+    // iDrive's call screen returning is a new event: a long or a second call gets tries again.
+    if (!in_call_ || !overlay || !cp_focused_) {
+        call_held_since_ = -1;
+    } else if (call_held_since_ < 0) {
+        call_held_since_ = now;
+    } else if (call_tries_ != 0 && now - call_held_since_ >= kCallHeldS) {
+        call_tries_ = 0;
+    }
     const bool covered = !rose && !fell && steppingAside(overlay);
     if (mediaRetryPending()) {
         // Another MEDIA press meanwhile does not start the window again.

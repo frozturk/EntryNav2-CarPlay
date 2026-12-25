@@ -20,6 +20,7 @@
 #include "carplay/platform/evo_splash.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
+#include "carplay/platform/now_playing_log.hpp"
 #include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/sched_policy.hpp"
@@ -1255,6 +1256,125 @@ TEST_CASE(activeCallReclaimsWhen508DisplacesOwnPopupOrCdsRepeats) {
         CHECK_EQ(static_cast<size_t>(1 + plat::HoldMachine::kCallReclaims), r.popupsOpened());
         CHECK_EQ(static_cast<size_t>(1 + plat::HoldMachine::kCallReclaims), r.holdsAsked());
     }
+}
+
+namespace {
+
+/// iDrive's call screen 508 takes the focus at `t`; returns true when CarPlay asked for the
+/// controller again (our popup, then the hold event) and got it back.
+bool callScreenTakenBack(CallRig& r, long t) {
+    const size_t asked = r.holdsAsked();
+    r.callScreen(plat::kActiveCallsScreen);
+    r.poll(t);
+    r.hold.screenChanged(50004);  // our own popup
+    r.poll(t + 1L);
+    r.poll(t + 2L);
+    if (r.holdsAsked() == asked) {
+        return false;
+    }
+    r.hold.carPlayFocus(true);
+    r.poll(t + 2L);
+    return r.hold.pictureOnTop(r.io.service);
+}
+
+}  // namespace
+
+// Issue #24: the three tries are for a fight over the focus, not for the whole call. Once CarPlay
+// has had the controller for a while, a later return of screen 508 is a new event.
+TEST_CASE(longCallTakesEachLaterCallScreenBack) {
+    CallRig r;
+    r.hold.callChanged(true, 1000L);
+    long t = 1000L;
+    for (int round = 0; round < 6; ++round) {
+        CHECK(callScreenTakenBack(r, t));
+        for (long held = t + 3L; held < t + 13L; ++held) {  // CarPlay keeps the controller
+            r.poll(held);
+        }
+        t += 20L;
+    }
+    CHECK_EQ(6U, r.holdsAsked());
+
+    // A second call arriving while the first is still up (no call end in between) gets its tries.
+    r.hold.callChanged(true, t);
+    CHECK(callScreenTakenBack(r, t));
+}
+
+// The limit still holds when iDrive takes the focus right back each time.
+// Issue #49: "next" sometimes starts the same song again. The log has to show whether the iPhone
+// reported another track or the same one from the start, without flooding at one update a second.
+static carplay::iap2::Frame nowPlayingFrame(const char* title, int status, long elapsed_ms) {
+    carplay::iap2::ParameterList root;
+    if (title != NULL) {
+        carplay::iap2::ParameterList item;
+        item.addString(1, title);
+        item.addU32(4, 200000U);
+        root.addGroup(0, item);
+    }
+    carplay::iap2::ParameterList playback;
+    if (status >= 0) {
+        playback.addU8(0, static_cast<uint8_t>(status));
+    }
+    if (elapsed_ms >= 0) {
+        playback.addU32(1, static_cast<uint32_t>(elapsed_ms));
+    }
+    root.addGroup(1, playback);
+    carplay::iap2::Frame frame;
+    CHECK(carplay::iap2::Frame::build(carplay::iap2::msg::kNowPlayingUpdate, root, frame));
+    return frame;
+}
+
+TEST_CASE(nowPlayingLogShowsTrackChangesAndRestarts) {
+    carplay::platform::NowPlayingLog log;
+    std::string line;
+    CHECK(log.feed(nowPlayingFrame("First song", 1, 0), line));
+    CHECK(line.find("track ") != std::string::npos);
+    CHECK(line.find("First song") == std::string::npos);  // titles stay out of a log people post
+    const std::string first = line;
+
+    // The clock running on is not news.
+    for (long ms = 1000; ms <= 60000; ms += 1000) {
+        CHECK(!log.feed(nowPlayingFrame(NULL, -1, ms), line));
+    }
+    // Pause and play are.
+    CHECK(log.feed(nowPlayingFrame(NULL, 2, 61000), line));
+    CHECK(line.find("status 2") != std::string::npos);
+    CHECK(log.feed(nowPlayingFrame(NULL, 1, 61000), line));
+
+    // "Next" that starts the same song again: same track, clock back at the start.
+    CHECK(log.feed(nowPlayingFrame(NULL, -1, 0), line));
+    CHECK(line.find("same track from the start") != std::string::npos);
+    CHECK(line.find("was at 61 s") != std::string::npos);
+
+    // A real skip: another track.
+    CHECK(log.feed(nowPlayingFrame("Second song", -1, 0), line));
+    CHECK(line.find("another track") != std::string::npos);
+    CHECK(line != first);
+
+    // The same title sent again is not another track; seeking forward is not a restart.
+    CHECK(!log.feed(nowPlayingFrame("Second song", -1, 1000), line));
+    CHECK(!log.feed(nowPlayingFrame(NULL, -1, 90000), line));
+
+    // Something that is not a parameter list is said once, then left alone.
+    carplay::iap2::Frame junk(carplay::iap2::msg::kNowPlayingUpdate, std::vector<uint8_t>(3U, 0xffU));
+    CHECK(log.feed(junk, line));
+    CHECK(!log.feed(junk, line));
+
+    log.reset();
+    CHECK(log.feed(nowPlayingFrame("Second song", 1, 0), line));
+}
+
+TEST_CASE(quickFightOverTheCallScreenStaysBounded) {
+    CallRig r;
+    r.hold.callChanged(true, 1000L);
+    long t = 1000L;
+    size_t back = 0U;
+    for (int round = 0; round < 8; ++round) {
+        back += callScreenTakenBack(r, t) ? 1U : 0U;
+        r.poll(t + 3L);  // focus held for a second or two only
+        t += 4L;
+    }
+    CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), back);
+    CHECK_EQ(static_cast<size_t>(plat::HoldMachine::kCallReclaims), r.popupsOpened());
 }
 
 TEST_CASE(answeredOnTheWheelDuringTheAttempt) {

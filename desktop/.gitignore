@@ -1,0 +1,4 @@
+# Build outputs of packaging/build_*.sh and of the Wails CLI
+/packaging/bin/
+/*-res.syso
+/frontend/wailsjs/

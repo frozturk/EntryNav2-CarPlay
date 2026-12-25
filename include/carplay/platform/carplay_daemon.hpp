@@ -42,6 +42,7 @@
 #include "carplay/platform/kombi_most.hpp"
 #include "carplay/platform/media_engine.hpp"
 #include "carplay/platform/mfi_i2c.hpp"
+#include "carplay/platform/now_playing_log.hpp"
 #include "carplay/platform/oem_icon.hpp"
 #include "carplay/platform/os_random.hpp"
 #include "carplay/platform/pairing_storage.hpp"
@@ -436,6 +437,7 @@ private:
     EvoTouch touch_;
     EvoInputBridge* input_bridge_;
     void logGuidanceFrame(const iap2::Frame& frame, bool changed);
+    NowPlayingLog now_playing_log_;  // issue #49: what the iPhone says is playing
     iap2::RouteGuidanceTracker route_guidance_;
     KombiMostHud kombi_hud_;
     bool kombi_attached_;

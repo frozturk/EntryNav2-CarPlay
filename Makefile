@@ -81,6 +81,7 @@ PLATFORM_LIB := $(BUILD_DIR)/libcarplay_platform.a
 
 DAEMON_BIN := $(BUILD_DIR)/carplayd$(BIN_EXT)
 STAGE_DIR  ?= $(BUILD_DIR)/install-root
+STAGE_STRIP ?=
 
 ifeq ($(TARGET_OS),linux)
 HMI_PLUGIN_SO := $(BUILD_DIR)/libEntryCarPlay.so
@@ -171,6 +172,10 @@ install-layout: $(DAEMON_BIN) $(HMI_PLUGIN_SO) hmiapp/EntryCarPlay.manifest hmia
 	mkdir -p $(STAGE_DIR)/var/local/data/CarPlay
 	cp $(DAEMON_BIN) $(STAGE_DIR)/opt/carplay/carplayd
 	chmod 0755 $(STAGE_DIR)/opt/carplay/carplayd
+	@# STAGE_STRIP=<strip program> drops the symbol table of the staged carplayd (about 0.5 MB less on
+	@# the head unit). The dynamic symbols stay, and the binary in $(BUILD_DIR) keeps everything: keep
+	@# that one next to a release, it is what reads a core dump.
+	if [ -n "$(STAGE_STRIP)" ]; then $(STAGE_STRIP) --strip-all $(STAGE_DIR)/opt/carplay/carplayd; fi
 	if [ -n "$(HMI_PLUGIN_SO)" ] && [ -f "$(HMI_PLUGIN_SO)" ]; then \
 		cp $(HMI_PLUGIN_SO) $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay; \
 		cp $(HMI_PLUGIN_SO) $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay/libEntryCarPlay.so; \

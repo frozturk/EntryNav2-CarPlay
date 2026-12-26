@@ -22,6 +22,7 @@
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <link.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -2897,6 +2898,8 @@ void teardownVoiceListeners() {
 // changed: iDrive then gets the keys too and HoldMachine brings CarPlay back afterwards.
 static const size_t kHomeTableWords = 2U + 32U;     // two words before the functions
 static const size_t kStatesTableWords = 2U + 111U;
+static const size_t kHomeSymbolBytes = 328U;        // the whole tables, with those of the other bases
+static const size_t kStatesSymbolBytes = 556U;
 static const unsigned kIdriveKeyBack = 2U;
 static const int64_t kBackHeldMs = 10000;           // longest time between BACK's press and release
 
@@ -2965,15 +2968,34 @@ uintptr_t onIdriveGoBack(void* self) {
 }
 
 #ifndef _WIN32
+/// The size of the table `name` at `table` as iDrive's symbols give it, 0 if they do not.
+size_t tableBytes(const void* table, const char* name) {
+    Dl_info info;
+    void* sym = NULL;
+    memset(&info, 0, sizeof(info));
+    if (dladdr1(table, &info, &sym, RTLD_DL_SYMENT) == 0 || sym == NULL ||
+        info.dli_saddr != table || info.dli_sname == NULL || strcmp(info.dli_sname, name) != 0) {
+        return 0U;
+    }
+    return static_cast<const ElfW(Sym)*>(sym)->st_size;
+}
+
 /// Puts `ours` in place of the function `fn_name` for iDrive's one object behind `getter_name`. Leaves
 /// everything alone if anything looks different. On iDrive's own thread only (appOnInit).
 bool hookTable(TableHook& hook, const char* what, const char* getter_name, const char* table_name,
-               const char* fn_name, void* ours, size_t words) {
+               const char* fn_name, void* ours, size_t words, size_t symbol_bytes) {
     void* const sym_get = dlsym(RTLD_DEFAULT, getter_name);
     void* const sym_table = dlsym(RTLD_DEFAULT, table_name);
     void* const sym_fn = dlsym(RTLD_DEFAULT, fn_name);
     if (sym_get == NULL || sym_table == NULL || sym_fn == NULL) {
         appLog("buttons: %s not available, functions missing", what);
+        return false;
+    }
+    // Another size is another table: a call past our copy would crash iDrive.
+    const size_t bytes = tableBytes(sym_table, table_name);
+    if (bytes != symbol_bytes) {
+        appLog("buttons: %s not available, table has %u bytes instead of %u", what,
+               static_cast<unsigned>(bytes), static_cast<unsigned>(symbol_bytes));
         return false;
     }
     typedef char* (*GetEntryFn)();
@@ -3023,11 +3045,13 @@ void hookIdriveKeys() {
     if (hookTable(g_key_hook, "keys",
                   "_ZN9hmiplugin3getI8IHmiHomeEENS_25CPluginInstanceCacheUsageIT_EEv",
                   "_ZTV19CHmiHomeApplication", "_ZN19CHmiHomeApplication14processHardKeyEj",
-                  reinterpret_cast<void*>(&onIdriveHardKey), kHomeTableWords)) {
+                  reinterpret_cast<void*>(&onIdriveHardKey), kHomeTableWords,
+                  kHomeSymbolBytes)) {
         hookTable(g_back_hook, "BACK",
                   "_ZN9hmiplugin3getI16IHmiStateManagerEENS_25CPluginInstanceCacheUsageIT_EEv",
                   "_ZTV16CHmiStateManager", "_ZN16CHmiStateManager27restoreLastStateFromHistoryEv",
-                  reinterpret_cast<void*>(&onIdriveGoBack), kStatesTableWords);
+                  reinterpret_cast<void*>(&onIdriveGoBack), kStatesTableWords,
+                  kStatesSymbolBytes);
     }
 #endif
 }
